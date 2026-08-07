@@ -14,6 +14,8 @@ use validators::ValBytesMode;
 #[macro_use]
 mod py_gc;
 
+#[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+mod annotation_expr;
 mod argument_markers;
 mod build_tools;
 mod common;
@@ -154,6 +156,7 @@ pub mod _pydantic_core {
                 objects.install_model_metaclass_getattro,
             )?;
             m.add("_copy_slots_object", slots_object::make_copy_slots_object(m)?)?;
+            annotation_expr::add_to_module(m)?;
         }
         #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
         m.add_class::<model_namespace_dict::ModelNamespaceDict>()?;

@@ -1208,3 +1208,54 @@ class _ModelNamespaceDict(dict[str, Any]):
     `ModelMetaclass.__prepare__()`, a `dict` subclass whose (native) `__setitem__()` warns when a name
     overrides an existing Pydantic decorator. Only available on CPython.
     """
+
+class _AnnotationEvalContext:
+    """
+    Private helper used by `pydantic._internal._typing_extra`: the objects vetted for the evaluation of
+    string annotations by `_AnnotationExpression.evaluate()` (see the `annotation_expr` module).
+    Only available on CPython.
+    """
+
+    def __init__(
+        self,
+        *,
+        subscript_objects: list[Any],
+        metaclasses: list[type[Any]],
+        class_getitem_descriptors: list[Any],
+        class_getitem_functions: list[Any],
+        list_class_getitem: Any,
+        classmethod_type: type[Any],
+        or_methods: list[Any],
+        checked_union_type: type[Any] | None,
+        generic_alias_type: type[Any],
+        type_alias_type: type[Any] | None,
+        unsupported: Any,
+    ) -> None: ...
+    def register_callable(self, func: Any, allowed_keywords: frozenset[str] | None = None) -> None: ...
+    @property
+    def unsupported(self) -> Any: ...
+
+class _AnnotationExpression:
+    """
+    Private helper used by `pydantic._internal._typing_extra`: a parsed string annotation (see
+    `_parse_annotation_expression()`), to be evaluated like its compiled code would be, without compiling it.
+    Only available on CPython.
+    """
+
+    @property
+    def source(self) -> str: ...
+    def evaluate(
+        self,
+        globalns: dict[str, Any],
+        localns: dict[str, Any],
+        builtins: dict[str, Any],
+        context: _AnnotationEvalContext,
+        /,
+    ) -> Any: ...
+
+def _parse_annotation_expression(source: str, /) -> _AnnotationExpression | None:
+    """
+    Private helper used by `pydantic._internal._typing_extra`: parse a string annotation made of the usual
+    expressions (names, constants, subscripts, calls, `|` unions, tuple and list displays), or return `None`
+    for anything else (to be compiled instead). Only available on CPython.
+    """

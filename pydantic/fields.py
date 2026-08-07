@@ -1683,6 +1683,22 @@ def Field(  # noqa: C901
 # (equivalent to, but cheaper than, using `inspect.signature(Field).parameters`):
 _FIELD_ARG_NAMES = set(Field.__code__.co_varnames[: Field.__code__.co_argcount + Field.__code__.co_kwonlyargcount])
 
+# Calling `Field()` with these (i.e. without any deprecated extra keyword argument, which warns) doesn't depend
+# on the calling frame: string annotations such as `Annotated[int, Field(gt=0)]` can be evaluated directly.
+# Same for the `annotated_types` constraint types (plain dataclasses).
+_typing_extra.register_annotation_callable(Field, frozenset(_FIELD_ARG_NAMES))
+for _constraint_type in (
+    annotated_types.Gt,
+    annotated_types.Ge,
+    annotated_types.Lt,
+    annotated_types.Le,
+    annotated_types.MultipleOf,
+    annotated_types.MinLen,
+    annotated_types.MaxLen,
+):
+    _typing_extra.register_annotation_callable(_constraint_type)
+del _constraint_type
+
 
 class ModelPrivateAttr(_repr.Representation):
     """A descriptor for private attributes in class models.
