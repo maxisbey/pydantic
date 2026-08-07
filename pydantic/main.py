@@ -1761,6 +1761,8 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
         return copy_internals._calculate_keys(self, *args, **kwargs)
 
 
+_model_construction.install_shutdown_release(BaseModel)
+
 ModelT = TypeVar('ModelT', bound=BaseModel)
 
 

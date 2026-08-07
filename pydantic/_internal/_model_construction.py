@@ -1057,3 +1057,77 @@ def default_ignored_types() -> tuple[type[Any], ...]:
         ignored_types.append(typing.TypeAliasType)
 
     return tuple(ignored_types)
+
+
+_RELEASED_AT_SHUTDOWN = (
+    '__pydantic_validator__',
+    '__pydantic_serializer__',
+    '__pydantic_core_schema__',
+    '__pydantic_fields__',
+    '__signature__',
+)
+
+
+class _ShutdownRelease:
+    """Release the per-class validation structures of all models when the interpreter shuts down.
+
+    Class objects are self-referential (through their MRO and descriptors), so they -- and everything stored
+    in their `__dict__`: core schema, `SchemaValidator`, `SchemaSerializer`, field infos -- can only be reclaimed
+    by the cyclic garbage collector. At interpreter shutdown this means these (numerous) objects are traversed
+    by the full collections run by `Py_Finalize()` and finally disposed of through the comparatively slow
+    unreachable-objects machinery of the very last one.
+
+    A single instance of this class is stored as a global of this module. The interpreter clears module
+    globals during finalization *after* `atexit` callbacks ran, `sys.modules` was emptied and unreferenced
+    modules were collected, but *before* that last collection. When the instance is finalized at that point
+    (and only if the interpreter is actually shutting down), the attributes above are removed from every
+    `BaseModel` subclass so that the structures are freed right away by reference counting.
+    """
+
+    __slots__ = ('_root',)
+
+    def __init__(self, root: type[Any]) -> None:
+        self._root = root
+
+    def __del__(
+        self,
+        _is_finalizing: Callable[[], bool] = sys.is_finalizing,
+        _subclasses: Callable[[type[Any]], list[type[Any]]] = type.__subclasses__,
+        _type_dict: Callable[[type[Any]], Any] = type.__dict__['__dict__'].__get__,  # pyright: ignore[reportIndexIssue]
+        _type_delattr: Callable[[type[Any], str], None] = type.__delattr__,
+        _names: tuple[str, ...] = _RELEASED_AT_SHUTDOWN,
+        # Builtins are captured too, so that this doesn't depend on the state of the `builtins` module:
+        _set: type[set[Any]] = set,
+        _Exception: type[Exception] = Exception,
+    ) -> None:
+        if not _is_finalizing():
+            return
+        stack = [self._root]
+        seen = _set()
+        while stack:
+            try:
+                subclasses = _subclasses(stack.pop())
+            except _Exception:  # pragma: no cover
+                continue
+            for cls in subclasses:
+                if cls in seen:
+                    continue
+                seen.add(cls)
+                stack.append(cls)
+                try:
+                    cls_dict = _type_dict(cls)
+                    for name in _names:
+                        if name in cls_dict:
+                            _type_delattr(cls, name)
+                except _Exception:  # pragma: no cover
+                    pass
+
+
+def install_shutdown_release(root: type[BaseModel]) -> None:
+    """Register `root` (the `BaseModel` class) for `_ShutdownRelease`. No-op where `sys.is_finalizing()` is missing."""
+    global _shutdown_release
+    if hasattr(sys, 'is_finalizing'):
+        _shutdown_release = _ShutdownRelease(root)
+
+
+_shutdown_release: _ShutdownRelease | None = None
