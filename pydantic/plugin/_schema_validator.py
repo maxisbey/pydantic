@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar
 from pydantic_core import CoreConfig, CoreSchema, SchemaValidator, ValidationError
 from typing_extensions import ParamSpec
 
+from ._loader import get_plugins
+
 if TYPE_CHECKING:
     from . import BaseValidateHandlerProtocol, PydanticPluginProtocol, SchemaKind, SchemaTypePath
 
@@ -34,11 +36,10 @@ def create_schema_validator(
     Returns:
         If plugins are installed then return `PluggableSchemaValidator`, otherwise return `SchemaValidator`.
     """
-    from . import SchemaTypePath
-    from ._loader import get_plugins
-
     plugins = get_plugins()
     if plugins:
+        from . import SchemaTypePath
+
         return PluggableSchemaValidator(
             schema,
             schema_type,
@@ -50,7 +51,7 @@ def create_schema_validator(
             _use_prebuilt=_use_prebuilt,
         )
     else:
-        return SchemaValidator(schema, config, _use_prebuilt=_use_prebuilt)
+        return SchemaValidator(schema, config, _use_prebuilt)
 
 
 class PluggableSchemaValidator:
@@ -69,7 +70,7 @@ class PluggableSchemaValidator:
         plugin_settings: dict[str, Any],
         _use_prebuilt: bool = True,
     ) -> None:
-        self._schema_validator = SchemaValidator(schema, config, _use_prebuilt=_use_prebuilt)
+        self._schema_validator = SchemaValidator(schema, config, _use_prebuilt)
 
         python_event_handlers: list[BaseValidateHandlerProtocol] = []
         json_event_handlers: list[BaseValidateHandlerProtocol] = []

@@ -276,12 +276,12 @@ def getattr_migration(module: str) -> Callable[[str], Any]:
         if name == '__path__':
             raise AttributeError(f'module {module!r} has no attribute {name!r}')
 
-        import warnings
-
-        from ._internal._validators import import_string
-
         import_path = f'{module}:{name}'
         if import_path in MOVED_IN_V2:
+            import warnings
+
+            from ._internal._validators import import_string
+
             new_location = MOVED_IN_V2[import_path]
             warnings.warn(
                 f'`{import_path}` has been moved to `{new_location}`.',
@@ -290,9 +290,15 @@ def getattr_migration(module: str) -> Callable[[str], Any]:
             )
             return import_string(new_location)
         if import_path in DEPRECATED_MOVED_IN_V2:
+            from ._internal._validators import import_string
+
             # skip the warning here because a deprecation warning will be raised elsewhere
             return import_string(DEPRECATED_MOVED_IN_V2[import_path])
         if import_path in REDIRECT_TO_V1:
+            import warnings
+
+            from ._internal._validators import import_string
+
             new_location = REDIRECT_TO_V1[import_path]
             warnings.warn(
                 f'`{import_path}` has been removed. We are importing from `{new_location}` instead.'

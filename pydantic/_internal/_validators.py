@@ -12,8 +12,7 @@ import typing
 from collections.abc import Callable, Sequence
 from decimal import Decimal
 from ipaddress import IPv4Address, IPv4Interface, IPv4Network, IPv6Address, IPv6Interface, IPv6Network
-from typing import Any, TypeAlias, TypeVar, cast
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar, cast
 
 import typing_extensions
 from pydantic_core import PydanticCustomError, PydanticKnownError, core_schema
@@ -22,6 +21,10 @@ from typing_inspection import typing_objects
 
 from pydantic._internal._import_utils import import_cached_field_info
 from pydantic.errors import PydanticSchemaGenerationError
+
+if TYPE_CHECKING:
+    # The (relatively expensive) `zoneinfo` import is only performed once required:
+    from zoneinfo import ZoneInfo
 
 
 def sequence_validator(
@@ -475,10 +478,20 @@ def get_defaultdict_default_default_factory(values_source_type: Any) -> Callable
 
 
 def validate_str_is_valid_iana_tz(value: Any, /) -> ZoneInfo:
-    if isinstance(value, ZoneInfo):
+    global ZoneInfo, ZoneInfoNotFoundError
+
+    try:
+        zone_info_cls = ZoneInfo
+    except NameError:
+        # First call; the `zoneinfo` module is only imported at this point as it is relatively expensive:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        zone_info_cls = ZoneInfo
+
+    if isinstance(value, zone_info_cls):
         return value
     try:
-        return ZoneInfo(value)
+        return zone_info_cls(value)
     except (ZoneInfoNotFoundError, ValueError, TypeError):
         raise PydanticCustomError('zoneinfo_str', 'invalid timezone: {value}', {'value': value})
 

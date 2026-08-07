@@ -7,8 +7,6 @@ from typing import Any, ClassVar, Literal
 from typing_extensions import Self
 from typing_inspection.introspection import Qualifier
 
-from pydantic._internal import _repr
-
 from ._migration import getattr_migration
 from .version import version_short
 
@@ -172,9 +170,11 @@ class PydanticForbiddenQualifier(PydanticUserError):
     }
 
     def __init__(self, qualifier: Qualifier, annotation: Any) -> None:
+        from ._internal._repr import display_as_type
+
         super().__init__(
             message=(
-                f'The annotation {_repr.display_as_type(annotation)!r} contains the {self._qualifier_repr_map[qualifier]!r} '
+                f'The annotation {display_as_type(annotation)!r} contains the {self._qualifier_repr_map[qualifier]!r} '
                 f'type qualifier, which is invalid in the context it is defined.'
             ),
             code=None,

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib.metadata as importlib_metadata
 import os
 import warnings
 from collections.abc import Iterable
@@ -24,14 +23,22 @@ def get_plugins() -> Iterable[PydanticPluginProtocol]:
 
     Inspired by: https://github.com/pytest-dev/pluggy/blob/1.3.0/src/pluggy/_manager.py#L376-L402
     """
-    disabled_plugins = os.getenv('PYDANTIC_DISABLE_PLUGINS')
     global _plugins, _loading_plugins
     if _loading_plugins:
         # this happens when plugins themselves use pydantic, we return no plugins
         return ()
-    elif disabled_plugins in ('__all__', '1', 'true'):
+    if _plugins is not None and not _plugins:
+        # Plugins were already looked up, and none is installed (by far the most common situation).
+        # Whether they are disabled or not is irrelevant then, and not looking up the environment
+        # variable (relatively slow) on each schema validator creation is worth it:
+        return _plugins.values()
+    disabled_plugins = os.environ.get('PYDANTIC_DISABLE_PLUGINS')
+    if disabled_plugins in ('__all__', '1', 'true'):
         return ()
     elif _plugins is None:
+        # Imported lazily as `importlib.metadata` is pretty slow to import:
+        import importlib.metadata as importlib_metadata
+
         _plugins = {}
         # set _loading_plugins so any plugins that use pydantic don't themselves use plugins
         _loading_plugins = True
