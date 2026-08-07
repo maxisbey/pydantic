@@ -18,10 +18,14 @@ mod argument_markers;
 mod build_tools;
 mod common;
 mod definitions;
+#[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+mod dict_not_none;
 mod errors;
 mod input;
 mod lookup_key;
 mod recursion_guard;
+mod schema_copy;
+mod schema_gather;
 mod schema_keys;
 mod serializers;
 mod tools;
@@ -36,6 +40,8 @@ pub use build_tools::SchemaError;
 pub use errors::{
     PydanticCustomError, PydanticKnownError, PydanticOmit, PydanticUseDefault, ValidationError, list_all_errors,
 };
+pub use schema_copy::_copy_schema;
+pub use schema_gather::{_gather_schemas_for_cleaning, _inline_definitions};
 pub use serializers::{
     PydanticSerializationError, PydanticSerializationUnexpectedValue, SchemaSerializer, WarningsArg, to_json,
     to_jsonable_python,
@@ -114,10 +120,10 @@ pub mod _pydantic_core {
 
     #[pymodule_export]
     use crate::{
-        ArgsKwargs, PyMultiHostUrl, PySome, PyUrl, PydanticCustomError, PydanticKnownError, PydanticOmit,
-        PydanticSerializationError, PydanticSerializationUnexpectedValue, PydanticUndefinedType, PydanticUseDefault,
-        SchemaError, SchemaSerializer, SchemaValidator, TzInfo, ValidationError, from_json, list_all_errors, to_json,
-        to_jsonable_python,
+        _copy_schema, _gather_schemas_for_cleaning, _inline_definitions, ArgsKwargs, PyMultiHostUrl, PySome, PyUrl,
+        PydanticCustomError, PydanticKnownError, PydanticOmit, PydanticSerializationError,
+        PydanticSerializationUnexpectedValue, PydanticUndefinedType, PydanticUseDefault, SchemaError, SchemaSerializer,
+        SchemaValidator, TzInfo, ValidationError, from_json, list_all_errors, to_json, to_jsonable_python,
     };
 
     #[pymodule_init]
@@ -127,6 +133,8 @@ pub mod _pydantic_core {
         m.add("build_info", build_info())?;
         m.add("_recursion_limit", recursion_guard::RECURSION_GUARD_LIMIT)?;
         m.add("PydanticUndefined", PydanticUndefinedType::get(m.py()))?;
+        #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+        m.add("_dict_not_none", dict_not_none::make_dict_not_none(m)?)?;
         Ok(())
     }
 }

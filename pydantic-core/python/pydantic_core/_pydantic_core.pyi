@@ -1,12 +1,12 @@
 import datetime
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Container, Mapping
 from typing import Any, Generic, Literal, TypeAlias, TypeVar, final, overload
 
 from _typeshed import SupportsAllComparisons
 from typing_extensions import LiteralString, Self
 
 from pydantic_core import ErrorDetails, ErrorTypeInfo, InitErrorDetails, MultiHostHost
-from pydantic_core.core_schema import CoreConfig, CoreSchema, ErrorType, ExtraBehavior
+from pydantic_core.core_schema import CoreConfig, CoreSchema, DefinitionReferenceSchema, ErrorType, ExtraBehavior
 
 __all__ = [
     '__version__',
@@ -1113,3 +1113,40 @@ class TzInfo(datetime.tzinfo):
         More info can be found at [`tzinfo.fromutc`][datetime.tzinfo.fromutc]."""
 
     def __deepcopy__(self, _memo: dict[Any, Any]) -> TzInfo: ...
+
+def _gather_schemas_for_cleaning(
+    schema: CoreSchema, definitions: dict[str, CoreSchema], leaf_schema_ids: Container[int] | None = None
+) -> tuple[dict[str, DefinitionReferenceSchema | None], list[CoreSchema]] | None:
+    """
+    Private helper used by `pydantic._internal._schema_gather` (Rust port of its schema traversal).
+
+    Definitions whose `id()` is in `leaf_schema_ids` are not traversed.
+    Returns a `(collected_references, deferred_discriminator_schemas)` tuple, or `None` if the
+    Python implementation should be used instead (e.g. missing definition, unexpected schema structure).
+    """
+
+def _inline_definitions(
+    definitions: dict[str, CoreSchema],
+    collected_references: dict[str, DefinitionReferenceSchema | None],
+    deferred_discriminator_schemas: list[CoreSchema],
+) -> list[CoreSchema] | None:
+    """
+    Private helper used by `pydantic._internal._generate_schema` (Rust port of the common case of the
+    definitions inlining step of schema cleaning, given a `_gather_schemas_for_cleaning()` result).
+
+    Inlinable `'definition-ref'` schemas are replaced in place by their definition, and the definitions
+    to keep are returned. Returns `None` (without mutating anything) if the Python implementation should
+    be used instead (deferred discriminators, definitions being `'definition-ref'` schemas themselves, ...).
+    """
+
+def _copy_schema(value: Any) -> Any:
+    """
+    Private helper used by `pydantic._internal._generate_schema` (Rust implementation of its `_copy_schema()`):
+    deep copy of a core schema made of dicts, lists and tuples, sharing every other (immutable) value.
+    """
+
+def _dict_not_none(**kwargs: Any) -> Any:
+    """
+    Private helper used by `pydantic_core.core_schema`: `{k: v for k, v in kwargs.items() if v is not None}`,
+    reading the keyword arguments directly from the call. Only available on CPython.
+    """
