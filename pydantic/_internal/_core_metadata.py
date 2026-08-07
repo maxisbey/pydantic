@@ -53,8 +53,6 @@ def update_core_metadata(
     pydantic_js_updates: JsonDict | None = None,
     pydantic_js_extra: JsonDict | JsonSchemaExtraCallable | None = None,
 ) -> None:
-    from ..json_schema import PydanticJsonSchemaWarning
-
     """Update CoreMetadata instance in place. When we make modifications in this function, they
     take effect on the `core_metadata` reference passed in as the first (and only) positional argument.
 
@@ -64,7 +62,8 @@ def update_core_metadata(
 
     For parameter descriptions, see `CoreMetadata` above.
     """
-    core_metadata = cast(CoreMetadata, core_metadata)
+    if TYPE_CHECKING:
+        core_metadata = cast(CoreMetadata, core_metadata)
 
     if pydantic_js_functions:
         core_metadata.setdefault('pydantic_js_functions', []).extend(pydantic_js_functions)
@@ -86,6 +85,8 @@ def update_core_metadata(
             if isinstance(pydantic_js_extra, dict):
                 core_metadata['pydantic_js_extra'] = {**existing_pydantic_js_extra, **pydantic_js_extra}
             if callable(pydantic_js_extra):
+                from ..json_schema import PydanticJsonSchemaWarning
+
                 warn(
                     'Composing `dict` and `callable` type `json_schema_extra` is not supported.'
                     'The `callable` type is being ignored.'

@@ -3198,3 +3198,34 @@ def test_interconnected_models_build_in_linear_time() -> None:
     instance = last.model_validate({'value': 1, 'ref2': {'value': 2, 'ref2': {'value': 3}}})
     assert instance.ref2.ref2.value == 3
     assert instance.model_dump(exclude_none=True) == {'value': 1, 'ref2': {'value': 2, 'ref2': {'value': 3}}}
+
+
+def test_replaced_base_model_core_schema_hook_is_never_called(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`BaseModel.__get_pydantic_core_schema__` is special-cased to not be called during schema generation, based on
+    what the attribute currently is: replacing it process-wide (even after models -- and types with their own hook --
+    were already built) doesn't make it be called either.
+    """
+    from pydantic import SecretStr
+
+    class First(BaseModel):
+        a: SecretStr  # (a type with its own `__get_pydantic_core_schema__`)
+
+    hits: list[str] = []
+
+    def patched(cls: Any, source: Any, handler: Any) -> Any:
+        hits.append(cls.__name__)
+        return core_schema.no_info_after_validator_function(lambda m: ('WRAPPED', m), handler(source))
+
+    monkeypatch.setattr(BaseModel, '__get_pydantic_core_schema__', classmethod(patched))
+
+    class M(BaseModel):
+        x: int
+
+    class N(BaseModel):
+        m: M
+        f: First
+
+    assert hits == []
+    assert M.__pydantic_core_schema__['type'] == 'model'
+    n = N(m={'x': 1}, f={'a': 's'})
+    assert isinstance(n.m, M) and n.f.a.get_secret_value() == 's'
