@@ -2,7 +2,7 @@ from __future__ import annotations as _annotations
 
 import warnings
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, nullcontext
 from re import Pattern
 from typing import (
     TYPE_CHECKING,
@@ -127,7 +127,14 @@ class ConfigWrapper:
         if check:
             self.config_dict = prepare_config(config)
         else:
-            self.config_dict = cast(ConfigDict, config)
+            self.config_dict = config  # pyright: ignore[reportAttributeAccessIssue]
+
+    @classmethod
+    def _for_dict(cls, config: ConfigDict, /) -> Self:
+        """Equivalent to `cls(config, check=False)`, sparing the class call machinery (this is used for every model)."""
+        inst = object.__new__(cls)
+        inst.config_dict = config
+        return inst
 
     @classmethod
     def for_model(
@@ -153,11 +160,11 @@ class ConfigWrapper:
         Returns:
             A `ConfigWrapper` instance for `BaseModel`.
         """
-        config_new = ConfigDict()
+        config_new: ConfigDict = {}
         for base in bases:
             config = getattr(base, 'model_config', None)
             if config:
-                config_new.update(config.copy())
+                config_new.update(config)
 
         config_class_from_namespace = namespace.get('Config')
         config_dict_from_namespace = namespace.get('model_config')
@@ -171,22 +178,51 @@ class ConfigWrapper:
         if config_class_from_namespace and config_dict_from_namespace:
             raise PydanticUserError('"Config" and "model_config" cannot be used together', code='config-both')
 
-        config_from_namespace = config_dict_from_namespace or prepare_config(config_class_from_namespace)
+        if config_dict_from_namespace:
+            config_new.update(config_dict_from_namespace)
+        elif config_class_from_namespace is not None:
+            config_new.update(prepare_config(config_class_from_namespace))
 
-        config_new.update(config_from_namespace)
+        if kwargs:
+            for k in list(kwargs.keys()):
+                if k in config_keys:
+                    config_new[k] = kwargs.pop(k)
 
-        for k in list(kwargs.keys()):
-            if k in config_keys:
-                config_new[k] = kwargs.pop(k)
+        # Equivalent to `cls(config_new)` (i.e. `prepare_config()`), knowing this is an actual dict:
+        check_deprecated(config_new)
+        return cls._for_dict(config_new)
 
-        return cls(config_new)
+    def _settings(self, *names: str) -> list[Any]:
+        """Equivalent to `[getattr(self, name) for name in names]` (for valid config keys), cheaper than
+        several attribute accesses each going through `__getattr__()`.
+        """
+        config_dict = self.config_dict
+        if type(config_dict) is dict:
+            # What `__getattr__()` boils down to for an actual `dict`:
+            return [config_dict[name] if name in config_dict else config_defaults[name] for name in names]
+        return [getattr(self, name) for name in names]
+
+    def _setting(self, name: str, /) -> Any:
+        """Equivalent to `getattr(self, name)` (for a valid config key), cheaper than going through `__getattr__()`."""
+        config_dict = self.config_dict
+        if type(config_dict) is dict:
+            return config_dict[name] if name in config_dict else config_defaults[name]
+        return getattr(self, name)
 
     # we don't show `__getattr__` to type checkers so missing attributes cause errors
     if not TYPE_CHECKING:  # pragma: no branch
 
         def __getattr__(self, name: str) -> Any:
+            config_dict = self.config_dict
+            # Optimization: as most lookups are for unset keys, avoid raising a `KeyError` (only for actual
+            # `dict` instances, to not make assumptions on e.g. how `__missing__()` could be implemented):
+            if type(config_dict) is dict and name not in config_dict:
+                try:
+                    return config_defaults[name]
+                except KeyError:
+                    raise AttributeError(f'Config has no attribute {name!r}') from None
             try:
-                return self.config_dict[name]
+                return config_dict[name]
             except KeyError:
                 try:
                     return config_defaults[name]
@@ -250,30 +286,54 @@ class ConfigWrapper:
         return f'ConfigWrapper({c})'
 
 
+_null_context = nullcontext()
+
+
 class ConfigWrapperStack:
     """A stack of `ConfigWrapper` instances."""
 
+    __slots__ = ('_config_wrapper_stack', 'tail', 'json_encoders')
+
+    tail: ConfigWrapper
+    """The last element of the stack (kept in sync as a plain attribute rather than a property, for performance)."""
+
+    json_encoders: dict[type[object], JsonEncoder] | None
+    """The `json_encoders` configuration value of the last element of the stack (kept in sync as a plain
+    attribute for performance, as this is looked up for every generated schema).
+    """
+
     def __init__(self, config_wrapper: ConfigWrapper):
         self._config_wrapper_stack: list[ConfigWrapper] = [config_wrapper]
+        self.tail = config_wrapper
+        self.json_encoders = config_wrapper._setting('json_encoders')
 
-    @property
-    def tail(self) -> ConfigWrapper:
-        return self._config_wrapper_stack[-1]
+    def push(self, config_wrapper: ConfigWrapper | ConfigDict | None) -> AbstractContextManager[None]:
+        """Push a config wrapper to the stack. To be used as a context manager (popped on exit).
 
-    @contextmanager
-    def push(self, config_wrapper: ConfigWrapper | ConfigDict | None):
+        If `config_wrapper` is `None`, this is a no-op.
+        """
+        # For performance reasons, generator-based context managers are avoided. Instead,
+        # the instance itself acts as a (re-entrant) context manager, popping the last
+        # element on exit:
         if config_wrapper is None:
-            yield
-            return
+            return _null_context
 
         if not isinstance(config_wrapper, ConfigWrapper):
             config_wrapper = ConfigWrapper(config_wrapper, check=False)
 
         self._config_wrapper_stack.append(config_wrapper)
-        try:
-            yield
-        finally:
-            self._config_wrapper_stack.pop()
+        self.tail = config_wrapper
+        self.json_encoders = config_wrapper._setting('json_encoders')
+        return self
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *exc_info: object) -> None:
+        stack = self._config_wrapper_stack
+        stack.pop()
+        self.tail = tail = stack[-1]
+        self.json_encoders = tail._setting('json_encoders')
 
 
 config_defaults = ConfigDict(
@@ -379,12 +439,18 @@ V2_RENAMED_KEYS = {
 }
 
 
+_V2_DEPRECATED_KEYS = V2_REMOVED_KEYS | V2_RENAMED_KEYS.keys()
+
+
 def check_deprecated(config_dict: ConfigDict) -> None:
     """Check for deprecated config keys and warn the user.
 
     Args:
         config_dict: The input config.
     """
+    if _V2_DEPRECATED_KEYS.isdisjoint(config_dict):
+        # Cheap pre-check for the common case (avoids building the two intersection sets below):
+        return
     deprecated_removed_keys = V2_REMOVED_KEYS & config_dict.keys()
     deprecated_renamed_keys = V2_RENAMED_KEYS.keys() & config_dict.keys()
     if deprecated_removed_keys or deprecated_renamed_keys:
