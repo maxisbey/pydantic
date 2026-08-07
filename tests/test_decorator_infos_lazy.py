@@ -1,9 +1,12 @@
 """The per-category dictionaries of `DecoratorInfos` are only materialized when accessed (most classes don't
 define any decorator). These tests pin that this is transparent through the public attributes."""
 
+import copy
+import pickle
+
 import pytest
 
-from pydantic import field_validator
+from pydantic import BaseModel, computed_field, field_serializer, field_validator, model_validator
 from pydantic._internal._decorators import DecoratorInfos
 
 CATEGORIES = (
@@ -61,6 +64,94 @@ def test_init_arguments_and_setter():
     assert infos._validators is new
 
 
+def test_model_without_decorators_keeps_categories_unmaterialized():
+    class Model(BaseModel):
+        x: int = 1
+
+    infos = Model.__dict__['__pydantic_decorators__']
+    assert all(getattr(infos, '_' + name) is None for name in CATEGORIES)
+    Model(x=2)
+    Model.model_json_schema()
+    assert all(getattr(infos, '_' + name) is None for name in CATEGORIES)
+    # Public access materializes a per-instance dictionary that external code may mutate:
+    infos.computed_fields['sentinel'] = 'value'  # pyright: ignore[reportArgumentType]
+    assert Model.__pydantic_decorators__.computed_fields == {'sentinel': 'value'}
+
+    class Other(BaseModel):
+        pass
+
+    assert Other.__pydantic_decorators__.computed_fields == {}
+    assert Other.__pydantic_decorators__.computed_fields is not Model.__pydantic_decorators__.computed_fields
+
+
+def test_model_with_decorators_and_inheritance():
+    class Parent(BaseModel):
+        x: int = 1
+
+        @field_validator('x')
+        @classmethod
+        def val_x(cls, v: int) -> int:
+            return v + 1
+
+        @model_validator(mode='after')
+        def val_model(self) -> 'Parent':
+            return self
+
+    class Child(Parent):
+        y: int = 2
+
+        @field_serializer('y')
+        def ser_y(self, v: int) -> int:
+            return v * 10
+
+        @computed_field
+        @property
+        def z(self) -> int:
+            return 3
+
+    parent_infos = Parent.__pydantic_decorators__
+    child_infos = Child.__pydantic_decorators__
+    assert list(parent_infos.field_validators) == ['val_x']
+    assert list(parent_infos.model_validators) == ['val_model']
+    assert parent_infos._field_serializers is None
+    assert parent_infos._computed_fields is None
+    assert list(child_infos.field_validators) == ['val_x']
+    assert list(child_infos.model_validators) == ['val_model']
+    assert list(child_infos.field_serializers) == ['ser_y']
+    assert list(child_infos.computed_fields) == ['z']
+    assert child_infos._validators is None
+    assert child_infos._root_validators is None
+    assert child_infos._model_serializers is None
+    assert child_infos.field_validators['val_x'] is not parent_infos.field_validators['val_x']
+
+    assert Child(x=1).model_dump() == {'x': 2, 'y': 20, 'z': 3}
+    assert Child.model_computed_fields.keys() == {'z'}
+    assert Parent.model_computed_fields == {}
+
+
+def test_copy_and_pickle_state():
+    class Model(BaseModel):
+        x: int = 1
+
+        @field_validator('x')
+        @classmethod
+        def val_x(cls, v: int) -> int:
+            return v
+
+    infos = Model.__pydantic_decorators__
+    copied = copy.copy(infos)
+    assert copied == infos
+    assert copied._validators is None
+    assert copied.field_validators is infos.field_validators
+    deep = copy.deepcopy(DecoratorInfos())
+    assert deep == DecoratorInfos()
+    assert all(getattr(deep, '_' + name) is None for name in CATEGORIES)
+    restored = pickle.loads(pickle.dumps(DecoratorInfos(computed_fields={})))
+    assert restored._computed_fields == {}
+    assert restored._validators is None
+    assert restored == DecoratorInfos()
+
+
 def test_build_for_plain_class():
     class Plain:
         @field_validator('x')
@@ -78,6 +169,63 @@ def test_build_for_plain_class():
     infos = DecoratorInfos.build(Empty, replace_wrapped_methods=False)
     assert all(getattr(infos, '_' + name) is None for name in CATEGORIES)
     assert infos == DecoratorInfos()
+
+
+def test_concurrent_first_access_yields_a_single_dictionary():
+    """Two threads doing the *first* access of a category concurrently must get the same dictionary object
+    (a thread switch is forced inside the property getter with a trace hook), so no write can be lost.
+    """
+    import sys
+    import threading
+
+    class Model(BaseModel):
+        a: int = 1
+
+    infos = Model.__pydantic_decorators__
+    assert infos._field_validators is None
+    in_getter = threading.Event()
+    release = threading.Event()
+
+    def tracer(frame, event, arg):
+        if frame.f_code.co_name == 'fget':
+
+            def local(frame, event, arg):
+                if event == 'line' and frame.f_locals.get('value') == {}:
+                    in_getter.set()
+                    release.wait(5)
+                return local
+
+            return local
+        return None
+
+    results = {}
+
+    def thread_a():
+        sys.settrace(tracer)
+        try:
+            field_validators = infos.field_validators
+        finally:
+            sys.settrace(None)
+        field_validators['added_by_A'] = 'A'
+        results['A'] = field_validators
+
+    def thread_b():
+        in_getter.wait(1)
+        # (thread A is parked inside the getter; let it resume shortly, whether this thread blocks or not)
+        threading.Timer(0.2, release.set).start()
+        field_validators = infos.field_validators
+        field_validators['added_by_B'] = 'B'
+        results['B'] = field_validators
+
+    threads = [threading.Thread(target=thread_a), threading.Thread(target=thread_b)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    final = Model.__pydantic_decorators__.field_validators
+    assert results['A'] is results['B'] is final
+    assert sorted(final) == ['added_by_A', 'added_by_B']
 
 
 def test_lazy_category_first_access_is_reentrant_on_the_same_thread():

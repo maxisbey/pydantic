@@ -8,12 +8,12 @@ import typing
 import warnings
 import weakref
 from abc import ABCMeta
-from collections.abc import Callable
-from functools import cache, partial, wraps
+from collections.abc import Callable, Mapping
+from functools import cache, wraps
 from types import FunctionType
 from typing import TYPE_CHECKING, Any, ForwardRef, Generic, Literal, NoReturn, TypeVar, cast
 
-from pydantic_core import PydanticUndefined, SchemaSerializer
+from pydantic_core import PydanticUndefined, SchemaSerializer, SchemaValidator, _pydantic_core
 from typing_extensions import (  # noqa: UP035 (for `get_args` and `get_origin`)
     TypeAliasType,
     dataclass_transform,
@@ -24,23 +24,31 @@ from typing_extensions import (  # noqa: UP035 (for `get_args` and `get_origin`)
 from typing_inspection import typing_objects
 
 from ..errors import PydanticUndefinedAnnotation, PydanticUserError
+from ..plugin._loader import get_plugins
 from ..plugin._schema_validator import create_schema_validator
-from ..warnings import GenericBeforeBaseModelWarning, PydanticDeprecatedSince20
+from ..warnings import GenericBeforeBaseModelWarning, PydanticDeprecatedSince20, PydanticDeprecatedSince210
+from ._class_namespace import type_own_dict_get
 from ._config import ConfigWrapper
 from ._decorators import DecoratorInfos, PydanticDescriptorProxy, get_attribute_from_bases, unwrap_wrapped_function
-from ._fields import collect_model_fields, is_valid_field_name, is_valid_privateattr_name, rebuild_model_fields
+from ._fields import (
+    collect_model_fields,
+    getattr_from_model_class,
+    is_valid_field_name,
+    is_valid_privateattr_name,
+    rebuild_model_fields,
+)
 from ._generate_schema import GenerateSchema, InvalidSchemaError
 from ._generics import PydanticGenericMetadata, get_model_typevars_map
 from ._import_utils import import_cached_base_model, import_cached_field_info
 from ._mock_val_ser import set_model_mocks
 from ._namespace_utils import NsResolver
-from ._signature import generate_pydantic_signature
+from ._signature import LazySignature
 from ._typing_extra import (
     eval_type,
     is_classvar_annotation,
     parent_frame_namespace,
 )
-from ._utils import LazyClassAttribute, SafeGetItemProxy
+from ._utils import SafeGetItemProxy
 
 if TYPE_CHECKING:
     from ..fields import Field as PydanticModelField
@@ -55,20 +63,37 @@ else:
 object_setattr = object.__setattr__
 
 
+_dict_setitem = dict.__setitem__
+
+
 class _ModelNamespaceDict(dict):
     """A dictionary subclass that intercepts attribute setting on model classes and
     warns about overriding of decorators.
+
+    This is the pure Python version of `pydantic-core`'s `_ModelNamespaceDict` (implementing `__setitem__()`
+    -- called for every assignment of every model class body -- natively), used on Python implementations
+    other than CPython (available as `_PythonModelNamespaceDict`, see below).
     """
 
     def __setitem__(self, k: str, v: object) -> None:
-        existing: Any = self.get(k, None)
-        if existing and v is not existing and isinstance(existing, PydanticDescriptorProxy):
-            warnings.warn(
-                f'`{k}` overrides an existing Pydantic `{existing.decorator_info.decorator_repr}` decorator',
-                stacklevel=2,
-            )
+        # Called for every assignment in a model class body, so this is kept as cheap as possible
+        # for the common case of a name not already present in the namespace:
+        if k in self:
+            existing: Any = self.get(k, None)
+            if existing and v is not existing and isinstance(existing, PydanticDescriptorProxy):
+                warnings.warn(
+                    f'`{k}` overrides an existing Pydantic `{existing.decorator_info.decorator_repr}` decorator',
+                    stacklevel=2,
+                )
 
-        return super().__setitem__(k, v)
+        _dict_setitem(self, k, v)
+
+
+_PythonModelNamespaceDict = _ModelNamespaceDict
+# On CPython, `pydantic-core` provides this same `dict` subclass with `__setitem__()` implemented natively.
+# As the mapping returned by `ModelMetaclass.__prepare__()`, every name bound while executing the body of
+# a model class goes through it, and a Python-level `__setitem__()` call for each of them is measurably slower.
+_ModelNamespaceDict = getattr(_pydantic_core, '_ModelNamespaceDict', _PythonModelNamespaceDict)
 
 
 def NoInitField(
@@ -140,8 +165,9 @@ class ModelMetaclass(ABCMeta):
 
             config_wrapper = ConfigWrapper.for_model(bases, namespace, raw_annotations, kwargs)
             namespace['model_config'] = config_wrapper.config_dict
+            ignored_types, defer_build, frozen = config_wrapper._settings('ignored_types', 'defer_build', 'frozen')
             private_attributes = inspect_namespace(
-                namespace, raw_annotations, config_wrapper.ignored_types, class_vars, base_field_names
+                namespace, raw_annotations, ignored_types, class_vars, base_field_names
             )
             if private_attributes or base_private_attributes:
                 original_model_post_init = get_model_post_init(namespace, bases)
@@ -163,7 +189,7 @@ class ModelMetaclass(ABCMeta):
             namespace['__class_vars__'] = class_vars
             namespace['__private_attributes__'] = {**base_private_attributes, **private_attributes}
 
-            cls = cast('type[BaseModel]', super().__new__(mcs, cls_name, bases, namespace, **kwargs))
+            cls: type[BaseModel] = super().__new__(mcs, cls_name, bases, namespace, **kwargs)  # pyright: ignore[reportAssignmentType]
             BaseModel_ = import_cached_base_model()
 
             mro = cls.__mro__
@@ -176,22 +202,26 @@ class ModelMetaclass(ABCMeta):
                     stacklevel=2,
                 )
 
-            cls.__pydantic_custom_init__ = not getattr(cls.__init__, '__pydantic_base_init__', False)
-            cls.__pydantic_post_init__ = (
-                None if cls.model_post_init is BaseModel_.model_post_init else 'model_post_init'
-            )
+            custom_init = not getattr(cls.__init__, '__pydantic_base_init__', False)
+            post_init = None if cls.model_post_init is BaseModel_.model_post_init else 'model_post_init'
 
-            cls.__pydantic_setattr_handlers__ = {}
-
-            cls.__pydantic_decorators__ = DecoratorInfos.build(cls, replace_wrapped_methods=True)
-            cls.__pydantic_decorators__.update_from_config(config_wrapper)
+            decorators = DecoratorInfos.build(cls)  # (with `replace_wrapped_methods=True`, the default)
+            if decorators._computed_fields:
+                decorators.update_from_config(config_wrapper)
 
             # Use the getattr below to grab the __parameters__ from the `typing.Generic` parent class
+            generic_metadata: PydanticGenericMetadata
             if __pydantic_generic_metadata__:
-                cls.__pydantic_generic_metadata__ = __pydantic_generic_metadata__
+                generic_metadata = __pydantic_generic_metadata__
             else:
-                parent_parameters = getattr(cls, '__pydantic_generic_metadata__', {}).get('parameters', ())
-                parameters = getattr(cls, '__parameters__', None) or parent_parameters
+                if mcs is ModelMetaclass:
+                    parent_parameters = getattr_from_model_class(cls, '__pydantic_generic_metadata__', {}).get(
+                        'parameters', ()
+                    )
+                    parameters = getattr_from_model_class(cls, '__parameters__', None) or parent_parameters
+                else:
+                    parent_parameters = getattr(cls, '__pydantic_generic_metadata__', {}).get('parameters', ())
+                    parameters = getattr(cls, '__parameters__', None) or parent_parameters
                 if parameters and parent_parameters and not all(x in parameters for x in parent_parameters):
                     from ..root_model import RootModelRootType
 
@@ -229,12 +259,19 @@ class ModelMetaclass(ABCMeta):
                             )
                     raise TypeError(error_message)
 
-                cls.__pydantic_generic_metadata__ = {
+                generic_metadata = {
                     'origin': None,
                     'args': (),
                     'parameters': parameters,
                 }
 
+            # The class attributes are set next to each other on purpose: setting an attribute on a class
+            # invalidates its attribute lookup cache, so interleaving lookups on `cls` with these is slower.
+            cls.__pydantic_custom_init__ = custom_init
+            cls.__pydantic_post_init__ = post_init
+            cls.__pydantic_setattr_handlers__ = {}
+            cls.__pydantic_decorators__ = decorators
+            cls.__pydantic_generic_metadata__ = generic_metadata
             cls.__pydantic_complete__ = False  # Ensure this specific class gets completed
 
             # preserve `__set_name__` protocol defined in https://peps.python.org/pep-0487
@@ -243,22 +280,31 @@ class ModelMetaclass(ABCMeta):
                 obj.__set_name__(cls, name)
 
             if __pydantic_reset_parent_namespace__:
-                cls.__pydantic_parent_namespace__ = build_lenient_weakvaluedict(parent_frame_namespace())
-            parent_namespace: dict[str, Any] | None = getattr(cls, '__pydantic_parent_namespace__', None)
-            if isinstance(parent_namespace, dict):
+                parent_namespace: dict[str, Any] | None = parent_frame_namespace()
+                if parent_namespace is not None:
+                    parent_namespace = build_lenient_weakvaluedict(parent_namespace)
+                cls.__pydantic_parent_namespace__ = parent_namespace
+            else:
+                parent_namespace = getattr(cls, '__pydantic_parent_namespace__', None)
+            if parent_namespace is not None and isinstance(parent_namespace, dict):
                 parent_namespace = unpack_lenient_weakvaluedict(parent_namespace)
 
-            ns_resolver = NsResolver(parent_namespace=parent_namespace)
+            ns_resolver = NsResolver(None, parent_namespace)  # (positional arguments as this is slightly cheaper)
+            typevars_map = get_model_typevars_map(cls)
 
-            set_model_fields(cls, config_wrapper=config_wrapper, ns_resolver=ns_resolver)
+            fields_complete = set_model_fields(
+                cls, config_wrapper=config_wrapper, ns_resolver=ns_resolver, typevars_map=typevars_map
+            )
 
             # This is also set in `complete_model_class()`, after schema gen because they are recreated.
             # We set them here as well for backwards compatibility:
-            cls.__pydantic_computed_fields__ = {
-                k: v.info for k, v in cls.__pydantic_decorators__.computed_fields.items()
-            }
+            cls.__pydantic_computed_fields__ = (
+                {k: v.info for k, v in computed_fields.items()}
+                if (computed_fields := decorators._computed_fields)
+                else {}
+            )
 
-            if config_wrapper.defer_build:
+            if defer_build:
                 set_model_mocks(cls)
             else:
                 # Any operation that requires accessing the field infos instances should be put inside
@@ -269,9 +315,11 @@ class ModelMetaclass(ABCMeta):
                     ns_resolver,
                     raise_errors=False,
                     create_model_module=_create_model_module,
+                    typevars_map=typevars_map,
+                    fields_complete=fields_complete,
                 )
 
-            if config_wrapper.frozen and '__hash__' not in namespace:
+            if frozen and '__hash__' not in namespace:
                 set_default_hash_func(cls, bases)
 
             # using super(cls, cls) on the next line ensures we only call the parent class's __pydantic_init_subclass__
@@ -294,6 +342,8 @@ class ModelMetaclass(ABCMeta):
 
         def __getattr__(self, item: str) -> Any:
             """This is necessary to keep attribute access working for class attribute access."""
+            # Note: `_fields._getattr_from_model_class()` and the `pydantic-core` implementations (among which the
+            # attribute access slot installed on this exact class below) mirror this logic and must be kept in sync.
             private_attributes = self.__dict__.get('__private_attributes__')
             if private_attributes and item in private_attributes:
                 return private_attributes[item]
@@ -326,11 +376,15 @@ class ModelMetaclass(ABCMeta):
         class_vars: set[str] = set()
         private_attributes: dict[str, ModelPrivateAttr] = {}
         for base in bases:
-            if issubclass(base, BaseModel) and base is not BaseModel:
+            if base is not BaseModel and issubclass(base, BaseModel):
                 # model_fields might not be defined yet in the case of generics, so we use getattr here:
-                field_names.update(getattr(base, '__pydantic_fields__', {}).keys())
-                class_vars.update(base.__class_vars__)
-                private_attributes.update(base.__private_attributes__)
+                base_fields = getattr(base, '__pydantic_fields__', None)
+                if base_fields:
+                    field_names.update(base_fields)
+                if base_class_vars := base.__class_vars__:
+                    class_vars.update(base_class_vars)
+                if base_private_attributes := base.__private_attributes__:
+                    private_attributes.update(base_private_attributes)
         return field_names, class_vars, private_attributes
 
     @property
@@ -351,24 +405,38 @@ class ModelMetaclass(ABCMeta):
 
         This is a private attribute, not meant to be used outside Pydantic.
         """
-        if '__pydantic_fields__' not in self.__dict__:
+        field_infos: dict[str, FieldInfo] | None = type_own_dict_get(self, '__pydantic_fields__', None)
+        if field_infos is None:
             return False
 
-        field_infos = cast('dict[str, FieldInfo]', self.__pydantic_fields__)  # pyright: ignore[reportAttributeAccessIssue]
+        pydantic_extra_info: PydanticExtraInfo | None = self.__pydantic_extra_info__  # pyright: ignore[reportAttributeAccessIssue]
+        if pydantic_extra_info is not None and not pydantic_extra_info.complete:
+            return False
 
-        pydantic_extra_info = cast('PydanticExtraInfo | None', self.__pydantic_extra_info__)  # pyright: ignore[reportAttributeAccessIssue]
-        if pydantic_extra_info is not None:
-            extra_complete = pydantic_extra_info.complete
-        else:
-            extra_complete = True
-
-        return all(field_info._complete for field_info in field_infos.values()) and extra_complete
+        for field_info in field_infos.values():
+            if not field_info._complete:
+                return False
+        return True
 
     def __dir__(self) -> list[str]:
         attributes = list(super().__dir__())
         if '__fields__' in attributes:
             attributes.remove('__fields__')
         return attributes
+
+
+# A Python-level `__getattr__()` on a metaclass makes CPython use a generic slot function for *every* attribute access
+# on its classes (`type.__getattribute__()` called through a temporary method wrapper, and for a missing attribute a
+# formatted `AttributeError`, cleared to call `__getattr__()` in a Python frame, which raises again), several times
+# the cost of an attribute access on a plain class -- and class attribute accesses on models are ubiquitous during class
+# creation, schema generation and at runtime. On CPython, `pydantic-core` implements the equivalent of that generic
+# slot plus `ModelMetaclass.__getattr__()` as a C function, set as the slot of this exact type object: metaclasses
+# deriving from `ModelMetaclass` (for which CPython computes the generic slot from the `__getattr__()` above, or from
+# their own `__getattr__()`/`__getattribute__()`) and later assignments of these methods on `ModelMetaclass` (which
+# make CPython recompute the slot) behave exactly as with the Python method alone.
+_install_model_metaclass_getattro = getattr(_pydantic_core, '_install_model_metaclass_getattro', None)
+if _install_model_metaclass_getattro is not None:  # pragma: no branch
+    _install_model_metaclass_getattro(ModelMetaclass)
 
 
 def init_private_attributes(self: BaseModel, context: Any, /) -> None:
@@ -435,11 +503,13 @@ def inspect_namespace(  # noqa C901
             - If a field does not have a type annotation.
             - If a field on base class was overridden by a non-annotated attribute.
     """
-    from ..fields import ModelPrivateAttr, PrivateAttr
+    ModelPrivateAttr, PrivateAttr = _import_private_attr()
 
     FieldInfo = import_cached_field_info()
+    private_attr_or_field_info_types = (ModelPrivateAttr, FieldInfo)
 
-    all_ignored_types = ignored_types + default_ignored_types()
+    # (the concatenation is only skipped for the default -- or an equal -- value: anything else behaves as before)
+    all_ignored_types = default_ignored_types() if ignored_types == () else ignored_types + default_ignored_types()
 
     private_attributes: dict[str, ModelPrivateAttr] = {}
 
@@ -448,7 +518,25 @@ def inspect_namespace(  # noqa C901
 
     ignored_names: set[str] = set()
     for var_name, value in list(namespace.items()):
+        # Note: `value.__class__ in _PLAIN_VALUE_TYPES or not isinstance(value, ...)` is a cheaper equivalent of the
+        # `isinstance()` check alone (which is relatively expensive when negative), see `_PLAIN_VALUE_TYPES`.
+        if var_name.startswith('__') and (
+            value.__class__ in _PLAIN_VALUE_TYPES or not isinstance(value, private_attr_or_field_info_types)
+        ):
+            # Fast path for dunder names (`__module__`, `__qualname__`, `__annotations__`, etc.), which make up for
+            # the majority of the namespace. Unless a private attribute or field is assigned to them (an error, see below),
+            # they are irrelevant here (`ignored_names` is only used for valid private attribute names, i.e. not dunders).
+            continue
         if var_name == 'model_config' or var_name == '__pydantic_extra__':
+            continue
+        elif (
+            var_name in raw_annotations
+            and not var_name.startswith('_')
+            and (value.__class__ in _PLAIN_VALUE_TYPES or not isinstance(value, ModelPrivateAttr))
+        ):
+            # Fast path for the assignment of an annotated, valid field name (i.e. a field with a default
+            # value), which make up for most of the remaining namespace items: none of the branches below
+            # has any effect for these (`ignored_names` is only relevant for private attribute names).
             continue
         elif (
             isinstance(value, type)
@@ -510,7 +598,8 @@ def inspect_namespace(  # noqa C901
 
     for ann_name, ann_type in raw_annotations.items():
         if (
-            is_valid_privateattr_name(ann_name)
+            # Inlined version of `is_valid_privateattr_name()`:
+            (ann_name.startswith('_') and not ann_name.startswith('__'))
             and ann_name not in private_attributes
             and ann_name not in ignored_names
             # This condition can be a false negative when `ann_type` is stringified,
@@ -535,7 +624,13 @@ def inspect_namespace(  # noqa C901
 
             if typing_objects.is_annotated(get_origin(ann_type)):
                 _, *metadata = get_args(ann_type)
-                private_attr = next((v for v in metadata if isinstance(v, ModelPrivateAttr)), None)
+                # A plain loop rather than `next()` over a generator expression, which would make
+                # `ModelPrivateAttr` a cell variable allocated on every call of this function:
+                private_attr = None
+                for v in metadata:
+                    if isinstance(v, ModelPrivateAttr):
+                        private_attr = v
+                        break
                 if private_attr is not None:
                     private_attributes[ann_name] = private_attr
                     continue
@@ -577,15 +672,19 @@ def set_model_fields(
     cls: type[BaseModel],
     config_wrapper: ConfigWrapper,
     ns_resolver: NsResolver,
-) -> None:
+    typevars_map: Mapping[TypeVar, Any],
+) -> bool:
     """Collect and set `cls.__pydantic_fields__` and `cls.__class_vars__`.
 
     Args:
         cls: BaseModel or dataclass.
         config_wrapper: The config wrapper instance.
         ns_resolver: Namespace resolver to use when getting model annotations.
+        typevars_map: A dictionary mapping type variables to their concrete types.
+
+    Returns:
+        Whether the fields are complete, i.e. what the `cls.__pydantic_fields_complete__` property would compute.
     """
-    typevars_map = get_model_typevars_map(cls)
     fields, pydantic_extra_info, class_vars = collect_model_fields(
         cls, config_wrapper, ns_resolver, typevars_map=typevars_map
     )
@@ -593,6 +692,13 @@ def set_model_fields(
     cls.__pydantic_fields__ = fields
     cls.__pydantic_extra_info__ = pydantic_extra_info
     cls.__class_vars__.update(class_vars)
+
+    fields_complete = pydantic_extra_info is None or pydantic_extra_info.complete
+    if fields_complete:
+        for field_info in fields.values():
+            if not field_info._complete:
+                fields_complete = False
+                break
 
     for k in class_vars:
         # Class vars should not be private attributes
@@ -606,6 +712,8 @@ def set_model_fields(
         if value is not None and value.default is not PydanticUndefined:
             setattr(cls, k, value.default)
 
+    return fields_complete
+
 
 def complete_model_class(
     cls: type[BaseModel],
@@ -616,6 +724,8 @@ def complete_model_class(
     call_on_complete_hook: bool = True,
     create_model_module: str | None = None,
     is_force_rebuild: bool = False,
+    typevars_map: Mapping[TypeVar, Any] | None = None,
+    fields_complete: bool | None = None,
 ) -> bool:
     """Finish building a model class.
 
@@ -631,6 +741,8 @@ def complete_model_class(
         create_model_module: The module of the class to be created, if created by `create_model`.
         is_force_rebuild: Whether the model is being force-rebuilt (if True, pre-built serializers and
             validators are not used, to avoid stale references).
+        typevars_map: The model typevars map, if already computed by the caller.
+        fields_complete: What `cls.__pydantic_fields_complete__` is, if already known by the caller.
 
     Returns:
         `True` if the model is successfully completed, else `False`.
@@ -639,9 +751,12 @@ def complete_model_class(
         PydanticUndefinedAnnotation: If `PydanticUndefinedAnnotation` occurs during core schema generation
             and `raise_errors` is True.
     """
-    typevars_map = get_model_typevars_map(cls)
+    if typevars_map is None:
+        typevars_map = get_model_typevars_map(cls)
 
-    if not cls.__pydantic_fields_complete__:
+    if fields_complete is None:
+        fields_complete = cls.__pydantic_fields_complete__
+    if not fields_complete:
         # Note: when coming from `ModelMetaclass.__new__()`, this results in fields being built twice.
         # We do so a second time here so that we can get the ``NameError`` for the specific undefined annotation.
         # Alternatively, we could let `GenerateSchema()` raise the error, but there are cases where incomplete
@@ -671,6 +786,8 @@ def complete_model_class(
         config_wrapper,
         ns_resolver,
         typevars_map,
+        # The fields are now known to be complete:
+        _model_being_completed=cls,
     )
 
     try:
@@ -681,7 +798,21 @@ def complete_model_class(
         set_model_mocks(cls, f'`{e.name}`' if e.name is not None else None)
         return False
 
-    core_config = config_wrapper.core_config(title=cls.__name__)
+    known_core_config = gen_schema._model_being_completed_core_config
+    if known_core_config is not None and known_core_config[0] is config_wrapper.config_dict:
+        # The core config was already computed from this exact config (and title) during schema
+        # generation, and snapshotted before anything else could touch it. Only the (idempotent)
+        # computation is skipped: a distinct object is still used, and the deprecation warning it
+        # may emit is still emitted from here as well.
+        core_config = known_core_config[1]
+        if config_wrapper.config_dict.get('schema_generator') is not None:
+            warnings.warn(
+                'The `schema_generator` setting has been deprecated since v2.10. This setting no longer has any effect.',
+                PydanticDeprecatedSince210,
+                stacklevel=1,
+            )
+    else:
+        core_config = config_wrapper.core_config(title=cls.__name__)
 
     try:
         schema = gen_schema.clean_schema(schema)
@@ -691,37 +822,39 @@ def complete_model_class(
 
     # This needs to happen *after* model schema generation, as the return types
     # of the properties are evaluated and the `ComputedFieldInfo` are recreated:
-    cls.__pydantic_computed_fields__ = {k: v.info for k, v in cls.__pydantic_decorators__.computed_fields.items()}
+    # (the private `DecoratorInfos` slots are `None` for empty categories, see `_lazy_dict_slot()`)
+    cls.__pydantic_computed_fields__ = (
+        {k: v.info for k, v in computed_fields.items()}
+        if (computed_fields := cls.__pydantic_decorators__._computed_fields)
+        else {}
+    )
 
     set_deprecated_descriptors(cls)
 
     cls.__pydantic_core_schema__ = schema
 
-    cls.__pydantic_validator__ = create_schema_validator(
-        schema,
-        cls,
-        create_model_module or cls.__module__,
-        cls.__qualname__,
-        'create_model' if create_model_module else 'BaseModel',
-        core_config,
-        config_wrapper.plugin_settings,
-        _use_prebuilt=not is_force_rebuild,
-    )
-    cls.__pydantic_serializer__ = SchemaSerializer(schema, core_config, _use_prebuilt=not is_force_rebuild)
+    if get_plugins():
+        cls.__pydantic_validator__ = create_schema_validator(
+            schema,
+            cls,
+            create_model_module or cls.__module__,
+            cls.__qualname__,
+            'create_model' if create_model_module else 'BaseModel',
+            core_config,
+            config_wrapper.plugin_settings,
+            _use_prebuilt=not is_force_rebuild,
+        )
+    else:
+        # What `create_schema_validator()` comes down to without plugins, minus the cost of the call and of
+        # computing its arguments (`_use_prebuilt` passed positionally: no kwargs dict):
+        cls.__pydantic_validator__ = SchemaValidator(schema, core_config, not is_force_rebuild)
+    cls.__pydantic_serializer__ = SchemaSerializer(schema, core_config, not is_force_rebuild)
 
     # set __signature__ attr only for model class, but not for its instances
     # (because instances can define `__call__`, and `inspect.signature` shouldn't
     # use the `__signature__` attribute and instead generate from `__call__`).
-    cls.__signature__ = LazyClassAttribute(
-        '__signature__',
-        partial(
-            generate_pydantic_signature,
-            init=cls.__init__,
-            fields=cls.__pydantic_fields__,
-            validate_by_name=config_wrapper.validate_by_name,
-            extra=config_wrapper.extra,
-        ),
-    )
+    validate_by_name, extra = config_wrapper._settings('validate_by_name', 'extra')
+    cls.__signature__ = LazySignature(cls.__init__, cls.__pydantic_fields__, validate_by_name, extra)
 
     cls.__pydantic_complete__ = True
 
@@ -733,8 +866,13 @@ def complete_model_class(
 
 def set_deprecated_descriptors(cls: type[BaseModel]) -> None:
     """Set data descriptors on the class for deprecated fields."""
+    FieldInfo = import_cached_field_info()
     for field, field_info in cls.__pydantic_fields__.items():
-        if (msg := field_info.deprecation_message) is not None:
+        # (for the exact class, `deprecated=None` is known to mean no message without calling the property;
+        # a subclass may override `deprecation_message`)
+        if (field_info.deprecated is not None or field_info.__class__ is not FieldInfo) and (
+            msg := field_info.deprecation_message
+        ) is not None:
             desc = _DeprecatedFieldDescriptor(msg)
             desc.__set_name__(cls, field)
             setattr(cls, field, desc)
@@ -860,6 +998,37 @@ def unpack_lenient_weakvaluedict(d: dict[str, Any] | None) -> dict[str, Any] | N
         else:
             result[k] = v
     return result
+
+
+_PLAIN_VALUE_TYPES: set[type[Any]] = {
+    str,
+    int,
+    float,
+    bool,
+    bytes,
+    tuple,
+    list,
+    dict,
+    set,
+    frozenset,
+    type(None),
+    FunctionType,
+}
+"""Builtin types commonly found (as exact types) amongst the values of a class namespace (module and qualified names,
+docstring, annotations, field default values, methods, etc.).
+
+An object whose class is *exactly* one of these can't be an instance (in the `isinstance()` sense, including through
+`__class__`) of the classes Pydantic looks for in namespaces (`FieldInfo`, `ModelPrivateAttr`, `PydanticDescriptorProxy`),
+which is used to skip such (relatively expensive when negative) `isinstance()` checks.
+"""
+
+
+@cache
+def _import_private_attr() -> tuple[type[ModelPrivateAttr], Callable[..., Any]]:
+    """Return the `ModelPrivateAttr` class and `PrivateAttr` function (avoids paying for a local import on every call)."""
+    from ..fields import ModelPrivateAttr, PrivateAttr
+
+    return ModelPrivateAttr, PrivateAttr
 
 
 @cache

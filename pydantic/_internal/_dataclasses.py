@@ -8,7 +8,6 @@ import sys
 import warnings
 from collections.abc import Generator
 from contextlib import contextmanager
-from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, TypeAlias, cast
 
 from pydantic_core import (
@@ -29,8 +28,7 @@ from ._generate_schema import GenerateSchema, InvalidSchemaError
 from ._generics import get_standard_typevars_map
 from ._mock_val_ser import set_dataclass_mocks
 from ._namespace_utils import NsResolver
-from ._signature import generate_pydantic_signature
-from ._utils import LazyClassAttribute
+from ._signature import LazySignature
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance as StandardDataclass
@@ -147,18 +145,14 @@ def complete_dataclass(
     # set __signature__ attr only for the class, but not for its instances
     # (because instances can define `__call__`, and `inspect.signature` shouldn't
     # use the `__signature__` attribute and instead generate from `__call__`).
-    cls.__signature__ = LazyClassAttribute(
-        '__signature__',
-        partial(
-            generate_pydantic_signature,
-            # It's important that we reference the `original_init` here,
-            # as it is the one synthesized by the stdlib `dataclass` module:
-            init=original_init,
-            fields=cls.__pydantic_fields__,  # type: ignore
-            validate_by_name=config_wrapper.validate_by_name,
-            extra=config_wrapper.extra,
-            is_dataclass=True,
-        ),
+    cls.__signature__ = LazySignature(
+        # init: it's important that we reference the `original_init` here,
+        # as it is the one synthesized by the stdlib `dataclass` module:
+        original_init,
+        cls.__pydantic_fields__,  # type: ignore
+        config_wrapper.validate_by_name,
+        config_wrapper.extra,
+        is_dataclass=True,
     )
 
     try:

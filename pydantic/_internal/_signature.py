@@ -163,6 +163,58 @@ def _generate_signature_parameters(  # noqa: C901 (ignore complexity, could use 
     return merged_params
 
 
+if TYPE_CHECKING:
+
+    def LazySignature(
+        init: Callable[..., None],
+        fields: dict[str, FieldInfo],
+        validate_by_name: bool,
+        extra: ExtraValues | None,
+        is_dataclass: bool = False,
+    ) -> Signature: ...
+
+else:
+
+    class LazySignature:
+        """A descriptor for the lazily generated `__signature__` of Pydantic models and dataclasses.
+
+        The signature is only accessible on the class (hidden from instances, because instances can define
+        `__call__`, and `inspect.signature()` shouldn't use the `__signature__` attribute in that case), and
+        is computed (as `generate_pydantic_signature()` with the stored arguments) and cached during the
+        first access.
+
+        This is equivalent to `LazyClassAttribute('__signature__', generate_pydantic_signature, (<args>))`,
+        but holds the arguments directly (a single retained object per class instead of two).
+        """
+
+        __slots__ = ('init', 'fields', 'validate_by_name', 'extra', 'is_dataclass', '_value')
+
+        def __init__(self, init, fields, validate_by_name, extra, is_dataclass=False):
+            self.init = init
+            self.fields = fields
+            self.validate_by_name = validate_by_name
+            self.extra = extra
+            self.is_dataclass = is_dataclass
+
+        @property
+        def value(self):
+            try:
+                return self._value
+            except AttributeError:
+                value = self._value = generate_pydantic_signature(
+                    self.init, self.fields, self.validate_by_name, self.extra, self.is_dataclass
+                )
+                return value
+
+        def __get__(self, instance, owner):
+            if instance is None:
+                try:
+                    return self._value
+                except AttributeError:
+                    return self.value
+            raise AttributeError(f"'__signature__' attribute of {owner.__name__!r} is class-only")
+
+
 def generate_pydantic_signature(
     init: Callable[..., None],
     fields: dict[str, FieldInfo],

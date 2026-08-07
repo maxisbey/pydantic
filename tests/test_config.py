@@ -1001,3 +1001,48 @@ def test_dynamic_default() -> None:
         model_config = ConfigDict(validate_by_alias=False)
 
     assert Model.model_config == {'validate_by_alias': False, 'validate_by_name': True}
+
+
+def test_core_config_mutated_in_model_core_schema_hook_only_affects_the_schema():
+    """The top-level core config given to the `SchemaValidator`/`SchemaSerializer` of a model is computed from
+    `model_config` independently of the `'config'` embedded in the model schema, which an overridden
+    `__get_pydantic_core_schema__()` may mutate in place.
+    """
+    from datetime import timedelta
+
+    class E(BaseModel):
+        model_config = ConfigDict(extra='allow')
+        x: int = 0
+
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source, handler):
+            schema = handler(source)
+            schema['config']['ser_json_timedelta'] = 'float'
+            schema['config']['ser_json_bytes'] = 'base64'
+            return schema
+
+    e = E(x=1, extra_td=timedelta(seconds=90), extra_b=b'\x00\x01')
+    assert e.model_dump_json() == '{"x":1,"extra_td":"PT1M30S","extra_b":"\\u0000\\u0001"}'
+
+    class H(BaseModel):
+        x: int
+
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source, handler):
+            schema = handler(source)
+            schema['config']['hide_input_in_errors'] = True
+            schema['config']['validation_error_cause'] = True
+            schema['config']['title'] = 'HookTitle'
+            return schema
+
+    assert H.__pydantic_core_schema__['config']['title'] == 'HookTitle'
+    assert H.__pydantic_validator__.title == 'H'
+    with pytest.raises(ValidationError) as exc_info:
+        H(x='not-int')
+    assert exc_info.value.title == 'H'
+    assert 'input_value=' in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+
+    H.model_rebuild(force=True)
+    assert H.__pydantic_validator__.title == 'H'
+    assert TypeAdapter(H).validator.title == 'H'

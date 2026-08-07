@@ -281,3 +281,34 @@ def test_deprecated_field_with_assignment() -> None:
 
     assert isinstance(Model.model_fields['a'].deprecated, deprecated)
     assert Model.model_fields['a'].deprecated.message == 'test'
+
+
+def test_field_info_subclass_overriding_deprecation_message() -> None:
+    """The (public) `deprecation_message` property is what decides whether a field is deprecated, also for
+    `FieldInfo` subclasses overriding it while leaving `deprecated` unset.
+    """
+    from pydantic.fields import FieldInfo
+
+    class AlwaysDeprecated(FieldInfo):
+        @property
+        def deprecation_message(self) -> str:
+            return 'always-deprecated'
+
+    class Model(BaseModel):
+        z: int = AlwaysDeprecated(default=0)
+
+    assert type(Model.model_fields['z']) is AlwaysDeprecated
+    assert Model.model_fields['z'].deprecated is None
+    with pytest.warns(DeprecationWarning, match='^always-deprecated$'):
+        assert Model().z == 0
+
+    class CustomMessage(FieldInfo):
+        @property
+        def deprecation_message(self) -> str:
+            return 'custom-msg'
+
+    class Model2(BaseModel):
+        z: int = CustomMessage(default=0, deprecated=True)
+
+    with pytest.warns(DeprecationWarning, match='^custom-msg$'):
+        assert Model2().z == 0

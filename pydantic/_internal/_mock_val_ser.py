@@ -148,6 +148,46 @@ def set_type_adapter_mocks(adapter: TypeAdapter) -> None:
     )
 
 
+class _RebuildModelAndGetAttribute:
+    """The `attempt_rebuild` callable of the mocks set on an incomplete Pydantic model: try rebuilding
+    the model, and return the now set attribute if it succeeded.
+
+    This is a (cheap to create) equivalent of a closure over the class and attribute name. It is called
+    from the mock's method accessed by the user, hence the parent namespace depth of 5 (this `__call__()`
+    frame, the mock frame, and then the user's frames).
+    """
+
+    __slots__ = ('_cls', '_attribute')
+
+    def __init__(self, cls: type[BaseModel], attribute: str, /) -> None:
+        self._cls = cls
+        self._attribute = attribute
+
+    def __call__(self) -> Any | None:
+        cls = self._cls
+        if cls.model_rebuild(raise_errors=False, _parent_namespace_depth=5) is not False:
+            return getattr(cls, self._attribute)
+        return None
+
+
+class _RebuildDataclassAndGetAttribute:
+    """Same as `_RebuildModelAndGetAttribute`, for Pydantic dataclasses."""
+
+    __slots__ = ('_cls', '_attribute')
+
+    def __init__(self, cls: type[PydanticDataclass], attribute: str, /) -> None:
+        self._cls = cls
+        self._attribute = attribute
+
+    def __call__(self) -> Any | None:
+        from ..dataclasses import rebuild_dataclass
+
+        cls = self._cls
+        if rebuild_dataclass(cls, raise_errors=False, _parent_namespace_depth=5) is not False:
+            return getattr(cls, self._attribute)
+        return None
+
+
 def set_model_mocks(cls: type[BaseModel], undefined_name: str | None = None) -> None:
     """Set `__pydantic_core_schema__`, `__pydantic_validator__` and `__pydantic_serializer__` to mock core types on a model.
 
@@ -162,30 +202,22 @@ def set_model_mocks(cls: type[BaseModel], undefined_name: str | None = None) -> 
         f' then call `{cls.__name__}.model_rebuild()`.'
     )
 
-    def attempt_rebuild_fn(attr_fn: Callable[[type[BaseModel]], T]) -> Callable[[], T | None]:
-        def handler() -> T | None:
-            if cls.model_rebuild(raise_errors=False, _parent_namespace_depth=5) is not False:
-                return attr_fn(cls)
-            return None
-
-        return handler
-
     cls.__pydantic_core_schema__ = MockCoreSchema(  # pyright: ignore[reportAttributeAccessIssue]
         undefined_type_error_message,
         code='class-not-fully-defined',
-        attempt_rebuild=attempt_rebuild_fn(lambda c: c.__pydantic_core_schema__),
+        attempt_rebuild=_RebuildModelAndGetAttribute(cls, '__pydantic_core_schema__'),
     )
     cls.__pydantic_validator__ = MockValSer(  # pyright: ignore[reportAttributeAccessIssue]
         undefined_type_error_message,
         code='class-not-fully-defined',
         val_or_ser='validator',
-        attempt_rebuild=attempt_rebuild_fn(lambda c: c.__pydantic_validator__),
+        attempt_rebuild=_RebuildModelAndGetAttribute(cls, '__pydantic_validator__'),
     )
     cls.__pydantic_serializer__ = MockValSer(  # pyright: ignore[reportAttributeAccessIssue]
         undefined_type_error_message,
         code='class-not-fully-defined',
         val_or_ser='serializer',
-        attempt_rebuild=attempt_rebuild_fn(lambda c: c.__pydantic_serializer__),
+        attempt_rebuild=_RebuildModelAndGetAttribute(cls, '__pydantic_serializer__'),
     )
 
 
@@ -196,8 +228,6 @@ def set_dataclass_mocks(cls: type[PydanticDataclass], undefined_name: str | None
         cls: The model class to set the mocks on
         undefined_name: Name of the undefined thing, used in error messages
     """
-    from ..dataclasses import rebuild_dataclass
-
     undefined_name = undefined_name if undefined_name is not None else 'all referenced types'
 
     undefined_type_error_message = (
@@ -205,28 +235,20 @@ def set_dataclass_mocks(cls: type[PydanticDataclass], undefined_name: str | None
         f' then call `pydantic.dataclasses.rebuild_dataclass({cls.__name__})`.'
     )
 
-    def attempt_rebuild_fn(attr_fn: Callable[[type[PydanticDataclass]], T]) -> Callable[[], T | None]:
-        def handler() -> T | None:
-            if rebuild_dataclass(cls, raise_errors=False, _parent_namespace_depth=5) is not False:
-                return attr_fn(cls)
-            return None
-
-        return handler
-
     cls.__pydantic_core_schema__ = MockCoreSchema(  # pyright: ignore[reportAttributeAccessIssue]
         undefined_type_error_message,
         code='class-not-fully-defined',
-        attempt_rebuild=attempt_rebuild_fn(lambda c: c.__pydantic_core_schema__),
+        attempt_rebuild=_RebuildDataclassAndGetAttribute(cls, '__pydantic_core_schema__'),
     )
     cls.__pydantic_validator__ = MockValSer(  # pyright: ignore[reportAttributeAccessIssue]
         undefined_type_error_message,
         code='class-not-fully-defined',
         val_or_ser='validator',
-        attempt_rebuild=attempt_rebuild_fn(lambda c: c.__pydantic_validator__),
+        attempt_rebuild=_RebuildDataclassAndGetAttribute(cls, '__pydantic_validator__'),
     )
     cls.__pydantic_serializer__ = MockValSer(  # pyright: ignore[reportAttributeAccessIssue]
         undefined_type_error_message,
         code='class-not-fully-defined',
         val_or_ser='serializer',
-        attempt_rebuild=attempt_rebuild_fn(lambda c: c.__pydantic_serializer__),
+        attempt_rebuild=_RebuildDataclassAndGetAttribute(cls, '__pydantic_serializer__'),
     )
