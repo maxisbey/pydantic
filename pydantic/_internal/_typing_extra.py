@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import operator
 import re
 import sys
 import types
@@ -9,8 +10,9 @@ import typing
 from collections.abc import Callable
 from functools import partial
 from inspect import Signature, signature
+from keyword import iskeyword
 from types import NoneType
-from typing import TYPE_CHECKING, Any, ForwardRef, cast
+from typing import TYPE_CHECKING, Any, ForwardRef, Generic, ParamSpec, Protocol, TypeVar, cast
 
 import typing_extensions
 from typing_extensions import deprecated, get_args, get_origin  # noqa: UP035 (for `get_args` and `get_origin`)
@@ -19,10 +21,22 @@ from typing_inspection.introspection import is_union_origin
 
 from pydantic.version import version_short
 
-from ._namespace_utils import GlobalsNamespace, MappingNamespace, NsResolver, get_module_ns_of
+from ._class_namespace import type_own_dict_get
+from ._namespace_utils import (
+    GlobalsNamespace,
+    LazyLocalNamespace,
+    MappingNamespace,
+    NamespacesTuple,
+    NsResolver,
+    get_module_ns_of,
+)
 
 if sys.version_info >= (3, 14):
+    import builtins
+
     import annotationlib
+
+_IS_PY314 = sys.version_info >= (3, 14)
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -62,6 +76,38 @@ def unpack_type(tp: Any, /) -> Any | None:
 
 _classvar_re = re.compile(r'((\w+\.)?Annotated\[)?(\w+\.)?ClassVar\[')
 
+# Note: attribute accesses on the `typing` and `types` modules (e.g. `types.UnionType`) are relatively expensive on some
+# Python versions (these modules define a `__getattr__()` function, preventing the interpreter from specializing the
+# accesses); the ones needed by the functions called for every annotation are bound to module-level names instead.
+_UnionType = types.UnionType
+_TypesGenericAlias = types.GenericAlias
+_TypingGenericAlias: type[Any] = typing._GenericAlias  # pyright: ignore[reportAttributeAccessIssue]
+_AnnotatedAlias: type[Any] = typing._AnnotatedAlias  # pyright: ignore[reportAttributeAccessIssue]
+
+_STOCK_TYPING_ALIAS_TYPE_IDS: dict[int, type[Any]] = {
+    id(tp): tp
+    for name in (
+        '_GenericAlias',
+        # (deprecated in 3.14, where `Union[X, Y]` is the same as `X | Y`; not to be even looked up)
+        *(('_UnionGenericAlias',) if sys.version_info < (3, 14) else ()),
+        '_LiteralGenericAlias',
+        '_AnnotatedAlias',
+        '_CallableGenericAlias',
+    )
+    if (tp := typing.__dict__.get(name)) is not None and any(base is _TypingGenericAlias for base in tp.__mro__)
+}
+"""The (private, by id) `typing._GenericAlias` (sub)classes of the most common parameterized `typing` constructs
+(`Union[...]`, `Literal[...]`, `Annotated[...]`, `ClassVar[...]`, etc), for which the functions below have fast
+paths strictly equivalent to their generic logic: an object whose class is *exactly* one of these is a "real"
+`typing._GenericAlias` instance (this is cheaper to check than an `isinstance()` call), it isn't a class, and
+`get_origin()` returns its `__origin__` attribute (`Annotated` for `_AnnotatedAlias`).
+"""
+
+_t_classvar = typing.ClassVar
+_te_classvar = typing_extensions.ClassVar
+_t_literal = typing.Literal
+_te_literal = typing_extensions.Literal
+
 
 def is_classvar_annotation(tp: Any, /) -> bool:
     """Return whether the provided argument represents a class variable annotation.
@@ -74,24 +120,51 @@ def is_classvar_annotation(tp: Any, /) -> bool:
     required because class variables are inspected before fields are collected, so we try to be
     as accurate as possible.
     """
-    if typing_objects.is_classvar(tp):
-        return True
+    tp_type = type(tp)
+    if tp_type is type or tp_type is _UnionType or (tp_type is _TypesGenericAlias and isinstance(tp.__origin__, type)):
+        # Fast path: a (plain) class, PEP 604 union or PEP 585 generic alias (e.g. `list[str]`) is never
+        # a `ClassVar` form (nor a forward reference to it):
+        return False
+    if tp_type is str:
+        origin = None
+    elif id(tp_type) in _STOCK_TYPING_ALIAS_TYPE_IDS:
+        # Fast path for the common `typing` constructs, see `_STOCK_TYPING_ALIAS_TYPE_IDS`:
+        origin = _t_annotated if tp_type is _AnnotatedAlias else tp.__origin__
+    elif isinstance(tp, (type, _UnionType)):
+        return False
+    else:
+        origin = get_origin(tp)
 
-    origin = get_origin(tp)
-
-    if typing_objects.is_classvar(origin):
-        return True
-
-    if typing_objects.is_annotated(origin):
-        annotated_type = tp.__origin__
-        if typing_objects.is_classvar(annotated_type) or typing_objects.is_classvar(get_origin(annotated_type)):
+    if origin is not None:
+        # `tp` is a parameterized generic alias (or similar typing construct), which can't be the bare
+        # `ClassVar` special form or a (string) forward annotation, so only the origin is relevant:
+        if origin is _t_classvar or origin is _te_classvar:
             return True
 
+        if origin is _t_annotated or origin is _te_annotated:
+            annotated_type = tp.__origin__
+            if annotated_type is _t_classvar or annotated_type is _te_classvar:
+                return True
+            annotated_type_type = type(annotated_type)
+            if annotated_type_type is type or annotated_type_type is _UnionType:
+                # (fast path: `get_origin()` is `None`/`types.UnionType` for these most commonly annotated types)
+                return False
+            if (annotated_origin := get_origin(annotated_type)) is _t_classvar or annotated_origin is _te_classvar:
+                return True
+
+        return False
+
+    if tp is _t_classvar or tp is _te_classvar:
+        return True
+
     str_ann: str | None = None
-    if isinstance(tp, typing.ForwardRef):
-        str_ann = tp.__forward_arg__
-    if isinstance(tp, str):
+    if tp_type is str:
         str_ann = tp
+    else:
+        if isinstance(tp, typing.ForwardRef):
+            str_ann = tp.__forward_arg__
+        if isinstance(tp, str):
+            str_ann = tp
 
     if str_ann is not None and _classvar_re.match(str_ann):
         # stdlib dataclasses do something similar, although a bit more advanced
@@ -171,8 +244,13 @@ def parent_frame_namespace(*, parent_depth: int = 2, force: bool = False) -> dic
         The locals of the namespace, or `None` if it was skipped as per the described logic.
     """
     frame = sys._getframe(parent_depth)
+    code_name = frame.f_code.co_name
 
-    if frame.f_code.co_name.startswith('<generic parameters of'):
+    if not force and code_name == '<module>':
+        # The most common case, see the same check below.
+        return None
+
+    if code_name.startswith('<generic parameters of'):
         # As `parent_frame_namespace` is mostly called in `ModelMetaclass.__new__`,
         # the parent frame can be the annotation scope if the PEP 695 generic syntax is used.
         # (see https://docs.python.org/3/reference/executionmodel.html#annotation-scopes,
@@ -195,6 +273,699 @@ def parent_frame_namespace(*, parent_depth: int = 2, force: bool = False) -> dic
     return frame.f_locals
 
 
+_FORWARD_REF_SLOTS = (
+    '__forward_arg__',
+    '__forward_code__',
+    '__forward_evaluated__',
+    '__forward_value__',
+    '__forward_is_argument__',
+    '__forward_is_class__',
+    '__forward_module__',
+)
+
+_WALKED_ALIAS_TYPES: tuple[Any, ...] = (_TypesGenericAlias, _TypingGenericAlias, _UnionType)
+"""The types whose arguments are recursed into by the private `typing._eval_type()` function."""
+
+
+if sys.version_info >= (3, 14):
+
+    def _typing_eval_signature_matches() -> bool:
+        """Return whether the private `typing._eval_type()` function has the (keyword) parameters `_eval_string()`
+        relies on to reproduce the `typing.evaluate_forward_ref()` logic on Python 3.14 (guarding against internal
+        changes, in which case the plain `typing` module logic is used).
+        """
+        try:
+            code = typing._eval_type.__code__  # pyright: ignore[reportAttributeAccessIssue]
+            evaluate = annotationlib.ForwardRef.evaluate
+        except AttributeError:  # pragma: no cover
+            return False
+        params = code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]
+        return callable(evaluate) and {
+            'recursive_guard',
+            'format',
+            'owner',
+            'parent_fwdref',
+            'prefer_fwd_module',
+        }.issubset(params)
+
+else:
+
+    def _typing_eval_signature_matches() -> bool:
+        """Return whether the private `typing._type_check()` and `typing._eval_type()` functions have the
+        (keyword) parameters `_eval_string()` relies on to reproduce the `typing.ForwardRef._evaluate()` logic
+        on Python < 3.14 (guarding against internal changes, in which case the plain `typing` module logic is used).
+        """
+        try:
+            eval_type_code = typing._eval_type.__code__  # pyright: ignore[reportAttributeAccessIssue]
+            type_check_code = typing._type_check.__code__  # pyright: ignore[reportAttributeAccessIssue]
+        except AttributeError:  # pragma: no cover
+            return False
+        eval_type_params = eval_type_code.co_varnames[: eval_type_code.co_argcount + eval_type_code.co_kwonlyargcount]
+        type_check_params = type_check_code.co_varnames[
+            : type_check_code.co_argcount + type_check_code.co_kwonlyargcount
+        ]
+        return (
+            'recursive_guard' in eval_type_params
+            # (explicitly passed -- as `ForwardRef._evaluate()` does -- on 3.13+, see also `_eval_type()` below):
+            and (eval_type_params[3:4] == ('type_params',) or sys.version_info < (3, 13))
+            and {'is_argument', 'allow_special_forms'}.issubset(type_check_params)
+        )
+
+
+_GENERIC_ALIAS_IS_TYPE = isinstance(list[int], type)
+"""On Python 3.10, `isinstance(<types.GenericAlias instance>, type)` is `True`."""
+
+
+def _is_walk_invariant_alias(alias: Any, /) -> bool:
+    """Return whether the alias (a `typing` generic alias, a `types.GenericAlias` or `types.UnionType` instance,
+    see `_WALKED_ALIAS_TYPES`) would be left unchanged (or equal, see below) by the private `typing._eval_type()`
+    function.
+
+    This function (used during forward references evaluation, *after* the code evaluation, on the type checked
+    result) recurses into the arguments of such aliases -- `Literal` included -- evaluating any `ForwardRef`
+    argument (on Python 3.11+, also string arguments of `types.GenericAlias` instances) and reconstructs the
+    alias if any argument changed (in the `==` sense) after evaluation. On Python 3.11+, `types.GenericAlias`
+    instances are always reconstructed by subscripting their origin, and wrapped with `Unpack` if unpacked;
+    still, the ones *not* unpacked and with unchanged arguments end up equal.
+    """
+    alias_type = type(alias)
+    if alias_type is _UnionType:
+        is_literal = False
+    elif alias_type is _TypesGenericAlias or isinstance(alias, _TypesGenericAlias):
+        if getattr(alias, '__unpacked__', False):
+            return False
+        is_literal = False
+    else:
+        origin = alias.__origin__
+        is_literal = origin is _t_literal or origin is _te_literal
+    for arg in alias.__args__:  # Note: for `Annotated` forms, `__args__` is a 1-tuple with the annotated type.
+        arg_type = type(arg)
+        if arg_type is type:
+            # A plain class, by far the most common case (this is a cheaper check than the -- strictly
+            # equivalent in this case -- `isinstance()` calls below).
+            continue
+        if arg_type is str:
+            # Literal values are left as-is:
+            if is_literal:
+                continue
+            return False
+        if isinstance(arg, type) and not (_GENERIC_ALIAS_IS_TYPE and isinstance(arg, _TypesGenericAlias)):
+            continue
+        if isinstance(arg, str):
+            if is_literal:
+                continue
+            return False
+        if arg_type is _UnionType or arg_type is _TypesGenericAlias or id(arg_type) in _STOCK_TYPING_ALIAS_TYPE_IDS:
+            # (cheaper check than the -- strictly equivalent in this case -- `isinstance()` calls below)
+            if not _is_walk_invariant_alias(arg):
+                return False
+            continue
+        if isinstance(arg, ForwardRef) or (isinstance(arg, _WALKED_ALIAS_TYPES) and not _is_walk_invariant_alias(arg)):
+            return False
+        # Anything else (`None`, other literal values, type variables, etc.) is left as-is.
+    return True
+
+
+if sys.version_info >= (3, 14):
+
+    def _is_typing_eval_invariant(value: Any, /) -> bool:
+        """Return whether the `typing` module logic to evaluate forward references (`typing.evaluate_forward_ref()`)
+        would leave `value` -- the result of the `annotationlib.ForwardRef.evaluate()` call -- unchanged.
+
+        Namely (on Python 3.14), this call is followed by:
+
+        1. the conversion of a string value to a `ForwardRef` instance (evaluated by the next step),
+        2. a `typing._eval_type(value, globalns, localns, ...)` call, evaluating `ForwardRef` instances and
+           traversing generic aliases and unions (see `_is_walk_invariant_alias()`); any other object is left as-is
+           (unlike on older Python versions, the value is *not* type checked).
+
+        (`None` is converted to `NoneType` by Pydantic afterwards, and is expected to be already handled).
+        """
+        value_type = type(value)
+        # Fast paths first, by exact type (cheaper to check than the -- strictly equivalent in these
+        # cases -- `isinstance()` calls of the general logic below):
+        if value_type is type:
+            # A plain class, by far the most common case:
+            return True
+        if (
+            value_type is _UnionType
+            or value_type is _TypesGenericAlias
+            or id(value_type) in _STOCK_TYPING_ALIAS_TYPE_IDS
+        ):
+            return _is_walk_invariant_alias(value)
+
+        if isinstance(value, type):
+            # (no generic alias is a `type` instance on this Python version)
+            return True
+        if isinstance(value, _WALKED_ALIAS_TYPES):
+            return _is_walk_invariant_alias(value)
+        return not isinstance(value, (str, ForwardRef))
+
+else:
+
+    def _is_typing_eval_invariant(value: Any, /) -> bool:
+        """Return whether the `typing` module logic to evaluate forward references (`typing.ForwardRef._evaluate()`)
+        would leave `value` -- the result of the code evaluation of the forward reference -- unchanged.
+
+        Namely (on every supported Python version up to 3.13), the code evaluation is followed by:
+
+        1. a `typing._type_check(value, <message>, is_argument=False, allow_special_forms=True)` call (arguments as
+           per the `ForwardRef` instances created by `_make_class_forward_ref()`), converting `None` to `NoneType`
+           (expected to be already done) and strings to `ForwardRef` instances, and raising a `TypeError` for a couple
+           of objects: tuples, `Generic`, `Protocol` (bare or parameterized), bare special forms (e.g. `Union`)
+           and non callable objects on Python 3.10.
+        2. a `typing._eval_type(<type checked value>, globalns, localns, ...)` call, see `_is_walk_invariant_alias()`.
+
+        All in all, the value is provably left as-is if it doesn't contain any forward reference nor string object,
+        and as such this is the case for classes, type variables, generic aliases and unions without forward references
+        (i.e. almost always). This is conservative (e.g. bare `ClassVar` special forms are in fact allowed) but simple.
+        """
+        value_type = type(value)
+        # Fast paths first, by exact type (cheaper to check than the -- strictly equivalent in these
+        # cases -- `isinstance()` calls of the general logic below):
+        if value_type is type:
+            # A plain class, by far the most common case:
+            return value is not Generic and value is not Protocol  # pyright: ignore[reportUnnecessaryComparison]
+        if value_type is _UnionType or value_type is _TypesGenericAlias:
+            return _is_walk_invariant_alias(value)
+        if id(value_type) in _STOCK_TYPING_ALIAS_TYPE_IDS:
+            origin = value.__origin__
+            return origin is not Generic and origin is not Protocol and _is_walk_invariant_alias(value)
+
+        if isinstance(value, type):
+            if _GENERIC_ALIAS_IS_TYPE and isinstance(value, _TypesGenericAlias):
+                return _is_walk_invariant_alias(value)
+            return value is not Generic and value is not Protocol  # pyright: ignore[reportUnnecessaryComparison]
+        if isinstance(value, _TypesGenericAlias):
+            return _is_walk_invariant_alias(value)
+        if isinstance(value, _TypingGenericAlias):
+            origin = value.__origin__
+            return origin is not Generic and origin is not Protocol and _is_walk_invariant_alias(value)
+        return isinstance(value, (TypeVar, ParamSpec))
+
+
+def _raise_evaluation_error(exc: TypeError, value: Any) -> typing.NoReturn:
+    """Add a note to (or on Python 3.10, wrap) the `TypeError` raised during the evaluation of `value`, and raise.
+
+    To be called while handling the exception.
+    """
+    if 'Unable to evaluate type annotation' in str(exc):
+        raise  # noqa: PLE0704
+
+    # In most cases, value is a `ForwardRef`, otherwise the `TypeError` would have been raised when the annotation
+    # was defined (at least on Python < 3.14). However, in rare cases, the `TypeError` can also appear when evaluating nested
+    # parts of the annotation (e.g. `list["1 + 'a'"]`).
+    if isinstance(value, ForwardRef):
+        message = f'Unable to evaluate type annotation {value.__forward_arg__!r}.'
+    else:
+        message = f'Unable to evaluate type annotation {value!r}.'
+    if sys.version_info >= (3, 11):
+        exc.add_note(message)
+        raise  # noqa: PLE0704
+    else:
+        raise TypeError(message) from exc
+
+
+_RECURSION_ERROR_NOTE = (
+    "If you made use of an implicit recursive type alias (e.g. `MyType = list['MyType']), "
+    'consider using PEP 695 type aliases instead. For more details, refer to the documentation: '
+    f'https://pydantic.dev/docs/validation/{version_short()}/concepts/types/#named-recursive-types'
+)
+"""The note added to a `RecursionError` raised during the evaluation of a type hint.
+
+This is done inline where the exception is caught, *without any Python-level call* as the handler may itself run
+without any recursion headroom left: `e.add_note(_RECURSION_ERROR_NOTE); raise` (a C method; from Python 3.12 on, C
+calls don't count towards the recursion limit) and on Python 3.10 -- where instantiating a new exception, or even
+comparing `sys.version_info` with a tuple, would be such a call -- `e.args = (<first arg + note>, *e.args[1:]); raise`
+(hence the plain boolean `_EXCEPTION_NOTES_SUPPORTED` to test)."""
+
+_EXCEPTION_NOTES_SUPPORTED = sys.version_info >= (3, 11)
+"""Whether `BaseException.add_note()` exists, as a plain boolean (see `_RECURSION_ERROR_NOTE`)."""
+
+
+# Compiling a forward reference string into a code object is relatively expensive, and the same annotation
+# strings are compiled over and over (e.g. `'int | None'` in a module with many models using
+# `from __future__ import annotations`): `ForwardRef` instances can't be shared (as they hold the evaluation
+# state on Python < 3.14, where code is eagerly compiled by `ForwardRef.__init__()`; as they only lazily compile
+# code on evaluation on Python 3.14+). Instead, we cache the (immutable) code objects, exactly as compiled by
+# the `ForwardRef` class:
+
+_forward_ref_codes: dict[str, types.CodeType] = {}
+_FORWARD_REF_CODES_MAX_SIZE = 4096
+"""Annotation strings normally come from source code and are thus naturally bounded, but avoid
+unbounded growth with programmatically generated annotations (the cache is simply reset when full,
+to not add any cost to cache hits).
+"""
+
+
+def _get_forward_ref_code(arg: str, /) -> types.CodeType:
+    """Get the (cached) code object of the `arg` forward reference string, as compiled by the `ForwardRef` class.
+
+    If it fails to compile, the `SyntaxError` from the `ForwardRef` class propagates on every call.
+    """
+    code = _forward_ref_codes.get(arg)
+    if code is None:
+        code = ForwardRef(arg, is_argument=False, is_class=True).__forward_code__  # pyright: ignore[reportAssignmentType]
+        if len(_forward_ref_codes) >= _FORWARD_REF_CODES_MAX_SIZE:
+            _forward_ref_codes.clear()
+        _forward_ref_codes[arg] = code
+    return code  # pyright: ignore[reportReturnType]
+
+
+if (
+    sys.version_info < (3, 14)
+    and tuple(ForwardRef.__slots__) == _FORWARD_REF_SLOTS
+    and _typing_eval_signature_matches()
+):
+    # On Python < 3.14, fresh `ForwardRef` instances are created from the cached code objects, matching
+    # exactly what `ForwardRef.__init__()` does. The `__slots__` check above guards against any change
+    # in the `ForwardRef` internal structure.
+    # Knowing about this internal structure also allows for a way faster evaluation of these forward
+    # references, see `_eval_string()`.
+
+    def _forward_ref_from_code(arg: str, code: types.CodeType, /) -> ForwardRef:
+        """Create a new `ForwardRef(arg, is_argument=False, is_class=True)` instance, from already compiled code."""
+        fwd_ref = object.__new__(ForwardRef)
+        fwd_ref.__forward_arg__ = arg
+        fwd_ref.__forward_code__ = code
+        fwd_ref.__forward_evaluated__ = False
+        fwd_ref.__forward_value__ = None
+        fwd_ref.__forward_is_argument__ = False
+        fwd_ref.__forward_is_class__ = True
+        fwd_ref.__forward_module__ = None
+        return fwd_ref
+
+    def _make_class_forward_ref(arg: str, /) -> ForwardRef:
+        """Create a new `ForwardRef(arg, is_argument=False, is_class=True)` instance.
+
+        Like `typing.get_type_hints()`, assume the arg can be in any context, hence the
+        `is_argument` and `is_class` values.
+        """
+        return _forward_ref_from_code(arg, _get_forward_ref_code(arg))
+
+    _NOT_FOUND = object()
+    """Sentinel for name lookups."""
+
+    _simple_annotation_forms: dict[str, tuple[str, bool] | None] = {}
+    """The annotation strings classified so far by `_simple_annotation_form()` (bounded like `_forward_ref_codes`)."""
+
+    def _simple_annotation_form(arg: str, /) -> tuple[str, bool] | None:
+        """Return (and cache) `(name, optional)` if `arg` is a plain name (e.g. `'str'`, `'Model'`), optionally
+        followed by `' | None'` -- the two most common annotation string forms, or `None` for any other expression.
+
+        For these forms, `_eval_code()` looks up the name as per the `LOAD_NAME` semantics used by evaluated
+        code -- in the locals, the globals and the builtins referenced by the globals -- instead of compiling
+        (costly) and evaluating code. Only ASCII names are considered (identifiers are NFKC-normalized by the
+        parser), keywords excluded (like `__debug__`, they compile to something else than a name lookup).
+        """
+        optional = False
+        if arg.isidentifier():
+            name = arg
+        elif arg.endswith(' | None') and (name := arg[:-7]).isidentifier():
+            optional = True
+        else:
+            name = None
+        if name is None or not name.isascii() or iskeyword(name) or name == '__debug__':
+            form = None
+        else:
+            form = (name, optional)
+        if len(_simple_annotation_forms) >= _FORWARD_REF_CODES_MAX_SIZE:
+            _simple_annotation_forms.clear()
+        _simple_annotation_forms[arg] = form
+        return form
+
+    def _lookup_builtin(globalns: dict[str, Any], name: str, /) -> Any:
+        """Look up `name` in the builtins namespace used by code evaluated with `globalns` as globals (having a
+        `'__builtins__'` entry), as per the `LOAD_NAME` semantics, or `_NOT_FOUND` (also for unusual builtins).
+        """
+        builtins_ns = globalns['__builtins__']
+        if type(builtins_ns) is types.ModuleType:
+            builtins_ns = builtins_ns.__dict__
+        if type(builtins_ns) is dict:
+            return builtins_ns.get(name, _NOT_FOUND)
+        return _NOT_FOUND
+
+    def _optional_class(value: Any, /) -> Any:
+        """Return exactly what the evaluation of `<expr.> | None` returns for `value` (the evaluated left operand)
+        if cheaply possible: for classes whose metaclass doesn't override the operator, this is the `type.__or__()`
+        slot (creating a `types.UnionType` instance, which can't fail nor depend on the calling frame). For anything
+        else (e.g. type variables, `typing` constructs, instances), return `_NOT_FOUND` (the code evaluation must
+        be used).
+        """
+        value_type = type(value)
+        if value_type is not type and (
+            not issubclass(value_type, type)
+            or getattr(value_type, '__or__', None) is not _TYPE_OR
+            or getattr(value_type, '__ror__', None) is not _TYPE_ROR
+        ):
+            return _NOT_FOUND
+        return operator.or_(value, None)
+
+    _TYPE_OR = type.__or__
+    _TYPE_ROR = type.__ror__
+
+    def _eval_string(
+        arg: str,
+        globalns: GlobalsNamespace | None,
+        localns: MappingNamespace | None,
+        type_params: tuple[Any, ...] | None,
+        lenient: bool,
+    ) -> tuple[Any, bool]:
+        """Evaluate the `arg` string annotation.
+
+        This is equivalent to `_eval_type_with_notes(_make_class_forward_ref(arg), globalns, localns, type_params)`
+        (with `NameError`s turned into a `(<forward ref>, False)` return value if `lenient`), where the string
+        is evaluated by the `typing` module through a `ForwardRef` instance (`ForwardRef._evaluate()`): the
+        compiled code is evaluated, and the result is type checked and recursively traversed to evaluate nested
+        forward references. As these last two (relatively costly) steps are a no-op for the vast majority of
+        annotations, the code evaluation is performed first, and they are skipped whenever possible (see
+        `_is_typing_eval_invariant()`), or else performed the same way on the evaluated value. The code
+        evaluation itself is replaced by what it amounts to for the most common and simple forms of annotations
+        (see `_simple_annotation_form()`).
+        """
+        if type_params or globalns is None or localns is None:
+            # Type parameters (only provided when evaluating functions type hints, e.g. for validated function calls)
+            # affect scoping in different ways depending on the Python version, and missing namespaces are specially
+            # handled by `ForwardRef._evaluate()`:
+            fwd_ref = _forward_ref_from_code(arg, _get_forward_ref_code(arg))
+            try:
+                return _eval_type_with_notes(fwd_ref, globalns, localns, type_params), True
+            except NameError:
+                if lenient:
+                    return fwd_ref, False
+                raise
+
+        try:
+            return _eval_code(arg, None, None, globalns, localns, type_params), True
+        except NameError:
+            if lenient:
+                # (the code is compiled and cached by now: undefined names always go through the code evaluation)
+                return _forward_ref_from_code(arg, _get_forward_ref_code(arg)), False
+            raise
+
+    def _eval_forward_ref(
+        fwd_ref: ForwardRef,
+        globalns: GlobalsNamespace | None,
+        localns: MappingNamespace | None,
+        type_params: tuple[Any, ...] | None,
+    ) -> Any:
+        """Same as `_eval_type_with_notes()`, for a `ForwardRef` instance value.
+
+        Instances usable in any context (as created by `_make_class_forward_ref()`, e.g. as returned by
+        `try_eval_type()` for an annotation which failed to evaluate) are evaluated like string annotations
+        (see `_eval_string()`), including when it comes to the evaluation state `ForwardRef._evaluate()`
+        keeps on the instance on this Python version.
+        """
+        if (
+            type_params
+            or globalns is None
+            or localns is None
+            or fwd_ref.__forward_module__ is not None
+            or fwd_ref.__forward_is_class__ is not True
+            or fwd_ref.__forward_is_argument__ is not False
+        ):
+            return _eval_type_with_notes(fwd_ref, globalns, localns, type_params)
+        return _eval_code(fwd_ref.__forward_arg__, fwd_ref.__forward_code__, fwd_ref, globalns, localns, type_params)
+
+    def _eval_code(
+        arg: str,
+        code: types.CodeType | None,
+        fwd_ref: ForwardRef | None,
+        globalns: GlobalsNamespace,
+        localns: MappingNamespace,
+        type_params: tuple[Any, ...] | None,
+    ) -> Any:
+        """Evaluate the code of a class forward reference (see `_eval_string()`; type parameters are assumed to be
+        empty), as `ForwardRef._evaluate()` does through the private `typing._eval_type()` function (`fwd_ref`
+        being the instance if it already exists; `code` being `None` if the `arg` string of a new forward
+        reference isn't compiled yet, in which case the code evaluation is replaced by what it amounts to for
+        the plain and optional name forms, see `_simple_annotation_form()`).
+        """
+        try:
+            if type(localns) is LazyLocalNamespace:
+                localns = localns.data
+            if fwd_ref is not None and fwd_ref.__forward_evaluated__ and localns is globalns:
+                return fwd_ref.__forward_value__
+            value = _NOT_FOUND
+            if code is None:
+                form: tuple[str, bool] | None
+                if (form := _simple_annotation_forms.get(arg, _NOT_FOUND)) is _NOT_FOUND:  # pyright: ignore[reportAssignmentType]
+                    form = _simple_annotation_form(arg)
+                if form is not None and type(localns) is dict and type(globalns) is dict and '__builtins__' in globalns:
+                    # What the code evaluation comes down to for these forms (see `_simple_annotation_form()`);
+                    # exact dictionaries as namespaces have no lookup customization (`eval()` requires the globals
+                    # to have a `'__builtins__'` entry, and adds one otherwise):
+                    name, optional = form
+                    value = localns.get(name, _NOT_FOUND)
+                    if value is _NOT_FOUND:
+                        value = globalns.get(name, _NOT_FOUND)
+                        if value is _NOT_FOUND:
+                            value = _lookup_builtin(globalns, name)  # pyright: ignore[reportArgumentType]
+                    if optional and value is not _NOT_FOUND:
+                        value = _optional_class(value)
+                if value is _NOT_FOUND and (code := _forward_ref_codes.get(arg)) is None:
+                    # Any other expression, an undefined name (the genuine `NameError` is to be raised) or unusual
+                    # namespaces: evaluate the (compiled once) code.
+                    code = _get_forward_ref_code(arg)
+            if value is _NOT_FOUND:
+                value = eval(code, globalns, localns)  # pyright: ignore[reportArgumentType]
+            if value is None:
+                value = NoneType
+            if not _is_typing_eval_invariant(value):
+                # The value requires the complete `typing` module logic (e.g. it contains nested forward references),
+                # i.e. what `ForwardRef._evaluate()` does after the code evaluation:
+                value = typing._type_check(  # pyright: ignore[reportAttributeAccessIssue]
+                    value,
+                    'Forward references must evaluate to types.',
+                    is_argument=False,
+                    allow_special_forms=True,
+                )
+                if sys.version_info >= (3, 13):
+                    value = typing._eval_type(  # pyright: ignore[reportAttributeAccessIssue]
+                        value, globalns, localns, type_params, recursive_guard=frozenset((arg,))
+                    )
+                else:
+                    value = typing._eval_type(  # pyright: ignore[reportAttributeAccessIssue]
+                        value, globalns, localns, recursive_guard=frozenset((arg,))
+                    )
+        except TypeError as e:
+            _raise_evaluation_error(
+                e, fwd_ref if fwd_ref is not None else _forward_ref_from_code(arg, _get_forward_ref_code(arg))
+            )
+        except RecursionError as e:  # (see `_RECURSION_ERROR_NOTE`)
+            if _EXCEPTION_NOTES_SUPPORTED:
+                e.add_note(_RECURSION_ERROR_NOTE)
+            else:
+                e.args = (f'{e.args[0]}\n{_RECURSION_ERROR_NOTE}', *e.args[1:])
+            raise
+        if fwd_ref is not None:
+            fwd_ref.__forward_value__ = value
+            fwd_ref.__forward_evaluated__ = True
+        return value
+
+    def _eval_evaluated(
+        value: Any,
+        globalns: GlobalsNamespace | None,
+        localns: MappingNamespace | None,
+        type_params: tuple[Any, ...] | None,
+    ) -> Any:
+        """Same as `_eval_type_with_notes()`, for values other than forward references (skipping the `typing`
+        module logic whenever possible).
+        """
+        if type_params or (isinstance(value, _WALKED_ALIAS_TYPES) and not _is_walk_invariant_alias(value)):
+            return _eval_type_with_notes(value, globalns, localns, type_params)
+        return value
+
+elif sys.version_info >= (3, 14) and sys.version_info < (3, 15) and _typing_eval_signature_matches():
+    # On Python 3.14, string annotations are similarly evaluated by the `typing` module through an
+    # (`annotationlib`) `ForwardRef` instance: `typing.evaluate_forward_ref()` calls `ForwardRef.evaluate()`
+    # (for a forward reference without module, owner nor closure information and when namespaces but no type
+    # parameters are provided -- which is how they are created and evaluated here -- plain names are directly
+    # looked up in the namespaces and the `builtins` module; other expressions have their (lazily compiled) code
+    # evaluated), and the result is then recursively traversed by the private `typing._eval_type()` function to
+    # evaluate nested forward references. `_eval_string()` does the same, without the cost of the `ForwardRef`
+    # indirections, and skipping this last (relatively costly) step whenever it is provably a no-op (see
+    # `_is_typing_eval_invariant()`).
+
+    def _make_class_forward_ref(arg: str, /) -> ForwardRef:
+        """Create a new `ForwardRef(arg, is_argument=False, is_class=True)` instance.
+
+        Like `typing.get_type_hints()`, assume the arg can be in any context, hence the
+        `is_argument` and `is_class` values.
+        """
+        return ForwardRef(arg, is_argument=False, is_class=True)
+
+    def _eval_string(
+        arg: str,
+        globalns: GlobalsNamespace | None,
+        localns: MappingNamespace | None,
+        type_params: tuple[Any, ...] | None,
+        lenient: bool,
+    ) -> tuple[Any, bool]:
+        """Evaluate the `arg` string annotation.
+
+        This is equivalent to `_eval_type_with_notes(_make_class_forward_ref(arg), globalns, localns, type_params)`
+        (with `NameError`s turned into a `(<forward ref>, False)` return value if `lenient`), see above.
+        """
+        if type_params is not None or globalns is None or localns is None:
+            # Type parameters (only provided when evaluating functions type hints, e.g. for validated function
+            # calls) and missing namespaces are specially handled by `ForwardRef.evaluate()`:
+            fwd_ref = _make_class_forward_ref(arg)
+            try:
+                return _eval_type_with_notes(fwd_ref, globalns, localns, type_params), True
+            except NameError:
+                if lenient:
+                    return fwd_ref, False
+                raise
+
+        try:
+            if type(localns) is LazyLocalNamespace:
+                localns = localns.data
+            # What `ForwardRef(arg, is_class=True).evaluate(globals=globalns, locals=localns)` does:
+            if arg.isidentifier() and not iskeyword(arg):
+                if arg in localns:
+                    value = localns[arg]
+                elif arg in globalns:
+                    value = globalns[arg]
+                elif hasattr(builtins, arg):
+                    value = getattr(builtins, arg)
+                elif lenient:
+                    return _make_class_forward_ref(arg), False
+                else:
+                    raise NameError(f"name '{arg:.200}' is not defined", name=arg)
+            else:
+                value = eval(_get_forward_ref_code(arg), globalns, localns)  # pyright: ignore[reportArgumentType]
+        except NameError:
+            if lenient:
+                return _make_class_forward_ref(arg), False
+            raise
+        except TypeError as e:
+            _raise_evaluation_error(e, _make_class_forward_ref(arg))
+        except RecursionError as e:  # (see `_RECURSION_ERROR_NOTE`)
+            e.add_note(_RECURSION_ERROR_NOTE)
+            raise
+        if value is None:
+            return NoneType, True
+        if _is_typing_eval_invariant(value):
+            return value, True
+
+        # The value requires the complete `typing` module logic (e.g. it contains nested forward references),
+        # i.e. what `typing.evaluate_forward_ref()` does after the `ForwardRef.evaluate()` call:
+        fwd_ref = _make_class_forward_ref(arg)
+        if isinstance(value, str):
+            value = _make_class_forward_ref(value)
+            value.__forward_code__  # noqa: B018, for compatibility, `typing` eagerly compiles the code in this case.
+        try:
+            value = typing._eval_type(  # pyright: ignore[reportAttributeAccessIssue]
+                value,
+                globalns,
+                localns,
+                None,  # type_params
+                recursive_guard=frozenset((arg,)),
+                format=annotationlib.Format.VALUE,
+                owner=None,
+                parent_fwdref=fwd_ref,
+            )
+        except NameError:
+            if lenient:
+                return fwd_ref, False
+            raise
+        except TypeError as e:
+            _raise_evaluation_error(e, fwd_ref)
+        except RecursionError as e:  # (see `_RECURSION_ERROR_NOTE`)
+            e.add_note(_RECURSION_ERROR_NOTE)
+            raise
+        return NoneType if value is None else value, True
+
+    def _eval_forward_ref(
+        fwd_ref: ForwardRef,
+        globalns: GlobalsNamespace | None,
+        localns: MappingNamespace | None,
+        type_params: tuple[Any, ...] | None,
+    ) -> Any:
+        """Same as `_eval_type_with_notes()`, for a `ForwardRef` instance value.
+
+        Instances usable in any context and without any module, owner nor closure information (as created by
+        `_make_class_forward_ref()`, e.g. as returned by `try_eval_type()` for an annotation which failed to
+        evaluate) are evaluated like string annotations (see `_eval_string()`).
+        """
+        if (
+            type_params is not None
+            or globalns is None
+            or localns is None
+            or fwd_ref.__forward_module__ is not None
+            or fwd_ref.__owner__ is not None
+            or fwd_ref.__globals__ is not None
+            or fwd_ref.__cell__ is not None
+            or fwd_ref.__extra_names__ is not None
+            or fwd_ref.__forward_is_class__ is not True
+            or fwd_ref.__forward_is_argument__ is not False
+        ):
+            return _eval_type_with_notes(fwd_ref, globalns, localns, type_params)
+        return _eval_string(fwd_ref.__forward_arg__, globalns, localns, None, False)[0]
+
+    def _eval_evaluated(
+        value: Any,
+        globalns: GlobalsNamespace | None,
+        localns: MappingNamespace | None,
+        type_params: tuple[Any, ...] | None,
+    ) -> Any:
+        """Same as `_eval_type_with_notes()`, for values other than forward references (skipping the `typing`
+        module logic whenever possible).
+        """
+        if type_params or (isinstance(value, _WALKED_ALIAS_TYPES) and not _is_walk_invariant_alias(value)):
+            return _eval_type_with_notes(value, globalns, localns, type_params)
+        return value
+
+else:
+
+    def _make_class_forward_ref(arg: str, /) -> ForwardRef:
+        """Create a new `ForwardRef(arg, is_argument=False, is_class=True)` instance.
+
+        Like `typing.get_type_hints()`, assume the arg can be in any context, hence the
+        `is_argument` and `is_class` values.
+        """
+        return ForwardRef(arg, is_argument=False, is_class=True)
+
+    def _eval_string(
+        arg: str,
+        globalns: GlobalsNamespace | None,
+        localns: MappingNamespace | None,
+        type_params: tuple[Any, ...] | None,
+        lenient: bool,
+    ) -> tuple[Any, bool]:
+        """Evaluate the `arg` string annotation.
+
+        This is equivalent to `_eval_type_with_notes(_make_class_forward_ref(arg), globalns, localns, type_params)`
+        (with `NameError`s turned into a `(<forward ref>, False)` return value if `lenient`).
+        """
+        fwd_ref = _make_class_forward_ref(arg)
+        try:
+            return _eval_type_with_notes(fwd_ref, globalns, localns, type_params), True
+        except NameError:
+            if lenient:
+                return fwd_ref, False
+            raise
+
+    def _eval_evaluated(
+        value: Any,
+        globalns: GlobalsNamespace | None,
+        localns: MappingNamespace | None,
+        type_params: tuple[Any, ...] | None,
+    ) -> Any:
+        """Same as `_eval_type_with_notes()`, for values other than forward references."""
+        return _eval_type_with_notes(value, globalns, localns, type_params)
+
+    def _eval_forward_ref(
+        fwd_ref: ForwardRef,
+        globalns: GlobalsNamespace | None,
+        localns: MappingNamespace | None,
+        type_params: tuple[Any, ...] | None,
+    ) -> Any:
+        """Same as `_eval_type_with_notes()`, for a `ForwardRef` instance value."""
+        return _eval_type_with_notes(fwd_ref, globalns, localns, type_params)
+
+
 def _type_convert(arg: Any) -> Any:
     """Convert `None` to `NoneType` and strings to `ForwardRef` instances.
 
@@ -207,22 +978,41 @@ def _type_convert(arg: Any) -> Any:
     if arg is None:
         return NoneType
     if isinstance(arg, str):
-        # Like `typing.get_type_hints()`, assume the arg can be in any context,
-        # hence the proper `is_argument` and `is_class` args:
-        return ForwardRef(arg, is_argument=False, is_class=True)
+        return _make_class_forward_ref(arg)
     return arg
 
 
-def safe_get_annotations(obj: Any) -> dict[str, Any]:
-    """Get the annotations for the provided object, accounting for potential deferred forward references.
+if sys.version_info >= (3, 14):
 
-    Starting with Python 3.14, accessing the `__annotations__` attribute might raise a `NameError` if
-    a referenced symbol isn't defined yet. In this case, we return the annotation in the *forward ref*
-    format.
-    """
-    if sys.version_info >= (3, 14):
+    def safe_get_annotations(obj: Any) -> dict[str, Any]:
+        """Get the annotations for the provided object, accounting for potential deferred forward references.
+
+        Starting with Python 3.14, accessing the `__annotations__` attribute might raise a `NameError` if
+        a referenced symbol isn't defined yet. In this case, we return the annotation in the *forward ref*
+        format.
+
+        As on older Python versions, the returned dictionary may be the actual annotations dictionary of a class,
+        and must not be mutated.
+        """
+        if isinstance(obj, type):
+            # Classes defined in a module using `from __future__ import annotations` (or created dynamically)
+            # have their annotations stored in their `__dict__`, and this is what `annotationlib` looks up first
+            # (through the `type.__annotations__` descriptor), returning a copy. Only the annotate function
+            # machinery requires the complete logic:
+            ann = obj.__dict__.get('__annotations__')
+            if type(ann) is dict:
+                return ann
         return annotationlib.get_annotations(obj, format=annotationlib.Format.FORWARDREF)
-    else:
+
+else:
+
+    def safe_get_annotations(obj: Any) -> dict[str, Any]:
+        """Get the annotations for the provided object, accounting for potential deferred forward references.
+
+        Starting with Python 3.14, accessing the `__annotations__` attribute might raise a `NameError` if
+        a referenced symbol isn't defined yet. In this case, we return the annotation in the *forward ref*
+        format.
+        """
         if isinstance(obj, type):
             return obj.__dict__.get('__annotations__', {})
         else:
@@ -249,20 +1039,28 @@ def get_model_type_hints(
     ns_resolver = ns_resolver or NsResolver()
 
     for base in reversed(model_class.__mro__[:-1]):
-        # For Python 3.14, we could also use `Format.VALUE` and pass the globals/locals
-        # from the ns_resolver, but we want to be able to know which specific field failed
-        # to evaluate:
-        ann = safe_get_annotations(base)
+        # Inlined version of `safe_get_annotations()` for classes:
+        ann = type_own_dict_get(base, '__annotations__', None)
+        if _IS_PY314 and type(ann) is not dict:
+            # For Python 3.14, we could also use `Format.VALUE` and pass the globals/locals
+            # from the ns_resolver, but we want to be able to know which specific field failed
+            # to evaluate:
+            ann = safe_get_annotations(base)
 
         if not ann:
             continue
 
         with ns_resolver.push(base):
-            base_model_fields: dict[str, FieldInfo] | None = base.__dict__.get('__pydantic_fields__')
+            base_model_fields: dict[str, FieldInfo] | None = type_own_dict_get(base, '__pydantic_fields__', None)
+            # The namespaces only depend on the types stack (unchanged in this block), so they are only
+            # fetched once, and only if at least one annotation needs to be evaluated (e.g. all the
+            # annotations of a parent model might be fields):
+            types_namespace: NamespacesTuple | None = None
 
             for name, value in ann.items():
                 if name.startswith('_'):
-                    globalns, localns = ns_resolver.types_namespace
+                    if types_namespace is None:
+                        types_namespace = ns_resolver.types_namespace
 
                     # For private attributes, we only need the annotation to detect the `ClassVar` special form.
                     # For this reason, we still try to evaluate it, but we also catch any possible exception (on
@@ -270,20 +1068,20 @@ def get_model_type_hints(
                     # to use any kind of forward annotation for private fields (e.g. circular imports, new typing
                     # syntax, etc).
                     try:
-                        hints[name] = try_eval_type(value, globalns, localns)
+                        hints[name] = try_eval_type(value, types_namespace.globals, types_namespace.locals)
                     except Exception:
                         hints[name] = (value, False)
+                elif base_model_fields is not None and name in base_model_fields:
+                    # Avoid unnecessarily evaluating annotations from parent models, as we'll end up
+                    # copying the `FieldInfo` instance from it anyway if we need to.
+                    # We use the `annotation` attribute here, but in reality could put anything here,
+                    # As we are guaranteed to not make use of it:
+                    hints[name] = (base_model_fields[name].annotation, True)
                 else:
-                    if base_model_fields is not None and name in base_model_fields:
-                        # Avoid unnecessarily evaluating annotations from parent models, as we'll end up
-                        # copying the `FieldInfo` instance from it anyway if we need to.
-                        # We use the `annotation` attribute here, but in reality could put anything here,
-                        # As we are guaranteed to not make use of it:
-                        hints[name] = (base_model_fields[name].annotation, True)
-                    else:
-                        globalns, localns = ns_resolver.types_namespace
+                    if types_namespace is None:
+                        types_namespace = ns_resolver.types_namespace
 
-                        hints[name] = try_eval_type(value, globalns, localns)
+                    hints[name] = try_eval_type(value, types_namespace.globals, types_namespace.locals)
 
     return hints
 
@@ -335,10 +1133,14 @@ def try_eval_type(
         A two-tuple containing the possibly evaluated type and a boolean indicating
             whether the evaluation succeeded or not.
     """
-    value = _type_convert(value)
+    if type(value) is str:
+        return _eval_string(value, globalns, localns, None, True)
 
+    value = _type_convert(value)
     try:
-        return eval_type(value, globalns, localns), True
+        if isinstance(value, ForwardRef):
+            return _eval_forward_ref(value, globalns, localns, None), True
+        return _eval_evaluated(value, globalns, localns, None), True
     except NameError:
         return value, False
 
@@ -360,36 +1162,31 @@ def eval_type(
         globalns: The local namespace to use during annotation evaluation.
         type_params: The type params belonging to the object being evaluated.
     """
+    if type(value) is str:
+        return _eval_string(value, globalns, localns, type_params, False)[0]
     value = _type_convert(value)
+    if not isinstance(value, ForwardRef):
+        return _eval_evaluated(value, globalns, localns, type_params)
+    return _eval_forward_ref(value, globalns, localns, type_params)
+
+
+def _eval_type_with_notes(
+    value: Any,
+    globalns: GlobalsNamespace | None = None,
+    localns: MappingNamespace | None = None,
+    type_params: tuple[Any, ...] | None = None,
+) -> Any:
+    """Same as `eval_type()`, but expects `_type_convert()` to already be applied on the value."""
     try:
         return _eval_type(value, globalns, localns, type_params)
     except TypeError as e:
-        if 'Unable to evaluate type annotation' in str(e):
-            raise
-
-        # In most cases, value is a `ForwardRef`, otherwise the `TypeError` would have been raised when the annotation
-        # was defined (at least on Python < 3.14). However, in rare cases, the `TypeError` can also appear when evaluating nested
-        # parts of the annotation (e.g. `list["1 + 'a'"]`).
-        if isinstance(value, ForwardRef):
-            message = f'Unable to evaluate type annotation {value.__forward_arg__!r}.'
+        _raise_evaluation_error(e, value)
+    except RecursionError as e:  # (see `_RECURSION_ERROR_NOTE`)
+        if _EXCEPTION_NOTES_SUPPORTED:
+            e.add_note(_RECURSION_ERROR_NOTE)
         else:
-            message = f'Unable to evaluate type annotation {value!r}.'
-        if sys.version_info >= (3, 11):
-            e.add_note(message)
-            raise
-        else:
-            raise TypeError(message) from e
-    except RecursionError as e:
-        message = (
-            "If you made use of an implicit recursive type alias (e.g. `MyType = list['MyType']), "
-            'consider using PEP 695 type aliases instead. For more details, refer to the documentation: '
-            f'https://pydantic.dev/docs/validation/{version_short()}/concepts/types/#named-recursive-types'
-        )
-        if sys.version_info >= (3, 11):
-            e.add_note(message)
-            raise
-        else:
-            raise RecursionError(f'{e.args[0]}\n{message}')
+            e.args = (f'{e.args[0]}\n{_RECURSION_ERROR_NOTE}', *e.args[1:])
+        raise
 
 
 @deprecated(
@@ -405,17 +1202,21 @@ def eval_type_lenient(
     return ev
 
 
-def _eval_type(
-    value: Any,
-    globalns: GlobalsNamespace | None = None,
-    localns: MappingNamespace | None = None,
-    type_params: tuple[Any, ...] | None = None,
-) -> Any:
-    """Evaluate all forward references for a given type.
+# `_eval_type()` is a wrapper around the private `typing._eval_type()` function (evaluating all forward references for a
+# given type), adapted to work for all supported Python versions.
+# Because the `eval()` call performed during `ForwardRef` evaluation is faster with an exact `dict` as locals (no
+# `__getitem__()` Python calls for every -- most of the time missing -- name), lazy local namespaces are flattened first.
 
-    This is a vendored version of the private `typing._eval_type()` function, adapted to work for all supported Python versions.
-    """
-    if sys.version_info >= (3, 14):
+if sys.version_info >= (3, 14):
+
+    def _eval_type(
+        value: Any,
+        globalns: GlobalsNamespace | None = None,
+        localns: MappingNamespace | None = None,
+        type_params: tuple[Any, ...] | None = None,
+    ) -> Any:
+        if type(localns) is LazyLocalNamespace:
+            localns = localns.data
         # Starting in 3.14, `_eval_type()` does *not* apply `_type_convert()`
         # anymore. This means the `None` -> `NoneType` conversion does not apply:
         evaluated = typing._eval_type(  # type: ignore
@@ -434,11 +1235,31 @@ def _eval_type(
         if evaluated is None:
             evaluated = NoneType
         return evaluated
-    elif sys.version_info >= (3, 13):
+
+elif sys.version_info >= (3, 13):
+
+    def _eval_type(
+        value: Any,
+        globalns: GlobalsNamespace | None = None,
+        localns: MappingNamespace | None = None,
+        type_params: tuple[Any, ...] | None = None,
+    ) -> Any:
+        if type(localns) is LazyLocalNamespace:
+            localns = localns.data
         return typing._eval_type(  # type: ignore
             value, globalns, localns, type_params=type_params
         )
-    else:
+
+else:
+
+    def _eval_type(
+        value: Any,
+        globalns: GlobalsNamespace | None = None,
+        localns: MappingNamespace | None = None,
+        type_params: tuple[Any, ...] | None = None,
+    ) -> Any:
+        if type(localns) is LazyLocalNamespace:
+            localns = localns.data
         return typing._eval_type(  # type: ignore
             value, globalns, localns
         )
