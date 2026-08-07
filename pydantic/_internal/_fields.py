@@ -3,12 +3,13 @@
 from __future__ import annotations as _annotations
 
 import dataclasses
+import sys
 import warnings
 from collections.abc import Callable, Mapping
 from functools import cache
 from inspect import Parameter, ismethoddescriptor
 from re import Pattern
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, cast
 
 from pydantic_core import PydanticUndefined
 from typing_extensions import TypeIs
@@ -19,12 +20,13 @@ from pydantic.errors import PydanticUserError
 
 from ..aliases import AliasGenerator
 from . import _generics, _typing_extra
-from ._config import ConfigWrapper
+from ._class_namespace import type_own_dict_get
+from ._config import ConfigWrapper, config_defaults
 from ._docs_extraction import extract_docstrings_from_cls
 from ._import_utils import import_cached_base_model, import_cached_field_info
 from ._namespace_utils import NsResolver
-from ._repr import Representation
-from ._utils import can_be_positional, get_first_not_none
+from ._repr import PlainFieldsRepr, Representation
+from ._utils import can_be_positional
 
 if TYPE_CHECKING:
     from annotated_types import BaseMetadata
@@ -41,11 +43,59 @@ class PydanticMetadata(Representation):
     __slots__ = ()
 
 
-@dataclasses.dataclass(slots=True, kw_only=True)
-class PydanticExtraInfo:
+class PydanticExtraInfo(PlainFieldsRepr):
+    __slots__ = ('annotation', 'complete')
+
     # TODO: make use of PEP 747:
     annotation: Any
     complete: bool
+
+    def __init__(self, *, annotation: Any, complete: bool) -> None:
+        self.annotation = annotation
+        self.complete = complete
+
+
+_type_getattribute = type.__getattribute__
+_sentinel = object()
+
+
+def _getattr_from_model_class(cls: type[Any], name: str, default: Any, /) -> Any:
+    """Equivalent of `getattr(cls, name, default)`, *only for classes whose metaclass is exactly `ModelMetaclass`*.
+
+    With the builtin, a missing attribute is relatively expensive for such classes: the default C-level lookup
+    raises an `AttributeError`, cleared to call the metaclass' `__getattr__()` (a Python frame, when not
+    implemented by `pydantic-core`), which raises again. As during fields collection and schema generation most
+    of the lookups on model classes are misses (thousands of them when importing a module with many models),
+    the default `type.__getattribute__()` is called only once here, and the private attributes fallback of the
+    metaclass is applied inline.
+
+    This is the pure Python version of the `pydantic-core` helper of the same name (which additionally
+    avoids any exception for missing attributes), used on Python implementations other than CPython.
+    """
+    try:
+        return _type_getattribute(cls, name)
+    except AttributeError:
+        # Keep in sync with `ModelMetaclass.__getattr__()` (and its `pydantic-core` implementations):
+        private_attributes = cls.__dict__.get('__private_attributes__')
+        if private_attributes and name in private_attributes:
+            return private_attributes[name]
+        return default
+
+
+def _hasattr_on_model_class(cls: type[Any], name: str, /) -> bool:
+    """Equivalent of `hasattr(cls, name)`, *only for classes whose metaclass is exactly `ModelMetaclass`*.
+
+    See `getattr_from_model_class()` for more details.
+    """
+    return _getattr_from_model_class(cls, name, _sentinel) is not _sentinel
+
+
+try:
+    from pydantic_core._pydantic_core import _model_class_getattr as getattr_from_model_class
+    from pydantic_core._pydantic_core import _model_class_hasattr as hasattr_on_model_class
+except ImportError:  # pragma: no cover
+    getattr_from_model_class = _getattr_from_model_class
+    hasattr_on_model_class = _hasattr_on_model_class
 
 
 def pydantic_general_metadata(**metadata: Any) -> BaseMetadata:
@@ -72,6 +122,18 @@ def _general_metadata_cls() -> type[BaseMetadata]:
             self.__dict__ = metadata
 
     return _PydanticGeneralMetadata  # type: ignore
+
+
+def _matches_protected_pattern(protected_patterns: tuple[Pattern[str], ...], ann_name: str) -> bool:
+    """Whether `ann_name` conflicts with at least one of the protected namespaces patterns.
+
+    Together with the `str.startswith()` check on the string protected namespaces, this is a
+    cheap pre-check: `_check_protected_namespaces()` is a no-op if none of them match.
+    """
+    for pattern in protected_patterns:
+        if pattern.match(ann_name) is not None:
+            return True
+    return False
 
 
 def _check_protected_namespaces(
@@ -172,19 +234,24 @@ def _apply_alias_generator_to_field_info(
         if field_info.alias_priority is None or field_info.alias_priority <= 1:
             field_info.alias_priority = 1
 
+        if serialization_alias is None:
+            serialization_alias = alias
+        if validation_alias is None:
+            validation_alias = alias
+
         # if the priority is 1, then we set the aliases to the generated alias
         if field_info.alias_priority == 1:
-            field_info.serialization_alias = get_first_not_none(serialization_alias, alias)
-            field_info.validation_alias = get_first_not_none(validation_alias, alias)
+            field_info.serialization_alias = serialization_alias
+            field_info.validation_alias = validation_alias
             field_info.alias = alias
 
         # if any of the aliases are not set, then we set them to the corresponding generated alias
         if field_info.alias is None:
             field_info.alias = alias
         if field_info.serialization_alias is None:
-            field_info.serialization_alias = get_first_not_none(serialization_alias, alias)
+            field_info.serialization_alias = serialization_alias
         if field_info.validation_alias is None:
-            field_info.validation_alias = get_first_not_none(validation_alias, alias)
+            field_info.validation_alias = validation_alias
 
 
 def update_field_from_config(config_wrapper: ConfigWrapper, field_name: str, field_info: FieldInfo) -> None:
@@ -218,6 +285,39 @@ _deprecated_classmethod_names = {
     'update_forward_refs',
     '_get_value',
 }
+
+
+def _split_protected_namespaces(
+    protected_namespaces: tuple[str | Pattern[str], ...],
+) -> tuple[tuple[str, ...], tuple[Pattern[str], ...]]:
+    """Split the `protected_namespaces` configuration value into prefixes and patterns (anything else is ignored)."""
+    if protected_namespaces is _DEFAULT_PROTECTED_NAMESPACES:
+        # By far the most common case:
+        return _DEFAULT_PROTECTED_NAMESPACES_SPLIT
+    return _do_split_protected_namespaces(protected_namespaces)
+
+
+def _do_split_protected_namespaces(
+    protected_namespaces: tuple[str | Pattern[str], ...],
+) -> tuple[tuple[str, ...], tuple[Pattern[str], ...]]:
+    protected_prefixes: tuple[str, ...] = ()
+    protected_patterns: tuple[Pattern[str], ...] = ()
+    for protected_namespace in protected_namespaces:
+        if isinstance(protected_namespace, Pattern):
+            protected_patterns += (protected_namespace,)
+        elif isinstance(protected_namespace, str):
+            protected_prefixes += (protected_namespace,)
+    return protected_prefixes, protected_patterns
+
+
+_DEFAULT_PROTECTED_NAMESPACES: tuple[str | Pattern[str], ...] = config_defaults['protected_namespaces']  # pyright: ignore[reportTypedDictNotRequiredAccess]
+_DEFAULT_PROTECTED_NAMESPACES_SPLIT = _do_split_protected_namespaces(_DEFAULT_PROTECTED_NAMESPACES)
+
+
+_PLAIN_DEFAULT_VALUE_TYPES: frozenset[type[Any]] = frozenset({
+    type(None), str, int, float, bool, bytes, list, dict, tuple, set, frozenset
+})  # fmt: skip
+"""Builtin (exact) types of common default values: not the type of a `BaseModel` method, and without a `__func__` attribute."""
 
 
 @cache
@@ -274,21 +374,59 @@ def collect_model_fields(  # noqa: C901
             - If a field shadows an attribute in the parent model.
     """
     FieldInfo_ = import_cached_field_info()
+    BaseModel_ = import_cached_base_model()
+    # Whether the cheaper `getattr()`/`hasattr()` equivalents can be used for this class (see `getattr_from_model_class()`):
+    plain_model_metaclass = type(cls) is type(BaseModel_)
 
     bases = cls.__bases__
-    parent_fields_lookup: dict[str, FieldInfo] = {}
-    for base in reversed(bases):
-        if model_fields := getattr(base, '__pydantic_fields__', None):
-            parent_fields_lookup.update(model_fields)
+    parent_fields_lookup: Mapping[str, FieldInfo]
+    if len(bases) == 1:
+        # Common case: the (only read from) lookup can be the parent fields mapping itself.
+        parent_fields_lookup = getattr(bases[0], '__pydantic_fields__', None) or {}
+    else:
+        parent_fields_lookup = {}
+        for base in reversed(bases):
+            if model_fields := getattr(base, '__pydantic_fields__', None):
+                parent_fields_lookup.update(model_fields)
 
     type_hints = _typing_extra.get_model_type_hints(cls, ns_resolver=ns_resolver)
 
     # `cls_annotations` is only used to determine if an annotation comes from a parent class
-    cls_annotations = _typing_extra.safe_get_annotations(cls)
+    if sys.version_info >= (3, 14):
+        cls_annotations = _typing_extra.safe_get_annotations(cls)
+    else:
+        # Inlined version of `safe_get_annotations()` for classes:
+        cls_annotations = type_own_dict_get(cls, '__annotations__', None)
+        if cls_annotations is None:
+            cls_annotations = {}
 
     fields: dict[str, FieldInfo] = {}
 
     deprecated_method_ids, deprecated_classmethod_func_ids = _deprecated_base_model_method_ids()
+
+    # Hoisted out of the per-field loop below:
+    protected_namespaces, config_field_title_generator, alias_generator, use_attribute_docstrings = (
+        config_wrapper._settings(
+            'protected_namespaces', 'field_title_generator', 'alias_generator', 'use_attribute_docstrings'
+        )
+    )
+    # Split by kind once -- lazily: like the per-field check it replaces, the value is only iterated for an actual
+    # field annotation -- so that the per-field pre-check is cheap (see `_matches_protected_pattern()`):
+    protected_prefixes: tuple[str, ...] | None = None
+    protected_patterns: tuple[Pattern[str], ...] = ()
+    is_root_model = cls.__pydantic_root_model__
+    # (the equivalent of `update_field_from_config()` is inlined in the loop below, using
+    # `config_field_title_generator` and `alias_generator`)
+    # Use cls.__dict__['__pydantic_decorators__'] instead of cls.__pydantic_decorators__
+    # to make sure the decorators have already been built for this exact class
+    decorators: DecoratorInfos = type_own_dict_get(cls, '__pydantic_decorators__', None)
+    if decorators is None:  # pragma: no cover
+        decorators = cls.__dict__['__pydantic_decorators__']
+    # (the private `DecoratorInfos` slots are `None` for empty categories, see `_lazy_dict_slot()`)
+    computed_fields = decorators._computed_fields or ()
+    is_classvar_annotation = _typing_extra.is_classvar_annotation
+    ModelMetaclass_ = type(BaseModel_)
+    class_source = AnnotationSource.CLASS
 
     class_vars: set[str] = set()
     for ann_name, (ann_type, evaluated) in type_hints.items():
@@ -298,41 +436,61 @@ def collect_model_fields(  # noqa: C901
             # protected namespaces (where `model_config` might be allowed as a field name)
             continue
 
-        _check_protected_namespaces(
-            protected_namespaces=config_wrapper.protected_namespaces,
-            ann_name=ann_name,
-            bases=bases,
-            cls_name=cls.__name__,
-        )
+        if protected_prefixes is None:
+            protected_prefixes, protected_patterns = _split_protected_namespaces(protected_namespaces)
+        if ann_name.startswith(protected_prefixes) or (
+            protected_patterns and _matches_protected_pattern(protected_patterns, ann_name)
+        ):
+            _check_protected_namespaces(
+                protected_namespaces=protected_namespaces,
+                ann_name=ann_name,
+                bases=bases,
+                cls_name=cls.__name__,
+            )
 
-        if _typing_extra.is_classvar_annotation(ann_type):
+        if is_classvar_annotation(ann_type):
             class_vars.add(ann_name)
             continue
 
-        assigned_value = getattr(cls, ann_name, PydanticUndefined)
-        if assigned_value is not PydanticUndefined and (
-            # One of the deprecated instance methods was used as a field name (e.g. `dict()`):
-            id(assigned_value) in deprecated_method_ids
-            # One of the deprecated class methods was used as a field name (e.g. `schema()`):
-            or (
-                (assigned_func := getattr(assigned_value, '__func__', None)) is not None
-                and id(assigned_func) in deprecated_classmethod_func_ids
+        if plain_model_metaclass:
+            assigned_value = getattr_from_model_class(cls, ann_name, PydanticUndefined)
+        else:
+            assigned_value = getattr(cls, ann_name, PydanticUndefined)
+        if (
+            assigned_value is not PydanticUndefined
+            # (values of these exact types -- most of the default values -- can't be or wrap such methods;
+            # this spares the relatively expensive `getattr()` call below)
+            and (assigned_value_type := type(assigned_value)) is not FieldInfo_
+            and assigned_value_type not in _PLAIN_DEFAULT_VALUE_TYPES
+            and (
+                # One of the deprecated instance methods was used as a field name (e.g. `dict()`):
+                id(assigned_value) in deprecated_method_ids
+                # One of the deprecated class methods was used as a field name (e.g. `schema()`):
+                or (
+                    (assigned_func := getattr(assigned_value, '__func__', None)) is not None
+                    and id(assigned_func) in deprecated_classmethod_func_ids
+                )
             )
         ):
             # Then `assigned_value` would be the method, even though no default was specified:
             assigned_value = PydanticUndefined
 
-        if not is_valid_field_name(ann_name):
+        # Inlined version of `not is_valid_field_name()`:
+        if ann_name.startswith('_'):
             continue
-        if cls.__pydantic_root_model__ and ann_name != 'root':
+        if is_root_model and ann_name != 'root':
             raise NameError(
                 f"Unexpected field with name {ann_name!r}; only 'root' is allowed as a field of a `RootModel`"
             )
 
-        for base in bases:
-            if hasattr(base, ann_name):
-                if ann_name not in cls_annotations:
-                    # Don't warn when a field exists in a parent class but has not been defined in the current class
+        # Don't warn when a field exists in a parent class but has not been defined in the current class
+        if ann_name in cls_annotations:
+            for base in bases:
+                if type(base) is ModelMetaclass_:
+                    # Inlined version of `hasattr_on_model_class()`:
+                    if getattr_from_model_class(base, ann_name, _sentinel) is _sentinel:
+                        continue
+                elif not hasattr(base, ann_name):
                     continue
 
                 # when building a generic model with `MyModel[int]`, the generic_origin check makes sure we don't get
@@ -364,7 +522,7 @@ def collect_model_fields(  # noqa: C901
                 # - not found on any base classes; this seems to be caused by fields not getting
                 #   generated due to models not being fully defined while initializing recursive models.
                 #   Nothing stops us from just creating a `FieldInfo` for this type hint, so we do this.
-                field_info = FieldInfo_.from_annotation(ann_type, _source=AnnotationSource.CLASS)
+                field_info = FieldInfo_.from_annotation(ann_type, _source=class_source)
                 field_info._original_annotation = ann_type
                 if not evaluated:
                     field_info._complete = False
@@ -372,18 +530,19 @@ def collect_model_fields(  # noqa: C901
                     # the field info later:
             else:
                 # The field was present on one of the (possibly multiple) base classes, we make a copy directly from it.
-                parent_field_info = parent_fields_lookup[ann_name]._copy()
+                parent_field_info = parent_fields_lookup[ann_name]
 
                 # The only case where substituting the type variables is relevant (i.e. when `typevars_map` is not empty)
                 # is when a generic class is parameterized (e.g. `MyGenericModel[int, str]`), which creates a new class object
                 # (unlike the stdlib genercis that create a generic alias). In this case, we are guaranteed to only have to copy
                 # from the origin/parent model (e.g. `MyGenericModel`).
                 if typevars_map:
+                    # (a new instance is created from the parent's original annotation and assignment; no need to copy it first):
                     field_info = _recreate_field_info(
                         parent_field_info, ns_resolver=ns_resolver, typevars_map=typevars_map, lenient=True
                     )
                 else:
-                    field_info = parent_field_info
+                    field_info = parent_field_info._copy()
 
         else:  # An assigned value is present (either the default value, or a `Field()` function)
             if isinstance(assigned_value, FieldInfo_) and ismethoddescriptor(assigned_value.default):
@@ -396,7 +555,7 @@ def collect_model_fields(  # noqa: C901
                 assigned_value.default = default
                 assigned_value._attributes_set['default'] = default
 
-            field_info = FieldInfo_.from_annotated_attribute(ann_type, assigned_value, _source=AnnotationSource.CLASS)
+            field_info = FieldInfo_.from_annotated_attribute(ann_type, assigned_value, _source=class_source)
 
             # Store the original annotation and assignment value that could be used to rebuild the field info later.
             field_info._original_assignment = assigned_value
@@ -423,21 +582,23 @@ def collect_model_fields(  # noqa: C901
             except AttributeError:
                 pass  # indicates the attribute was on a parent class
 
-        # Use cls.__dict__['__pydantic_decorators__'] instead of cls.__pydantic_decorators__
-        # to make sure the decorators have already been built for this exact class
-        decorators: DecoratorInfos = cls.__dict__['__pydantic_decorators__']
-        if ann_name in decorators.computed_fields:
+        if ann_name in computed_fields:
             raise TypeError(
                 f'Field {ann_name!r} of class {cls.__name__!r} overrides symbol of same name in a parent class. '
                 'This override with a computed_field is incompatible.'
             )
         fields[ann_name] = field_info
 
+        # Inlined version of `update_field_from_config()` (if not complete, it will be called
+        # in `rebuild_model_fields()`):
         if field_info._complete:
-            # If not complete, this will be called in `rebuild_model_fields()`:
-            update_field_from_config(config_wrapper, ann_name, field_info)
+            field_title_generator = field_info.field_title_generator or config_field_title_generator
+            if field_title_generator is not None:
+                _apply_field_title_generator_to_field_info(field_title_generator, ann_name, field_info)
+            if alias_generator is not None:
+                _apply_alias_generator_to_field_info(alias_generator, ann_name, field_info)
 
-    if config_wrapper.use_attribute_docstrings:
+    if use_attribute_docstrings:
         _update_fields_from_docstrings(cls, fields)
 
     pydantic_extra_info: PydanticExtraInfo | None = None
@@ -572,6 +733,23 @@ def _recreate_field_info(
         new_field._complete = False
 
     return new_field
+
+
+if sys.version_info < (3, 11):
+    # Monkeypatch dataclasses.InitVar so that typing doesn't error if it occurs as a type when evaluating type hints
+    # (e.g. a standard dataclass with an `InitVar[int]` field under `from __future__ import annotations`, used as
+    # a field type). Starting in 3.11, typing.get_type_hints will not raise an error if the retrieved type hints
+    # are not callable. (This used to live in `pydantic.dataclasses`, still exposing the function, which isn't
+    # necessarily imported before such annotations are evaluated; this module is.)
+
+    def _call_initvar(*args: Any, **kwargs: Any) -> NoReturn:
+        """This function does nothing but raise an error that is as similar as possible to what you'd get
+        if you were to try calling `InitVar[int]()` without this monkeypatch. The whole purpose is just
+        to ensure typing._type_check does not error if the type hint evaluates to `InitVar[<parameter>]`.
+        """
+        raise TypeError("'InitVar' object is not callable")
+
+    dataclasses.InitVar.__call__ = _call_initvar
 
 
 def collect_dataclass_fields(
@@ -736,20 +914,41 @@ def is_valid_privateattr_name(name: str) -> bool:
     return name.startswith('_') and not name.startswith('__')
 
 
+_TPFLAGS_IMMUTABLETYPE = 1 << 8
+"""The `Py_TPFLAGS_IMMUTABLETYPE` type flag: set on static/immutable types (e.g. `list`, `dict`)."""
+
+_immutable_types_taking_validated_data: dict[type[Any], bool] = {}
+"""Memo of `takes_validated_data_argument()` for immutable types (whose signature can't change), as inferring
+the signature of C types is relatively expensive (the text signature is parsed by the `inspect` module) and
+builtins such as `list` or `dict` are commonly used as default factories. Bounded (reset when full).
+"""
+
+
 def takes_validated_data_argument(
     default_factory: Callable[[], Any] | Callable[[dict[str, Any]], Any],
 ) -> TypeIs[Callable[[dict[str, Any]], Any]]:
     """Whether the provided default factory callable has a validated data parameter."""
+    is_immutable_type = type(default_factory) is type and default_factory.__flags__ & _TPFLAGS_IMMUTABLETYPE  # pyright: ignore[reportFunctionMemberAccess]
+    if is_immutable_type:
+        known = _immutable_types_taking_validated_data.get(default_factory)  # pyright: ignore[reportArgumentType]
+        if known is not None:
+            return known
+
     try:
         sig = _typing_extra.signature_no_eval(default_factory)
     except (ValueError, TypeError):
         # `inspect.signature` might not be able to infer a signature, e.g. with C objects.
         # In this case, we assume no data argument is present:
-        return False
+        result = False
+    else:
+        parameters = list(sig.parameters.values())
+        result = len(parameters) == 1 and can_be_positional(parameters[0]) and parameters[0].default is Parameter.empty
 
-    parameters = list(sig.parameters.values())
-
-    return len(parameters) == 1 and can_be_positional(parameters[0]) and parameters[0].default is Parameter.empty
+    if is_immutable_type:
+        if len(_immutable_types_taking_validated_data) >= 256:
+            _immutable_types_taking_validated_data.clear()
+        _immutable_types_taking_validated_data[default_factory] = result  # pyright: ignore[reportArgumentType]
+    return result
 
 
 def resolve_default_value(

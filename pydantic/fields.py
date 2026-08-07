@@ -6,17 +6,24 @@ import dataclasses
 import inspect
 import re
 import sys
+import typing
 from collections.abc import Callable, Mapping
 from copy import copy
 from dataclasses import Field as DataclassField
 from functools import cached_property
-from types import EllipsisType
+from types import EllipsisType, GenericAlias, UnionType
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, TypeAlias, TypeVar, final, overload
 from warnings import warn
 
 import annotated_types
 import typing_extensions
 from pydantic_core import MISSING, PydanticUndefined
+
+try:
+    # (CPython only) a shallow copy of an instance of a class only made of `__slots__`, in one call:
+    from pydantic_core._pydantic_core import _copy_slots_object
+except ImportError:  # pragma: no cover
+    _copy_slots_object = None  # pyright: ignore[reportAssignmentType]
 from typing_extensions import Self, TypedDict, Unpack, deprecated
 from typing_inspection import typing_objects
 from typing_inspection.introspection import UNKNOWN, AnnotationSource, ForbiddenQualifier, Qualifier, inspect_annotation
@@ -48,46 +55,52 @@ else:
     Deprecated: TypeAlias = deprecated
 
 
-class _FromFieldInfoInputs(TypedDict, total=False):
-    """This class exists solely to add type checking for the `**kwargs` in `FieldInfo.from_field`."""
-
-    # TODO PEP 747: use TypeForm:
-    annotation: type[Any] | None
-    default_factory: Callable[[], Any] | Callable[[dict[str, Any]], Any] | None
-    alias: str | None
-    alias_priority: int | None
-    validation_alias: str | AliasPath | AliasChoices | None
-    serialization_alias: str | None
-    title: str | None
-    field_title_generator: Callable[[str, FieldInfo], str] | None
-    description: str | None
-    examples: list[Any] | None
-    exclude: bool | None
-    exclude_if: Callable[[Any], bool] | None
-    gt: annotated_types.SupportsGt | None
-    ge: annotated_types.SupportsGe | None
-    lt: annotated_types.SupportsLt | None
-    le: annotated_types.SupportsLe | None
-    multiple_of: float | None
-    strict: bool | None
-    min_length: int | None
-    max_length: int | None
-    pattern: str | re.Pattern[str] | None
-    allow_inf_nan: bool | None
-    max_digits: int | None
-    decimal_places: int | None
-    union_mode: Literal['smart', 'left_to_right'] | None
-    discriminator: str | types.Discriminator | None
-    deprecated: Deprecated | str | bool | None
-    json_schema_extra: JsonDict | Callable[[JsonDict], None] | None
-    frozen: bool | None
-    validate_default: bool | None
-    repr: bool
-    init: bool | None
-    init_var: bool | None
-    kw_only: bool | None
-    coerce_numbers_to_str: bool | None
-    fail_fast: bool | None
+# This typed dict exists solely to add type checking for the `**kwargs` in `FieldInfo.from_field`.
+# (The functional syntax is used as it is way cheaper at import time for this many keys: with the class syntax,
+# each stringified annotation is compiled into a forward reference by the `TypedDict` implementation).
+_FromFieldInfoInputs = TypedDict(  # noqa: UP013
+    '_FromFieldInfoInputs',
+    {
+        # TODO PEP 747: use TypeForm:
+        'annotation': type[Any] | None,
+        'default_factory': Callable[[], Any] | Callable[[dict[str, Any]], Any] | None,
+        'alias': str | None,
+        'alias_priority': int | None,
+        'validation_alias': str | AliasPath | AliasChoices | None,
+        'serialization_alias': str | None,
+        'title': str | None,
+        'field_title_generator': Callable[[str, 'FieldInfo'], str] | None,
+        'description': str | None,
+        'examples': list[Any] | None,
+        'exclude': bool | None,
+        'exclude_if': Callable[[Any], bool] | None,
+        'gt': annotated_types.SupportsGt | None,
+        'ge': annotated_types.SupportsGe | None,
+        'lt': annotated_types.SupportsLt | None,
+        'le': annotated_types.SupportsLe | None,
+        'multiple_of': float | None,
+        'strict': bool | None,
+        'min_length': int | None,
+        'max_length': int | None,
+        'pattern': str | re.Pattern[str] | None,
+        'allow_inf_nan': bool | None,
+        'max_digits': int | None,
+        'decimal_places': int | None,
+        'union_mode': Literal['smart', 'left_to_right'] | None,
+        'discriminator': str | types.Discriminator | None,
+        'deprecated': Deprecated | str | bool | None,
+        'json_schema_extra': JsonDict | Callable[[JsonDict], None] | None,
+        'frozen': bool | None,
+        'validate_default': bool | None,
+        'repr': bool,
+        'init': bool | None,
+        'init_var': bool | None,
+        'kw_only': bool | None,
+        'coerce_numbers_to_str': bool | None,
+        'fail_fast': bool | None,
+    },
+    total=False,
+)
 
 
 class _FieldInfoInputs(_FromFieldInfoInputs, total=False):
@@ -101,6 +114,101 @@ class _FieldInfoAsDict(TypedDict, closed=True):
     annotation: Any
     metadata: list[Any]
     attributes: dict[str, Any]
+
+
+_AnnotatedAlias: Any = type(Annotated[int, 0])
+# The (private) `typing` classes implementing the `Literal[...]` forms, the `Union[...]`/`Optional[...]` forms
+# (`types.UnionType` on Python >= 3.14) and the other subscripted `typing` generics, e.g. `List[int]`,
+# `MyGeneric[T]` but also `ClassVar[int]` (these differ by their `__origin__`):
+_LiteralAlias: Any = type(Literal[0])
+_TypingUnionAlias: Any = type(typing.Optional[int])  # noqa: UP045
+_TypingGenericAlias: Any = type(typing.List[int])  # noqa: UP006
+
+
+def _is_simple_type_expression(annotation: Any) -> bool:
+    """Whether the annotation is a "simple" type expression, for which `inspect_annotation()` is guaranteed
+    to return the annotation unchanged, without any type qualifier or metadata.
+
+    This is the case for the most commonly used annotations:
+    - PEP 604 unions (e.g. `int | None`), `Union[...]`/`Optional[...]` and `Literal[...]` forms,
+    - generic aliases with a class origin (e.g. `list[str]`, `List[str]`, `MyGeneric[int]`; type qualifiers
+      such as `ClassVar[...]` have the special form as origin),
+    - classes (only the bare `InitVar` class is special cased as a qualifier; classes can't be a type qualifier
+      special form or an `Annotated` form otherwise),
+    - type variables and (unevaluated) forward references.
+    """
+    annotation_type = type(annotation)
+    return (
+        annotation_type is UnionType
+        or (
+            (annotation_type is GenericAlias or annotation_type is _TypingGenericAlias)
+            and isinstance(annotation.__origin__, type)
+        )
+        or (isinstance(annotation, type) and annotation is not dataclasses.InitVar)
+        or annotation_type is _LiteralAlias
+        or annotation_type is _TypingUnionAlias
+        or annotation_type is TypeVar
+        or annotation_type is str
+        or annotation_type is typing.ForwardRef
+    )
+
+
+def _from_simply_annotated_field(annotation: Any, *default: Any) -> FieldInfo | None:
+    """Create a `FieldInfo` instance for the common `Annotated[<simple type expression>, Field(...)]` annotation
+    (with a single `Field()`) and plain `default` (if provided), or return `None` if the annotation isn't of this form.
+
+    This is a fast path of `FieldInfo.from_annotation()`/`FieldInfo.from_annotated_attribute()`, strictly equivalent
+    to the general path (`_inspect_field_annotation()` and `FieldInfo._construct()`) in this case.
+    """
+    if type(annotation) is _AnnotatedAlias and len(metadata := annotation.__metadata__) == 1:
+        field = metadata[0]
+        if type(field) is FieldInfo and not field._final and _is_simple_type_expression(tp := annotation.__origin__):
+            kwargs: dict[str, Any] = field._attributes_set.copy()
+            kwargs['annotation'] = tp
+            if default:
+                kwargs['default'] = default[0]
+            field_info = _new_field_info(kwargs)
+            # (any iterable, as `_construct()` extends the merged metadata list with it)
+            field_info.metadata = [*field.metadata]
+            field_info._final = True
+            return field_info
+    return None
+
+
+_NO_QUALIFIERS: frozenset[Qualifier] = frozenset()
+"""Shared value for the (by far most common) case of a field without any type qualifier, to avoid
+allocating and keeping alive an empty set per `FieldInfo` instance (qualifiers are only ever tested
+for membership, and `frozenset().copy()` returns the same object)."""
+
+
+def _inspect_field_annotation(
+    annotation: Any, annotation_source: AnnotationSource
+) -> tuple[Any, set[Qualifier] | frozenset[Qualifier], list[Any]]:
+    """Inspect the annotation of a field, returning a three-tuple `(type expression, qualifiers, metadata)`.
+
+    This is a thin wrapper around `typing_inspection.introspection.inspect_annotation()`.
+    """
+    # Fast paths for the most common annotations, `<simple>` and `Annotated[<simple>, ...]`:
+    if _is_simple_type_expression(annotation):
+        return annotation, _NO_QUALIFIERS, []
+    if type(annotation) is _AnnotatedAlias and _is_simple_type_expression(annotation.__origin__):
+        # Note: nested `Annotated` forms are flattened at runtime, so `__origin__` can't be one.
+        return annotation.__origin__, _NO_QUALIFIERS, list(annotation.__metadata__)
+
+    try:
+        inspected_ann = inspect_annotation(
+            annotation,
+            annotation_source=annotation_source,
+            unpack_type_aliases='skip',
+        )
+    except ForbiddenQualifier as e:
+        raise PydanticForbiddenQualifier(e.qualifier, annotation)
+
+    # No type expression is available when using a bare `Final` qualifier (also for other
+    # qualifiers, but they shouldn't appear here). In this case we infer the type as `Any`
+    # because we don't have any assigned value:
+    type_expr: Any = Any if inspected_ann.type is UNKNOWN else inspected_ann.type
+    return type_expr, inspected_ann.qualifiers or _NO_QUALIFIERS, inspected_ann.metadata
 
 
 @final
@@ -235,50 +343,82 @@ class FieldInfo(_repr.Representation):
         # Tracking the explicitly set attributes is necessary to correctly merge `Field()` functions
         # (e.g. with `Annotated[int, Field(alias='a'), Field(alias=None)]`, even though `None` is the default value,
         # we need to track that `alias=None` was explicitly set):
-        self._attributes_set = {k: v for k, v in kwargs.items() if v is not _Unset and k not in self.metadata_lookup}
-        kwargs = {k: _DefaultValues.get(k) if v is _Unset else v for k, v in kwargs.items()}  # type: ignore
-        self.annotation = kwargs.get('annotation')
+        metadata_lookup = self.metadata_lookup
+        # (filled in the loop over the keyword arguments below)
+        self._attributes_set = attributes_set = {}
 
-        # Note: in theory, the second `pop()` arguments are not required below, as defaults are already set from `_DefaultsValues`.
-        default = kwargs.pop('default', PydanticUndefined)
-        if default is Ellipsis:
+        # Start from the default values of the "simple" attributes (the ones directly set from the corresponding
+        # keyword argument), and apply the provided keyword arguments on top. This is faster than looking up
+        # every possible keyword argument, as most of the time only a couple of them are provided:
+        self.default = PydanticUndefined
+        self.default_factory = None
+        self.alias = None
+        self.validation_alias = None
+        self.serialization_alias = None
+        self.title = None
+        self.field_title_generator = None
+        self.description = None
+        self.examples = None
+        self.exclude = None
+        self.exclude_if = None
+        self.discriminator = None
+        self.repr = True
+        self.json_schema_extra = None
+        self.validate_default = None
+        self.frozen = None
+        # currently only used on dataclasses
+        self.init = None
+        self.init_var = None
+        self.kw_only = None
+
+        alias_priority: Any = None
+        # For compatibility with FastAPI<=0.110.0, we preserve the existing value if it is not overridden.
+        # Note that on a fresh instance, the slot is unset and `getattr()` has to build (and discard) an
+        # `AttributeError`, which is a significant part of the construction cost. This is why internal
+        # call sites creating exact `FieldInfo` instances pre-set the slot to `None` (the value this
+        # line computes for a fresh instance) before calling `__init__()`.
+        deprecated: Any = getattr(self, 'deprecated', None)
+        # The remaining keyword arguments (`annotation` and the ones to be converted as metadata):
+        remaining_kwargs: dict[str, Any] = {}
+
+        value: Any
+        for key, value in kwargs.items():
+            if value is _Unset:
+                value = _DefaultValues.get(key)
+            elif key not in metadata_lookup:
+                attributes_set[key] = value
+            if key in _DirectAttrs:
+                setattr(self, key, value)
+            elif key == 'alias_priority':
+                alias_priority = value
+            elif key == 'deprecated':
+                deprecated = value
+            else:
+                remaining_kwargs[key] = value
+
+        self.annotation = remaining_kwargs.get('annotation')
+
+        if self.default is Ellipsis:
             self.default = PydanticUndefined
             self._attributes_set.pop('default', None)
-        else:
-            self.default = default
-
-        self.default_factory = kwargs.pop('default_factory', None)
 
         if self.default is not PydanticUndefined and self.default_factory is not None:
             raise TypeError('cannot specify both default and default_factory')
 
-        self.alias = kwargs.pop('alias', None)
-        self.validation_alias = kwargs.pop('validation_alias', None)
-        self.serialization_alias = kwargs.pop('serialization_alias', None)
-        alias_is_set = any(alias is not None for alias in (self.alias, self.validation_alias, self.serialization_alias))
-        self.alias_priority = kwargs.pop('alias_priority', None) or 2 if alias_is_set else None
-        self.title = kwargs.pop('title', None)
-        self.field_title_generator = kwargs.pop('field_title_generator', None)
-        self.description = kwargs.pop('description', None)
-        self.examples = kwargs.pop('examples', None)
-        self.exclude = kwargs.pop('exclude', None)
-        self.exclude_if = kwargs.pop('exclude_if', None)
-        self.discriminator = kwargs.pop('discriminator', None)
-        # For compatibility with FastAPI<=0.110.0, we preserve the existing value if it is not overridden
-        self.deprecated = kwargs.pop('deprecated', getattr(self, 'deprecated', None))
-        self.repr = kwargs.pop('repr', True)
-        self.json_schema_extra = kwargs.pop('json_schema_extra', None)
-        self.validate_default = kwargs.pop('validate_default', None)
-        self.frozen = kwargs.pop('frozen', None)
-        # currently only used on dataclasses
-        self.init = kwargs.pop('init', None)
-        self.init_var = kwargs.pop('init_var', None)
-        self.kw_only = kwargs.pop('kw_only', None)
+        alias_is_set = (
+            self.alias is not None or self.validation_alias is not None or self.serialization_alias is not None
+        )
+        self.alias_priority = (alias_priority or 2) if alias_is_set else None
+        self.deprecated = deprecated
 
-        self.metadata = self._collect_metadata(kwargs)  # type: ignore
+        if not remaining_kwargs or (len(remaining_kwargs) == 1 and 'annotation' in remaining_kwargs):
+            # Inlined fast path of `_collect_metadata()` for the common case (no metadata keyword arguments):
+            self.metadata = []
+        else:
+            self.metadata = self._collect_metadata(remaining_kwargs)
 
         # Private attributes:
-        self._qualifiers: set[Qualifier] = set()
+        self._qualifiers: set[Qualifier] | frozenset[Qualifier] = _NO_QUALIFIERS
         # Used to rebuild FieldInfo instances:
         self._complete = True
         self._original_annotation: Any = PydanticUndefined
@@ -314,7 +454,7 @@ class FieldInfo(_repr.Representation):
         """
         if 'annotation' in kwargs:
             raise TypeError('"annotation" is not permitted as a Field keyword argument')
-        return FieldInfo(default=default, **kwargs)
+        return _new_field_info({'default': default, **kwargs})
 
     @staticmethod
     def from_annotation(annotation: type[Any], *, _source: AnnotationSource = AnnotationSource.ANY) -> FieldInfo:
@@ -350,29 +490,26 @@ class FieldInfo(_repr.Representation):
         Returns:
             An instance of the field metadata.
         """
-        try:
-            inspected_ann = inspect_annotation(
-                annotation,
-                annotation_source=_source,
-                unpack_type_aliases='skip',
-            )
-        except ForbiddenQualifier as e:
-            raise PydanticForbiddenQualifier(e.qualifier, annotation)
+        if _is_simple_type_expression(annotation):
+            # Fast path for the most common annotations (no type qualifier, no metadata), strictly
+            # equivalent to the general path below: the resulting instance only differs from any
+            # other such instance by its annotation, so a template instance is copied.
+            field_info = (_simple_field_info_templates or _build_simple_field_info_templates())[0]._copy()
+            field_info.annotation = field_info._attributes_set['annotation'] = annotation
+            return field_info
+        if (field_info := _from_simply_annotated_field(annotation)) is not None:
+            return field_info
+
+        type_expr, qualifiers, metadata = _inspect_field_annotation(annotation, _source)
 
         # TODO check for classvar and error?
 
-        # No assigned value, this happens when using a bare `Final` qualifier (also for other
-        # qualifiers, but they shouldn't appear here). In this case we infer the type as `Any`
-        # because we don't have any assigned value.
-        type_expr: Any = Any if inspected_ann.type is UNKNOWN else inspected_ann.type
-        final = 'final' in inspected_ann.qualifiers
-        metadata = inspected_ann.metadata
-
         attr_overrides = {'annotation': type_expr}
-        if final:
+        if 'final' in qualifiers:
             attr_overrides['frozen'] = True
-        field_info = FieldInfo._construct(metadata, **attr_overrides)
-        field_info._qualifiers = inspected_ann.qualifiers
+        # (calling `_construct()` is unnecessary if there's no metadata to merge)
+        field_info = FieldInfo._construct(metadata, **attr_overrides) if metadata else _new_field_info(attr_overrides)
+        field_info._qualifiers = qualifiers
         field_info._final = True
         return field_info
 
@@ -411,29 +548,53 @@ class FieldInfo(_repr.Representation):
                 code='unevaluable-type-annotation',
             )
 
-        try:
-            inspected_ann = inspect_annotation(
-                annotation,
-                annotation_source=_source,
-                unpack_type_aliases='skip',
-            )
-        except ForbiddenQualifier as e:
-            raise PydanticForbiddenQualifier(e.qualifier, annotation)
+        if (
+            _is_simple_type_expression(annotation)
+            and default is not Ellipsis
+            and not isinstance(default, (FieldInfo, DataclassField))
+            and default is not PydanticUndefined
+        ):
+            # Fast path for the most common annotations (no type qualifier, no metadata) with a plain
+            # default value, strictly equivalent to the general path below: the resulting instance only
+            # differs from any other such instance by its annotation and default, so a template instance
+            # is copied.
+            field_info = (_simple_field_info_templates or _build_simple_field_info_templates())[1]._copy()
+            attributes_set = field_info._attributes_set
+            field_info.annotation = attributes_set['annotation'] = annotation
+            field_info.default = attributes_set['default'] = default
+            return field_info
+
+        if (
+            type(default) is FieldInfo
+            and not default.metadata
+            and not default._final
+            and _is_simple_type_expression(annotation)
+        ):
+            # Fast path for the common `f: <simple annotation> = Field(...)` form (with `Field()` not having
+            # metadata such as `gt`), strictly equivalent to the general path below in this case: with no
+            # metadata from the annotation, `_construct()` boils down to creating an instance from the
+            # explicitly set attributes of `default`, and the annotation.
+            field_info = _new_field_info({**default._attributes_set, 'annotation': annotation})
+            field_info._final = True
+            return field_info
+        if not isinstance(default, (FieldInfo, DataclassField)) and (
+            (field_info := _from_simply_annotated_field(annotation, default)) is not None
+        ):
+            return field_info
+
+        # TODO infer the type from the default (instead of `Any`) if no type expression is available.
+        # This can be done in v3 once we treat final fields with a default as proper fields and not
+        # class variables:
+        type_expr, qualifiers, metadata = _inspect_field_annotation(annotation, _source)
 
         # TODO check for classvar and error?
-
-        # TODO infer from the default, this can be done in v3 once we treat final fields with
-        # a default as proper fields and not class variables:
-        type_expr: Any = Any if inspected_ann.type is UNKNOWN else inspected_ann.type
-        final = 'final' in inspected_ann.qualifiers
-        metadata = inspected_ann.metadata
 
         # HACK 1: the order in which the metadata is merged is inconsistent; we need to prepend
         # metadata from the assignment at the beginning of the metadata. Changing this is only
         # possible in v3 (at least). See https://github.com/pydantic/pydantic/issues/10507
         prepend_metadata: list[Any] | None = None
         attr_overrides = {'annotation': type_expr}
-        if final:
+        if 'final' in qualifiers:
             attr_overrides['frozen'] = True
 
         # HACK 2: FastAPI is subclassing `FieldInfo` and historically expected the actual
@@ -451,7 +612,7 @@ class FieldInfo(_repr.Representation):
             prepend_metadata = default_copy.metadata
             default_copy.metadata = []
             metadata = metadata + [default_copy]
-            if 'init_var' in inspected_ann.qualifiers:
+            if 'init_var' in qualifiers:
                 # Only relevant for dataclasses, when `f: InitVar[<type>] = Field(...)`
                 # is used:
                 attr_overrides['init_var'] = True
@@ -460,7 +621,7 @@ class FieldInfo(_repr.Representation):
             prepend_metadata = from_field.metadata  # Unnecessary when we remove HACK 1.
             from_field.metadata = []
             metadata = metadata + [from_field]
-            if 'init_var' in inspected_ann.qualifiers:
+            if 'init_var' in qualifiers:
                 attr_overrides['init_var'] = True
             if (init := getattr(default, 'init', None)) is not None:
                 attr_overrides['init'] = init
@@ -470,10 +631,11 @@ class FieldInfo(_repr.Representation):
             # `default` is the actual default value
             attr_overrides['default'] = default
 
-        field_info = FieldInfo._construct(
-            prepend_metadata + metadata if prepend_metadata is not None else metadata, **attr_overrides
-        )
-        field_info._qualifiers = inspected_ann.qualifiers
+        if prepend_metadata is not None:
+            metadata = prepend_metadata + metadata
+        # (calling `_construct()` is unnecessary if there's no metadata to merge)
+        field_info = FieldInfo._construct(metadata, **attr_overrides) if metadata else _new_field_info(attr_overrides)
+        field_info._qualifiers = qualifiers
         field_info._final = True
         return field_info
 
@@ -569,9 +731,9 @@ class FieldInfo(_repr.Representation):
                 merged_metadata.append(meta)
 
         merged_kwargs.update(attr_overrides)
-        merged_field_info = cls(**merged_kwargs)
+        merged_field_info = _new_field_info(merged_kwargs) if cls is FieldInfo else cls(**merged_kwargs)
         merged_field_info.metadata = merged_metadata
-        return merged_field_info
+        return merged_field_info  # pyright: ignore[reportReturnType]
 
     @staticmethod
     @typing_extensions.deprecated(
@@ -684,12 +846,16 @@ class FieldInfo(_repr.Representation):
                 `PydanticMetadata`.
         """
         metadata: list[Any] = []
+        if not kwargs or (len(kwargs) == 1 and 'annotation' in kwargs):
+            # Fast path for the common case (no metadata keyword arguments):
+            return metadata
+
         general_metadata = {}
+        metadata_lookup = FieldInfo.metadata_lookup
         for key, value in list(kwargs.items()):
-            try:
-                marker = FieldInfo.metadata_lookup[key]
-            except KeyError:
+            if key not in metadata_lookup:
                 continue
+            marker = metadata_lookup[key]
 
             del kwargs[key]
             if value is not None:
@@ -825,13 +991,50 @@ class FieldInfo(_repr.Representation):
         # by some third-party libraries with extra attributes defined (and as `FieldInfo`
         # is slotted, we can't make a copy of the `__dict__`).
         if type(self) is FieldInfo:
-            # Fast-path if the instance isn't a subclass (`copy.copy()` relies on pickling which is slower):
+            # Fast-path if the instance isn't a subclass (`copy.copy()` relies on pickling which is slower).
+            if _copy_slots_object is not None:
+                # All the members at once (see below otherwise):
+                copied = _copy_slots_object(self)
+                # Apply "deep-copy" behavior on collections attributes:
+                copied.metadata = self.metadata.copy()
+                copied._attributes_set = self._attributes_set.copy()
+                copied._qualifiers = self._qualifiers.copy()
+                return copied
+            # Note: keep in sync with `__slots__`:
             copied = FieldInfo.__new__(FieldInfo)
-            for attr_name in FieldInfo.__slots__:
-                setattr(copied, attr_name, getattr(self, attr_name))
-        else:
-            copied = copy(self)
+            copied.annotation = self.annotation
+            copied.default = self.default
+            copied.default_factory = self.default_factory
+            copied.alias = self.alias
+            copied.alias_priority = self.alias_priority
+            copied.validation_alias = self.validation_alias
+            copied.serialization_alias = self.serialization_alias
+            copied.title = self.title
+            copied.field_title_generator = self.field_title_generator
+            copied.description = self.description
+            copied.examples = self.examples
+            copied.exclude = self.exclude
+            copied.exclude_if = self.exclude_if
+            copied.discriminator = self.discriminator
+            copied.deprecated = self.deprecated
+            copied.json_schema_extra = self.json_schema_extra
+            copied.frozen = self.frozen
+            copied.validate_default = self.validate_default
+            copied.repr = self.repr
+            copied.init = self.init
+            copied.init_var = self.init_var
+            copied.kw_only = self.kw_only
+            # Apply "deep-copy" behavior on collections attributes:
+            copied.metadata = self.metadata.copy()
+            copied._attributes_set = self._attributes_set.copy()
+            copied._qualifiers = self._qualifiers.copy()
+            copied._complete = self._complete
+            copied._original_assignment = self._original_assignment
+            copied._original_annotation = self._original_annotation
+            copied._final = self._final
+            return copied  # pyright: ignore[reportReturnType]
 
+        copied = copy(self)
         for attr_name in ('metadata', '_attributes_set', '_qualifiers'):
             # Apply "deep-copy" behavior on collections attributes:
             setattr(copied, attr_name, getattr(copied, attr_name).copy())
@@ -879,6 +1082,40 @@ class _EmptyKwargs(TypedDict):
     """This class exists solely to ensure that type checking warns about passing `**extra` in `Field`."""
 
 
+_simple_field_info_templates: tuple[FieldInfo, FieldInfo] | None = None
+"""Template instances for the `FieldInfo.from_annotation()` and `FieldInfo.from_annotated_attribute()` fast paths."""
+
+
+def _build_simple_field_info_templates() -> tuple[FieldInfo, FieldInfo]:
+    """Build (once) the template `FieldInfo` instances used by the `from_annotation()` and
+    `from_annotated_attribute()` fast paths.
+
+    The templates are what these constructors create (through the general path) for a "simple" annotation
+    (see `_is_simple_type_expression()`): such annotations don't have any type qualifier or metadata, meaning
+    the created instances only differ by their `annotation` (and `default`) attributes, set on a copy.
+    """
+    global _simple_field_info_templates
+
+    bare = FieldInfo._construct([], annotation=None)
+    bare._final = True
+    with_default = FieldInfo._construct([], annotation=None, default=None)
+    with_default._final = True
+    _simple_field_info_templates = (bare, with_default)
+    return _simple_field_info_templates
+
+
+def _new_field_info(kwargs: dict[str, Any], /) -> FieldInfo:
+    """Create an exact `FieldInfo` instance from keyword arguments.
+
+    Same as `FieldInfo(**kwargs)`, with the `deprecated` slot pre-set (see the FastAPI compatibility note
+    in `FieldInfo.__init__()`: this saves building and discarding an `AttributeError` per instance).
+    """
+    field_info = FieldInfo.__new__(FieldInfo)
+    field_info.deprecated = None
+    field_info.__init__(**kwargs)
+    return field_info
+
+
 _Attrs = {
     'default': ...,
     'default_factory': None,
@@ -902,6 +1139,9 @@ _Attrs = {
     'init_var': None,
     'kw_only': None,
 }
+
+# The attributes that are set directly from the corresponding `FieldInfo` keyword argument, if provided:
+_DirectAttrs = frozenset(_Attrs.keys() - {'alias_priority', 'deprecated'})
 
 _DefaultValues = {
     **_Attrs,
@@ -1280,64 +1520,65 @@ def Field(  # noqa: C901
             type-annotated fields without causing a type error.
     """
     # Check deprecated and removed params from V1. This logic should eventually be removed.
-    const = extra.pop('const', None)  # type: ignore
-    if const is not None:
-        raise PydanticUserError('`const` is removed, use `Literal` instead', code='removed-kwargs')
-
-    min_items = extra.pop('min_items', None)  # type: ignore
-    if min_items is not None:
-        warn(
-            '`min_items` is deprecated and will be removed, use `min_length` instead',
-            PydanticDeprecatedSince20,
-            stacklevel=2,
-        )
-        if min_length in (None, _Unset):
-            min_length = min_items  # type: ignore
-
-    max_items = extra.pop('max_items', None)  # type: ignore
-    if max_items is not None:
-        warn(
-            '`max_items` is deprecated and will be removed, use `max_length` instead',
-            PydanticDeprecatedSince20,
-            stacklevel=2,
-        )
-        if max_length in (None, _Unset):
-            max_length = max_items  # type: ignore
-
-    unique_items = extra.pop('unique_items', None)  # type: ignore
-    if unique_items is not None:
-        raise PydanticUserError(
-            (
-                '`unique_items` is removed, use `Set` instead'
-                '(this feature is discussed in https://github.com/pydantic/pydantic-core/issues/296)'
-            ),
-            code='removed-kwargs',
-        )
-
-    allow_mutation = extra.pop('allow_mutation', None)  # type: ignore
-    if allow_mutation is not None:
-        warn(
-            '`allow_mutation` is deprecated and will be removed. use `frozen` instead',
-            PydanticDeprecatedSince20,
-            stacklevel=2,
-        )
-        if allow_mutation is False:
-            frozen = True
-
-    regex = extra.pop('regex', None)  # type: ignore
-    if regex is not None:
-        raise PydanticUserError('`regex` is removed. use `pattern` instead', code='removed-kwargs')
-
     if extra:
-        warn(
-            'Using extra keyword arguments on `Field` is deprecated and will be removed.'
-            ' Use `json_schema_extra` instead.'
-            f' (Extra keys: {", ".join(k.__repr__() for k in extra.keys())})',
-            PydanticDeprecatedSince20,
-            stacklevel=2,
-        )
-        if not json_schema_extra or json_schema_extra is _Unset:
-            json_schema_extra = extra  # type: ignore
+        const = extra.pop('const', None)  # type: ignore
+        if const is not None:
+            raise PydanticUserError('`const` is removed, use `Literal` instead', code='removed-kwargs')
+
+        min_items = extra.pop('min_items', None)  # type: ignore
+        if min_items is not None:
+            warn(
+                '`min_items` is deprecated and will be removed, use `min_length` instead',
+                PydanticDeprecatedSince20,
+                stacklevel=2,
+            )
+            if min_length in (None, _Unset):
+                min_length = min_items  # type: ignore
+
+        max_items = extra.pop('max_items', None)  # type: ignore
+        if max_items is not None:
+            warn(
+                '`max_items` is deprecated and will be removed, use `max_length` instead',
+                PydanticDeprecatedSince20,
+                stacklevel=2,
+            )
+            if max_length in (None, _Unset):
+                max_length = max_items  # type: ignore
+
+        unique_items = extra.pop('unique_items', None)  # type: ignore
+        if unique_items is not None:
+            raise PydanticUserError(
+                (
+                    '`unique_items` is removed, use `Set` instead'
+                    '(this feature is discussed in https://github.com/pydantic/pydantic-core/issues/296)'
+                ),
+                code='removed-kwargs',
+            )
+
+        allow_mutation = extra.pop('allow_mutation', None)  # type: ignore
+        if allow_mutation is not None:
+            warn(
+                '`allow_mutation` is deprecated and will be removed. use `frozen` instead',
+                PydanticDeprecatedSince20,
+                stacklevel=2,
+            )
+            if allow_mutation is False:
+                frozen = True
+
+        regex = extra.pop('regex', None)  # type: ignore
+        if regex is not None:
+            raise PydanticUserError('`regex` is removed. use `pattern` instead', code='removed-kwargs')
+
+        if extra:
+            warn(
+                'Using extra keyword arguments on `Field` is deprecated and will be removed.'
+                ' Use `json_schema_extra` instead.'
+                f' (Extra keys: {", ".join(k.__repr__() for k in extra.keys())})',
+                PydanticDeprecatedSince20,
+                stacklevel=2,
+            )
+            if not json_schema_extra or json_schema_extra is _Unset:
+                json_schema_extra = extra  # type: ignore
 
     if (
         validation_alias
@@ -1352,56 +1593,95 @@ def Field(  # noqa: C901
     if validation_alias in (_Unset, None):
         validation_alias = alias
 
-    include = extra.pop('include', None)  # type: ignore
-    if include is not None:
-        warn(
-            '`include` is deprecated and does nothing. It will be removed, use `exclude` instead',
-            PydanticDeprecatedSince20,
-            stacklevel=2,
-        )
+    if extra:
+        include = extra.pop('include', None)  # type: ignore
+        if include is not None:
+            warn(
+                '`include` is deprecated and does nothing. It will be removed, use `exclude` instead',
+                PydanticDeprecatedSince20,
+                stacklevel=2,
+            )
 
-    return FieldInfo.from_field(
-        default,
-        default_factory=default_factory,
-        alias=alias,
-        alias_priority=alias_priority,
-        validation_alias=validation_alias,
-        serialization_alias=serialization_alias,
-        title=title,
-        field_title_generator=field_title_generator,
-        description=description,
-        examples=examples,
-        exclude=exclude,
-        exclude_if=exclude_if,
-        discriminator=discriminator,
-        deprecated=deprecated,
-        json_schema_extra=json_schema_extra,
-        frozen=frozen,
-        pattern=pattern,
-        validate_default=validate_default,
-        repr=repr,
-        init=init,
-        init_var=init_var,
-        kw_only=kw_only,
-        coerce_numbers_to_str=coerce_numbers_to_str,
-        strict=strict,
-        gt=gt,
-        ge=ge,
-        lt=lt,
-        le=le,
-        multiple_of=multiple_of,
-        min_length=min_length,
-        max_length=max_length,
-        allow_inf_nan=allow_inf_nan,
-        max_digits=max_digits,
-        decimal_places=decimal_places,
-        union_mode=union_mode,
-        fail_fast=fail_fast,
-    )
+    # Only forward the explicitly set arguments. Unset arguments are handled the same way
+    # by the `FieldInfo` constructor as if they weren't provided, but are costly to process
+    # (hence also the sequence of `if` statements rather than a loop over all the arguments):
+    field_kwargs: dict[str, Any] = {}
+    if default_factory is not _Unset:
+        field_kwargs['default_factory'] = default_factory
+    if alias is not _Unset:
+        field_kwargs['alias'] = alias
+    if alias_priority is not _Unset:
+        field_kwargs['alias_priority'] = alias_priority
+    if validation_alias is not _Unset:
+        field_kwargs['validation_alias'] = validation_alias
+    if serialization_alias is not _Unset:
+        field_kwargs['serialization_alias'] = serialization_alias
+    if title is not _Unset:
+        field_kwargs['title'] = title
+    if field_title_generator is not _Unset:
+        field_kwargs['field_title_generator'] = field_title_generator
+    if description is not _Unset:
+        field_kwargs['description'] = description
+    if examples is not _Unset:
+        field_kwargs['examples'] = examples
+    if exclude is not _Unset:
+        field_kwargs['exclude'] = exclude
+    if exclude_if is not _Unset:
+        field_kwargs['exclude_if'] = exclude_if
+    if discriminator is not _Unset:
+        field_kwargs['discriminator'] = discriminator
+    if deprecated is not _Unset:
+        field_kwargs['deprecated'] = deprecated
+    if json_schema_extra is not _Unset:
+        field_kwargs['json_schema_extra'] = json_schema_extra
+    if frozen is not _Unset:
+        field_kwargs['frozen'] = frozen
+    if pattern is not _Unset:
+        field_kwargs['pattern'] = pattern
+    if validate_default is not _Unset:
+        field_kwargs['validate_default'] = validate_default
+    if repr is not _Unset:
+        field_kwargs['repr'] = repr
+    if init is not _Unset:
+        field_kwargs['init'] = init
+    if init_var is not _Unset:
+        field_kwargs['init_var'] = init_var
+    if kw_only is not _Unset:
+        field_kwargs['kw_only'] = kw_only
+    if coerce_numbers_to_str is not _Unset:
+        field_kwargs['coerce_numbers_to_str'] = coerce_numbers_to_str
+    if strict is not _Unset:
+        field_kwargs['strict'] = strict
+    if gt is not _Unset:
+        field_kwargs['gt'] = gt
+    if ge is not _Unset:
+        field_kwargs['ge'] = ge
+    if lt is not _Unset:
+        field_kwargs['lt'] = lt
+    if le is not _Unset:
+        field_kwargs['le'] = le
+    if multiple_of is not _Unset:
+        field_kwargs['multiple_of'] = multiple_of
+    if min_length is not _Unset:
+        field_kwargs['min_length'] = min_length
+    if max_length is not _Unset:
+        field_kwargs['max_length'] = max_length
+    if allow_inf_nan is not _Unset:
+        field_kwargs['allow_inf_nan'] = allow_inf_nan
+    if max_digits is not _Unset:
+        field_kwargs['max_digits'] = max_digits
+    if decimal_places is not _Unset:
+        field_kwargs['decimal_places'] = decimal_places
+    if union_mode is not _Unset:
+        field_kwargs['union_mode'] = union_mode
+    if fail_fast is not _Unset:
+        field_kwargs['fail_fast'] = fail_fast
+    return FieldInfo.from_field(default, **field_kwargs)  # pyright: ignore[reportArgumentType]
 
 
-_FIELD_ARG_NAMES = set(inspect.signature(Field).parameters)
-_FIELD_ARG_NAMES.remove('extra')  # do not include the varkwargs parameter
+# The named parameters of `Field()`, not including the `**extra` var-keyword parameter
+# (equivalent to, but cheaper than, using `inspect.signature(Field).parameters`):
+_FIELD_ARG_NAMES = set(Field.__code__.co_varnames[: Field.__code__.co_argcount + Field.__code__.co_kwonlyargcount])
 
 
 class ModelPrivateAttr(_repr.Representation):

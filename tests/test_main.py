@@ -3899,3 +3899,72 @@ def test_replace() -> None:
 
     m = Model(x=1, y=2)
     assert replace(m, x=3) == Model(x=3, y=2)
+
+
+def test_non_iterable_protected_namespaces_only_fails_with_field_annotations() -> None:
+    """An (invalid) non-iterable `protected_namespaces` value is only iterated when checking an actual field
+    annotation, so a field-less config holder base whose subclasses override it keeps working.
+    """
+
+    class NoFields(BaseModel):
+        model_config = ConfigDict(protected_namespaces=None)  # type: ignore[typeddict-item]
+
+    class OnlyConfigAnnotation(BaseModel):
+        model_config: ClassVar[ConfigDict] = ConfigDict(protected_namespaces=None)  # type: ignore[typeddict-item]
+
+    class ChildOverride(NoFields):
+        model_config = ConfigDict(protected_namespaces=())
+        x: int = 1
+
+    assert list(ChildOverride.model_fields) == ['x']
+
+    with pytest.raises(TypeError, match="'NoneType' object is not iterable"):
+
+        class ChildInherit(NoFields):
+            x: int = 1
+
+    with pytest.raises(TypeError, match="'NoneType' object is not iterable"):
+
+        class WithFields(BaseModel):
+            model_config = ConfigDict(protected_namespaces=None)  # type: ignore[typeddict-item]
+            x: int = 1
+
+
+@pytest.mark.parametrize(
+    'ignored_types',
+    [[], None, set(), 0, ''],
+    ids=repr,
+)
+def test_non_tuple_ignored_types_rejected(ignored_types: Any) -> None:
+    """`ignored_types` is concatenated with the default ignored types (a tuple): a non-tuple value fails as such,
+    whether empty or not (only the documented tuple form is supported).
+    """
+    with pytest.raises(TypeError):
+
+        class Model(BaseModel):
+            model_config = ConfigDict(ignored_types=ignored_types)
+            x: int = 1
+
+    from pydantic import create_model
+
+    with pytest.raises(TypeError):
+        create_model('Model', __config__=ConfigDict(ignored_types=ignored_types), x=(int, 1))
+
+
+def test_tuple_ignored_types() -> None:
+    class Prop(property):
+        pass
+
+    class Model(BaseModel):
+        model_config = ConfigDict(ignored_types=())
+        x: int = 1
+
+    assert list(Model.model_fields) == ['x']
+
+    class Model2(BaseModel):
+        model_config = ConfigDict(ignored_types=(Prop,))
+        x: int = 1
+        p = Prop(lambda self: 1)
+
+    assert list(Model2.model_fields) == ['x']
+    assert Model2().p == 1
