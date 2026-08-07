@@ -5,7 +5,6 @@ from __future__ import annotations as _annotations
 import base64
 import dataclasses as _dataclasses
 import re
-import secrets
 from collections.abc import Callable, Hashable, Iterator
 from datetime import date, datetime
 from decimal import Decimal
@@ -1545,6 +1544,19 @@ else:
 SecretType = TypeVar('SecretType', covariant=True)
 
 
+def _compare_digest(a: Any, b: Any, /) -> bool:
+    """`secrets.compare_digest()`, imported on first use.
+
+    (The `secrets` module pulls the relatively slow to import `hmac`/`hashlib` modules,
+    which is only paid if secret values are actually compared.)
+    """
+    global _compare_digest
+    from secrets import compare_digest
+
+    _compare_digest = compare_digest
+    return compare_digest(a, b)
+
+
 class _SecretBase(Generic[SecretType]):
     def __init__(self, secret_value: SecretType) -> None:
         self._secret_value: SecretType = secret_value
@@ -1889,7 +1901,7 @@ class SecretStr(_SecretField[str]):
             return False
 
         # `secrets.compare_digest()` only supports ASCII strings, so encode to bytes first:
-        return secrets.compare_digest(
+        return _compare_digest(
             self.get_secret_value().encode('utf-8', errors='surrogatepass'),
             other.get_secret_value().encode('utf-8', errors='surrogatepass'),
         )
@@ -1936,7 +1948,7 @@ class SecretBytes(_SecretField[bytes]):
         if not isinstance(other, self.__class__):
             return False
 
-        return secrets.compare_digest(self.get_secret_value(), other.get_secret_value())
+        return _compare_digest(self.get_secret_value(), other.get_secret_value())
 
     def _display(self) -> bytes:
         return _secret_display(self._secret_value).encode()

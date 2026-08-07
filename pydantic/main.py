@@ -8,7 +8,6 @@ from __future__ import annotations as _annotations
 
 import operator
 import sys
-import threading
 import types
 import warnings
 from collections.abc import Generator, Mapping
@@ -80,17 +79,7 @@ IncEx: TypeAlias = set[int] | set[str] | Mapping[int, Union['IncEx', bool]] | Ma
 
 _object_setattr = _model_construction.object_setattr
 
-_rebuild_lock = threading.RLock()
-"""
-A lock used to make model rebuilds thread-safe when first instantiating an incomplete model.
-
-Rebuilding a model isn't thread-safe (the class attributes are mutated during the rebuild,
-while other threads may be reading them to perform validation/serialization), so `model_rebuild()`
-calls are serialized using this lock. The lock is reentrant, as rebuilding a model can trigger the
-rebuild of another one (e.g. when a generic origin is rebuilt during parametrization in
-`__class_getitem__()`). For the same reason, the lock is global and not per-class: two threads
-holding their own class's lock could otherwise request the other's and deadlock.
-"""
+_rebuild_lock = _model_construction._rebuild_lock
 
 
 def _check_frozen(model_cls: type[BaseModel], name: str, value: Any) -> None:
@@ -700,6 +689,10 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
         if cls.__pydantic_complete__ and not force:
             return None
 
+        # If this is a parametrized generic model whose completion was deferred at class creation,
+        # now is the time to complete it (in any other case, this is a no-op):
+        _mock_val_ser.complete_deferred_model(cls)
+
         with _rebuild_lock:
             # Re-check inside the lock, as another thread may have rebuilt the model while we were waiting:
             already_complete = cls.__pydantic_complete__
@@ -709,8 +702,10 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
             cls.__pydantic_complete__ = False
 
             for attr in ('__pydantic_core_schema__', '__pydantic_validator__', '__pydantic_serializer__'):
-                if attr in cls.__dict__ and not isinstance(
-                    getattr(cls, attr), (_mock_val_ser.MockCoreSchema, _mock_val_ser.MockValSer)
+                if (current := cls.__dict__.get(attr)) is not None and (
+                    # (serializer not built yet: to be deleted just the same, without building it for nothing)
+                    isinstance(current, _model_construction._LazyClassValSer)
+                    or not isinstance(getattr(cls, attr), (_mock_val_ser.MockCoreSchema, _mock_val_ser.MockValSer))
                 ):
                     # Deleting the validator/serializer is necessary as otherwise they can get reused in
                     # pydantic-core. Same applies for the core schema that can be reused in schema generation.
@@ -1760,6 +1755,8 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
 
         return copy_internals._calculate_keys(self, *args, **kwargs)
 
+
+_model_construction.install_shutdown_release(BaseModel)
 
 ModelT = TypeVar('ModelT', bound=BaseModel)
 

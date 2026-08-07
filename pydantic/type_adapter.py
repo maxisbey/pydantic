@@ -23,7 +23,16 @@ from typing_extensions import ParamSpec, is_typeddict
 from pydantic.errors import PydanticUserError
 from pydantic.main import BaseModel, IncEx
 
-from ._internal import _config, _generate_schema, _mock_val_ser, _namespace_utils, _repr, _typing_extra, _utils
+from ._internal import (
+    _config,
+    _generate_schema,
+    _mock_val_ser,
+    _model_construction,
+    _namespace_utils,
+    _repr,
+    _typing_extra,
+    _utils,
+)
 from .config import ConfigDict, ExtraValues
 from .errors import PydanticUndefinedAnnotation
 from .json_schema import (
@@ -45,9 +54,14 @@ def _getattr_no_parents(obj: Any, attribute: str) -> Any:
     """Returns the attribute value without attempting to look up attributes from parent types."""
     if hasattr(obj, '__dict__'):
         try:
-            return obj.__dict__[attribute]
+            value = obj.__dict__[attribute]
         except KeyError:
             pass
+        else:
+            if isinstance(value, _model_construction._LazyClassValSer):
+                # The serializer of a model class, not built yet: accessing the attribute builds it.
+                return getattr(obj, attribute)
+            return value
 
     slots = getattr(obj, '__slots__', None)
     if slots is not None and attribute in slots:
@@ -280,6 +294,10 @@ class TypeAdapter(Generic[T]):
             _mock_val_ser.set_type_adapter_mocks(self)
             self.pydantic_complete = False
             return False
+
+        # If the type is a parametrized generic model whose completion was deferred at class creation,
+        # now is the time to complete it (in any other case, this is a no-op):
+        _mock_val_ser.complete_deferred_model(self._type)
 
         try:
             self.core_schema = _getattr_no_parents(self._type, '__pydantic_core_schema__')

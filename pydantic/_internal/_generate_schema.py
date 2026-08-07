@@ -111,7 +111,7 @@ from ._fields import (
 from ._forward_ref import PydanticRecursiveRef
 from ._generics import get_standard_typevars_map, replace_types
 from ._import_utils import import_cached_base_model, import_cached_field_info
-from ._mock_val_ser import MockCoreSchema
+from ._mock_val_ser import MockCoreSchema, complete_deferred_model
 from ._namespace_utils import NamespacesTuple, NsResolver
 from ._schema_gather import MissingDefinitionError, _inline_definitions, gather_schemas_for_cleaning
 from ._schema_generation_shared import CallbackGetCoreSchemaHandler
@@ -980,36 +980,6 @@ class GenerateSchema:
             pydantic_js_functions.append(js_function)
         metadata_schema['metadata'] = metadata
 
-    def _standard_js_function_attached(self, cls: type[Any], schema: CoreSchema) -> bool:
-        """For a model class *with the standard metaclass* (i.e. the standard class attributes access), whether
-        attaching its `__get_pydantic_json_schema__()` method to (the original schema of) its schema would be a
-        no-op, as cheaply determined for the most common case: the class doesn't override the `BaseModel` method
-        (nor defines `__modify_schema__`) and its complete core schema -- being referenced again -- already has
-        this very method in its metadata (`_extract_get_pydantic_json_schema()` would bind and return this method,
-        not to be added by `_add_js_function()` as an equal one is present).
-        """
-        if schema['type'] == 'definition-ref':
-            metadata_schema = self.defs._definitions.get(schema['schema_ref'])  # pyright: ignore[reportTypedDictNotRequiredAccess]
-            if metadata_schema is None:
-                return False
-        elif schema['type'] == 'definitions':
-            metadata_schema = schema['schema']  # pyright: ignore[reportTypedDictNotRequiredAccess]
-        else:
-            metadata_schema = schema
-        if (metadata := metadata_schema.get('metadata')) is None or not (
-            js_functions := metadata.get('pydantic_js_functions')
-        ):
-            return False
-        if (
-            type_lookup(cls, '__get_pydantic_json_schema__', None) is not _std_js_classmethod
-            or type_lookup(cls, '__modify_schema__', None) is not None
-        ):
-            return False
-        for existing in js_functions:
-            if type(existing) is MethodType and existing.__self__ is cls and existing.__func__ is _std_js_func:
-                return True
-        return False
-
     def generate_schema(
         self,
         obj: Any,
@@ -1039,7 +1009,7 @@ class GenerateSchema:
         if schema is None:
             schema = self._generate_schema_inner(obj)
 
-        if type(obj) is not _std_model_metaclass or not self._standard_js_function_attached(obj, schema):
+        if not _has_standard_js_function(obj):
             metadata_js_function = _extract_get_pydantic_json_schema(obj)
             if metadata_js_function is not None:
                 metadata_schema = resolve_original_schema(schema, self.defs)
@@ -1058,8 +1028,15 @@ class GenerateSchema:
         schema = type_own_dict_get(cls, '__pydantic_core_schema__', None)
         # (The `schema_type is dict` check is an optimization, as `MockCoreSchema` is an ABC (slow instance check)):
         schema_type = type(schema)
-        if schema is not None and (schema_type is dict or not isinstance(schema, MockCoreSchema)):
-            return self.defs.unpack_complete_schema(schema, cls, finalized=cls.__pydantic_complete__)
+        if schema is not None:
+            if schema_type is dict or not isinstance(schema, MockCoreSchema):
+                return self.defs.unpack_complete_schema(schema, cls, finalized=cls.__pydantic_complete__)
+            if schema_type is MockCoreSchema and schema._deferred_completion is not None:
+                # Parametrized generic model class, whose completion was deferred at class creation:
+                complete_deferred_model(cls)
+                schema = type_own_dict_get(cls, '__pydantic_core_schema__', None)
+                if type(schema) is dict:
+                    return self.defs.unpack_complete_schema(schema, cls, finalized=cls.__pydantic_complete__)  # pyright: ignore[reportArgumentType]
 
         BaseModel_ = import_cached_base_model()
 
@@ -1176,7 +1153,7 @@ class GenerateSchema:
                             for d in computed_fields.values()
                         ]
                         if computed_fields
-                        else [],
+                        else None,
                         extras_schema=extras_schema,
                         extras_keys_schema=extras_keys_schema,
                         model_name=cls.__name__,
@@ -1556,7 +1533,7 @@ class GenerateSchema:
             validation_alias=_convert_to_aliases(field_info.validation_alias),
             serialization_alias=field_info.serialization_alias,
             serialization_exclude_if=field_info.exclude_if,
-            metadata=metadata,
+            metadata=metadata or None,
         )
 
     def _generate_md_field_schema(
@@ -1580,7 +1557,8 @@ class GenerateSchema:
             field_schema['serialization_exclude_if'] = serialization_exclude_if
         if (frozen := field_info.frozen) is not None:
             field_schema['frozen'] = frozen
-        field_schema['metadata'] = metadata
+        if metadata:
+            field_schema['metadata'] = metadata
         return field_schema  # pyright: ignore[reportReturnType]
 
     def _generate_dc_field_schema(
@@ -1602,7 +1580,7 @@ class GenerateSchema:
             serialization_alias=field_info.serialization_alias,
             serialization_exclude_if=field_info.exclude_if,
             frozen=field_info.frozen,
-            metadata=metadata,
+            metadata=metadata or None,
         )
 
     def _common_field_schema(  # C901
@@ -1865,7 +1843,7 @@ class GenerateSchema:
                         self._computed_field_schema(d, decorators.field_serializers) for d in computed_fields.values()
                     ]
                     if (computed_fields := decorators._computed_fields)
-                    else [],
+                    else None,
                     extra_behavior=extra_behavior,
                     extras_schema=extras_schema,
                     ref=typed_dict_ref,
@@ -2275,7 +2253,7 @@ class GenerateSchema:
                         self._computed_field_schema(d, decorators.field_serializers) for d in computed_fields.values()
                     ]
                     if (computed_fields := decorators._computed_fields)
-                    else [],
+                    else None,
                     collect_init_only=has_post_init,
                 )
 
@@ -2597,9 +2575,7 @@ class GenerateSchema:
             schema = self._generate_schema_from_get_schema_method(source_type, source_type)
             if schema is None:
                 schema = self._generate_schema_inner(source_type)
-            if type(source_type) is not _std_model_metaclass or not self._standard_js_function_attached(
-                source_type, schema
-            ):
+            if not _has_standard_js_function(source_type):
                 metadata_js_function = _extract_get_pydantic_json_schema(source_type)
                 if metadata_js_function is not None:
                     metadata_schema = resolve_original_schema(schema, self.defs)
@@ -2652,7 +2628,7 @@ class GenerateSchema:
             if schema is None:
                 schema = self._generate_schema_inner(obj)
 
-            if type(obj) is not _std_model_metaclass or not self._standard_js_function_attached(obj, schema):
+            if not _has_standard_js_function(obj):
                 metadata_js_function = _extract_get_pydantic_json_schema(obj)
                 if metadata_js_function is not None:
                     metadata_schema = resolve_original_schema(schema, self.defs)
@@ -3183,8 +3159,6 @@ _std_model_metaclass: Any = None
 was called (when the first `GenerateSchema` instance is created), along with the following objects."""
 _std_js_classmethod: Any = None
 """The `BaseModel.__get_pydantic_json_schema__` classmethod object (as in the class namespace)."""
-_std_js_func: Any = None
-"""The function wrapped by `_std_js_classmethod`."""
 _std_core_schema_classmethod: Any = None
 """The `BaseModel.__get_pydantic_core_schema__` classmethod object (as in the class namespace).
 
@@ -3193,12 +3167,26 @@ _std_core_schema_classmethod: Any = None
 
 
 def _init_base_model_hooks() -> None:
-    global _std_model_metaclass, _std_js_classmethod, _std_js_func, _std_core_schema_classmethod
+    global _std_model_metaclass, _std_js_classmethod, _std_core_schema_classmethod
     BaseModel = import_cached_base_model()
     _std_js_classmethod = BaseModel.__dict__['__get_pydantic_json_schema__']
-    _std_js_func = _std_js_classmethod.__func__
     _std_core_schema_classmethod = BaseModel.__dict__['__get_pydantic_core_schema__']
     _std_model_metaclass = type(BaseModel)
+
+
+def _has_standard_js_function(obj: Any) -> bool:
+    """Whether `obj` is a model class *with the standard metaclass* (i.e. the standard class attributes access)
+    neither overriding `BaseModel.__get_pydantic_json_schema__()` nor defining `__modify_schema__`.
+
+    That standard method (`return handler(core_schema)`) is a transparent layer in the JSON Schema generation
+    handlers chain, so it isn't attached to the metadata of the schema of such classes (which would otherwise
+    cost a lookup through the metaclass, a metadata dict, a list and a bound method per model class).
+    """
+    return (
+        type(obj) is _std_model_metaclass
+        and type_lookup(obj, '__get_pydantic_json_schema__', None) is _std_js_classmethod
+        and type_lookup(obj, '__modify_schema__', None) is None
+    )
 
 
 def resolve_original_schema(schema: CoreSchema, definitions: _Definitions) -> CoreSchema | None:

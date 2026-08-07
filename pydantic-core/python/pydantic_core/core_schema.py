@@ -3,8 +3,6 @@ This module contains definitions to build schemas which `pydantic_core` can
 validate and serialize.
 """
 
-from __future__ import annotations as _annotations
-
 import sys
 import warnings
 from collections.abc import Callable, Generator, Hashable, Mapping
@@ -152,7 +150,7 @@ class SerializationInfo(Protocol[ContextT]):
         ...
 
     @property
-    def mode(self) -> Literal['python', 'json'] | str:
+    def mode(self) -> "Literal['python', 'json'] | str":
         """The serialization mode set during serialization."""
         ...
 
@@ -187,7 +185,7 @@ class SerializationInfo(Protocol[ContextT]):
         ...
 
     @property
-    def polymorphic_serialization(self) -> bool | None:
+    def polymorphic_serialization(self) -> 'bool | None':
         """The `polymorphic_serialization` argument set during serialization, if any."""
         ...
 
@@ -221,22 +219,22 @@ class ValidationInfo(Protocol[ContextT]):
         ...
 
     @property
-    def config(self) -> CoreConfig | None:
+    def config(self) -> 'CoreConfig | None':
         """The CoreConfig that applies to this validation."""
         ...
 
     @property
-    def mode(self) -> Literal['python', 'json']:
+    def mode(self) -> "Literal['python', 'json']":
         """The type of input data we are currently validating."""
         ...
 
     @property
-    def data(self) -> dict[str, Any]:
+    def data(self) -> 'dict[str, Any]':
         """The data being validated for this model."""
         ...
 
     @property
-    def field_name(self) -> str | None:
+    def field_name(self) -> 'str | None':
         """
         The name of the current field being validated if this validator is
         attached to a model field.
@@ -315,16 +313,16 @@ class PlainSerializerFunctionSerSchema(TypedDict, total=False):
     function: Required[SerializerFunction]
     is_field_serializer: bool  # default False
     info_arg: bool  # default False
-    return_schema: CoreSchema  # if omitted, AnySchema is used
+    return_schema: 'CoreSchema'  # if omitted, AnySchema is used
     when_used: WhenUsed  # default: 'always'
 
 
 def plain_serializer_function_ser_schema(
     function: SerializerFunction,
     *,
-    is_field_serializer: bool | None = None,
-    info_arg: bool | None = None,
-    return_schema: CoreSchema | None = None,
+    is_field_serializer: 'bool | None' = None,
+    info_arg: 'bool | None' = None,
+    return_schema: 'CoreSchema | None' = None,
     when_used: WhenUsed = 'always',
 ) -> PlainSerializerFunctionSerSchema:
     """
@@ -352,7 +350,7 @@ def plain_serializer_function_ser_schema(
 
 
 class SerializerFunctionWrapHandler(Protocol):  # pragma: no cover
-    def __call__(self, input_value: Any, index_key: int | str | None = None, /) -> Any: ...
+    def __call__(self, input_value: Any, index_key: 'int | str | None' = None, /) -> Any: ...
 
 
 # (input_value: Any, serializer: SerializerFunctionWrapHandler, /) -> Any
@@ -380,18 +378,18 @@ class WrapSerializerFunctionSerSchema(TypedDict, total=False):
     function: Required[WrapSerializerFunction]
     is_field_serializer: bool  # default False
     info_arg: bool  # default False
-    schema: CoreSchema  # if omitted, the schema on which this serializer is defined is used
-    return_schema: CoreSchema  # if omitted, AnySchema is used
+    schema: 'CoreSchema'  # if omitted, the schema on which this serializer is defined is used
+    return_schema: 'CoreSchema'  # if omitted, AnySchema is used
     when_used: WhenUsed  # default: 'always'
 
 
 def wrap_serializer_function_ser_schema(
     function: WrapSerializerFunction,
     *,
-    is_field_serializer: bool | None = None,
-    info_arg: bool | None = None,
-    schema: CoreSchema | None = None,
-    return_schema: CoreSchema | None = None,
+    is_field_serializer: 'bool | None' = None,
+    info_arg: 'bool | None' = None,
+    schema: 'CoreSchema | None' = None,
+    return_schema: 'CoreSchema | None' = None,
     when_used: WhenUsed = 'always',
 ) -> WrapSerializerFunctionSerSchema:
     """
@@ -462,10 +460,10 @@ def to_string_ser_schema(*, when_used: WhenUsed = 'json-unless-none') -> ToStrin
 class ModelSerSchema(TypedDict, total=False):
     type: Required[Literal['model']]
     cls: Required[type[Any]]
-    schema: Required[CoreSchema]
+    schema: Required['CoreSchema']
 
 
-def model_ser_schema(cls: type[Any], schema: CoreSchema) -> ModelSerSchema:
+def model_ser_schema(cls: 'type[Any]', schema: 'CoreSchema') -> ModelSerSchema:
     """
     Returns a schema for serialization using a model.
 
@@ -495,7 +493,7 @@ class InvalidSchema(TypedDict, total=False):
     serialization: SerSchema
 
 
-def invalid_schema(ref: str | None = None, metadata: dict[str, Any] | None = None) -> InvalidSchema:
+def invalid_schema(ref: 'str | None' = None, metadata: 'dict[str, Any] | None' = None) -> InvalidSchema:
     """
     Returns an invalid schema, used to indicate that a schema is invalid.
 
@@ -510,7 +508,7 @@ def invalid_schema(ref: str | None = None, metadata: dict[str, Any] | None = Non
 class ComputedField(TypedDict, total=False):
     type: Required[Literal['computed-field']]
     property_name: Required[str]
-    return_schema: Required[CoreSchema]
+    return_schema: Required['CoreSchema']
     alias: str
     serialization_exclude_if: Callable[[Any], bool]
     metadata: dict[str, Any]
@@ -518,11 +516,11 @@ class ComputedField(TypedDict, total=False):
 
 def computed_field(
     property_name: str,
-    return_schema: CoreSchema,
+    return_schema: 'CoreSchema',
     *,
-    alias: str | None = None,
-    serialization_exclude_if: Callable[[Any], bool] | None = None,
-    metadata: dict[str, Any] | None = None,
+    alias: 'str | None' = None,
+    serialization_exclude_if: 'Callable[[Any], bool] | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
 ) -> ComputedField:
     """
     ComputedFields are properties of a model or dataclass that are included in serialization.
@@ -551,7 +549,7 @@ class AnySchema(TypedDict, total=False):
 
 
 def any_schema(
-    *, ref: str | None = None, metadata: dict[str, Any] | None = None, serialization: SerSchema | None = None
+    *, ref: 'str | None' = None, metadata: 'dict[str, Any] | None' = None, serialization: 'SerSchema | None' = None
 ) -> AnySchema:
     """
     Returns a schema that matches any value, e.g.:
@@ -580,7 +578,7 @@ class NoneSchema(TypedDict, total=False):
 
 
 def none_schema(
-    *, ref: str | None = None, metadata: dict[str, Any] | None = None, serialization: SerSchema | None = None
+    *, ref: 'str | None' = None, metadata: 'dict[str, Any] | None' = None, serialization: 'SerSchema | None' = None
 ) -> NoneSchema:
     """
     Returns a schema that matches a None value, e.g.:
@@ -610,10 +608,10 @@ class BoolSchema(TypedDict, total=False):
 
 
 def bool_schema(
-    strict: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    strict: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> BoolSchema:
     """
     Returns a schema that matches a bool value, e.g.:
@@ -650,15 +648,15 @@ class IntSchema(TypedDict, total=False):
 
 def int_schema(
     *,
-    multiple_of: int | None = None,
-    le: int | None = None,
-    ge: int | None = None,
-    lt: int | None = None,
-    gt: int | None = None,
-    strict: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    multiple_of: 'int | None' = None,
+    le: 'int | None' = None,
+    ge: 'int | None' = None,
+    lt: 'int | None' = None,
+    gt: 'int | None' = None,
+    strict: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> IntSchema:
     """
     Returns a schema that matches a int value, e.g.:
@@ -712,16 +710,16 @@ class FloatSchema(TypedDict, total=False):
 
 def float_schema(
     *,
-    allow_inf_nan: bool | None = None,
-    multiple_of: float | None = None,
-    le: float | None = None,
-    ge: float | None = None,
-    lt: float | None = None,
-    gt: float | None = None,
-    strict: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    allow_inf_nan: 'bool | None' = None,
+    multiple_of: 'float | None' = None,
+    le: 'float | None' = None,
+    ge: 'float | None' = None,
+    lt: 'float | None' = None,
+    gt: 'float | None' = None,
+    strict: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> FloatSchema:
     """
     Returns a schema that matches a float value, e.g.:
@@ -779,18 +777,18 @@ class DecimalSchema(TypedDict, total=False):
 
 def decimal_schema(
     *,
-    allow_inf_nan: bool | None = None,
-    multiple_of: Decimal | None = None,
-    le: Decimal | None = None,
-    ge: Decimal | None = None,
-    lt: Decimal | None = None,
-    gt: Decimal | None = None,
-    max_digits: int | None = None,
-    decimal_places: int | None = None,
-    strict: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    allow_inf_nan: 'bool | None' = None,
+    multiple_of: 'Decimal | None' = None,
+    le: 'Decimal | None' = None,
+    ge: 'Decimal | None' = None,
+    lt: 'Decimal | None' = None,
+    gt: 'Decimal | None' = None,
+    max_digits: 'int | None' = None,
+    decimal_places: 'int | None' = None,
+    strict: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> DecimalSchema:
     """
     Returns a schema that matches a decimal value, e.g.:
@@ -849,14 +847,14 @@ class FractionSchema(TypedDict, total=False):
 
 def fraction_schema(
     *,
-    le: Fraction | None = None,
-    ge: Fraction | None = None,
-    lt: Fraction | None = None,
-    gt: Fraction | None = None,
-    strict: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    le: 'Fraction | None' = None,
+    ge: 'Fraction | None' = None,
+    lt: 'Fraction | None' = None,
+    gt: 'Fraction | None' = None,
+    strict: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> FractionSchema:
     """
     Returns a schema that matches a fraction value, e.g.:
@@ -903,10 +901,10 @@ class ComplexSchema(TypedDict, total=False):
 
 def complex_schema(
     *,
-    strict: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    strict: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> ComplexSchema:
     """
     Returns a schema that matches a complex value, e.g.:
@@ -953,18 +951,18 @@ class StringSchema(TypedDict, total=False):
 
 def str_schema(
     *,
-    pattern: str | Pattern[str] | None = None,
-    max_length: int | None = None,
-    min_length: int | None = None,
-    strip_whitespace: bool | None = None,
-    to_lower: bool | None = None,
-    to_upper: bool | None = None,
-    regex_engine: Literal['rust-regex', 'python-re'] | None = None,
-    strict: bool | None = None,
-    coerce_numbers_to_str: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    pattern: 'str | Pattern[str] | None' = None,
+    max_length: 'int | None' = None,
+    min_length: 'int | None' = None,
+    strip_whitespace: 'bool | None' = None,
+    to_lower: 'bool | None' = None,
+    to_upper: 'bool | None' = None,
+    regex_engine: "Literal['rust-regex', 'python-re'] | None" = None,
+    strict: 'bool | None' = None,
+    coerce_numbers_to_str: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> StringSchema:
     """
     Returns a schema that matches a string value, e.g.:
@@ -1025,12 +1023,12 @@ class BytesSchema(TypedDict, total=False):
 
 def bytes_schema(
     *,
-    max_length: int | None = None,
-    min_length: int | None = None,
-    strict: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    max_length: 'int | None' = None,
+    min_length: 'int | None' = None,
+    strict: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> BytesSchema:
     """
     Returns a schema that matches a bytes value, e.g.:
@@ -1080,16 +1078,16 @@ class DateSchema(TypedDict, total=False):
 
 def date_schema(
     *,
-    strict: bool | None = None,
-    le: date | None = None,
-    ge: date | None = None,
-    lt: date | None = None,
-    gt: date | None = None,
-    now_op: Literal['past', 'future'] | None = None,
-    now_utc_offset: int | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    strict: 'bool | None' = None,
+    le: 'date | None' = None,
+    ge: 'date | None' = None,
+    lt: 'date | None' = None,
+    gt: 'date | None' = None,
+    now_op: "Literal['past', 'future'] | None" = None,
+    now_utc_offset: 'int | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> DateSchema:
     """
     Returns a schema that matches a date value, e.g.:
@@ -1146,16 +1144,16 @@ class TimeSchema(TypedDict, total=False):
 
 def time_schema(
     *,
-    strict: bool | None = None,
-    le: time | None = None,
-    ge: time | None = None,
-    lt: time | None = None,
-    gt: time | None = None,
-    tz_constraint: Literal['aware', 'naive'] | int | None = None,
-    microseconds_precision: Literal['truncate', 'error'] = 'truncate',
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    strict: 'bool | None' = None,
+    le: 'time | None' = None,
+    ge: 'time | None' = None,
+    lt: 'time | None' = None,
+    gt: 'time | None' = None,
+    tz_constraint: "Literal['aware', 'naive'] | int | None" = None,
+    microseconds_precision: "Literal['truncate', 'error']" = 'truncate',
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> TimeSchema:
     """
     Returns a schema that matches a time value, e.g.:
@@ -1216,18 +1214,18 @@ class DatetimeSchema(TypedDict, total=False):
 
 def datetime_schema(
     *,
-    strict: bool | None = None,
-    le: datetime | None = None,
-    ge: datetime | None = None,
-    lt: datetime | None = None,
-    gt: datetime | None = None,
-    now_op: Literal['past', 'future'] | None = None,
-    tz_constraint: Literal['aware', 'naive'] | int | None = None,
-    now_utc_offset: int | None = None,
-    microseconds_precision: Literal['truncate', 'error'] = 'truncate',
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    strict: 'bool | None' = None,
+    le: 'datetime | None' = None,
+    ge: 'datetime | None' = None,
+    lt: 'datetime | None' = None,
+    gt: 'datetime | None' = None,
+    now_op: "Literal['past', 'future'] | None" = None,
+    tz_constraint: "Literal['aware', 'naive'] | int | None" = None,
+    now_utc_offset: 'int | None' = None,
+    microseconds_precision: "Literal['truncate', 'error']" = 'truncate',
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> DatetimeSchema:
     """
     Returns a schema that matches a datetime value, e.g.:
@@ -1289,15 +1287,15 @@ class TimedeltaSchema(TypedDict, total=False):
 
 def timedelta_schema(
     *,
-    strict: bool | None = None,
-    le: timedelta | None = None,
-    ge: timedelta | None = None,
-    lt: timedelta | None = None,
-    gt: timedelta | None = None,
-    microseconds_precision: Literal['truncate', 'error'] = 'truncate',
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    strict: 'bool | None' = None,
+    le: 'timedelta | None' = None,
+    ge: 'timedelta | None' = None,
+    lt: 'timedelta | None' = None,
+    gt: 'timedelta | None' = None,
+    microseconds_precision: "Literal['truncate', 'error']" = 'truncate',
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> TimedeltaSchema:
     """
     Returns a schema that matches a timedelta value, e.g.:
@@ -1345,11 +1343,11 @@ class LiteralSchema(TypedDict, total=False):
 
 
 def literal_schema(
-    expected: list[Any],
+    expected: 'list[Any]',
     *,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> LiteralSchema:
     """
     Returns a schema that matches a literal value, e.g.:
@@ -1385,14 +1383,14 @@ class EnumSchema(TypedDict, total=False):
 
 def enum_schema(
     cls: Any,
-    members: list[Any],
+    members: 'list[Any]',
     *,
-    sub_type: Literal['str', 'int', 'float'] | None = None,
-    missing: Callable[[Any], Any] | None = None,
-    strict: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    sub_type: "Literal['str', 'int', 'float'] | None" = None,
+    missing: 'Callable[[Any], Any] | None' = None,
+    strict: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> EnumSchema:
     """
     Returns a schema that matches an enum value, e.g.:
@@ -1441,8 +1439,8 @@ class MissingSentinelSchema(TypedDict, total=False):
 
 
 def missing_sentinel_schema(
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> MissingSentinelSchema:
     """Returns a schema for the `MISSING` sentinel."""
 
@@ -1460,8 +1458,8 @@ class EllipsisSchema(TypedDict, total=False):
 
 
 def ellipsis_schema(
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> EllipsisSchema:
     """Returns a schema for the [`Ellipsis`][] literal."""
 
@@ -1488,10 +1486,10 @@ class IsInstanceSchema(TypedDict, total=False):
 def is_instance_schema(
     cls: Any,
     *,
-    cls_repr: str | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    cls_repr: 'str | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> IsInstanceSchema:
     """
     Returns a schema that checks if a value is an instance of a class, equivalent to python's `isinstance` method, e.g.:
@@ -1529,12 +1527,12 @@ class IsSubclassSchema(TypedDict, total=False):
 
 
 def is_subclass_schema(
-    cls: type[Any],
+    cls: 'type[Any]',
     *,
-    cls_repr: str | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    cls_repr: 'str | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> IsInstanceSchema:
     """
     Returns a schema that checks if a value is a subtype of a class, equivalent to python's `issubclass` method, e.g.:
@@ -1573,7 +1571,7 @@ class CallableSchema(TypedDict, total=False):
 
 
 def callable_schema(
-    *, ref: str | None = None, metadata: dict[str, Any] | None = None, serialization: SerSchema | None = None
+    *, ref: 'str | None' = None, metadata: 'dict[str, Any] | None' = None, serialization: 'SerSchema | None' = None
 ) -> CallableSchema:
     """
     Returns a schema that checks if a value is callable, equivalent to python's `callable` method, e.g.:
@@ -1605,11 +1603,11 @@ class UuidSchema(TypedDict, total=False):
 
 def uuid_schema(
     *,
-    version: Literal[1, 3, 4, 5, 6, 7, 8] | None = None,
-    strict: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    version: 'Literal[1, 3, 4, 5, 6, 7, 8] | None' = None,
+    strict: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> UuidSchema:
     return _dict_not_none(
         type='uuid', version=version, strict=strict, ref=ref, metadata=metadata, serialization=serialization
@@ -1622,7 +1620,7 @@ class IncExSeqSerSchema(TypedDict, total=False):
     exclude: set[int]
 
 
-def filter_seq_schema(*, include: set[int] | None = None, exclude: set[int] | None = None) -> IncExSeqSerSchema:
+def filter_seq_schema(*, include: 'set[int] | None' = None, exclude: 'set[int] | None' = None) -> IncExSeqSerSchema:
     return _dict_not_none(type='include-exclude-sequence', include=include, exclude=exclude)
 
 
@@ -1631,7 +1629,7 @@ IncExSeqOrElseSerSchema: TypeAlias = IncExSeqSerSchema | SerSchema
 
 class ListSchema(TypedDict, total=False):
     type: Required[Literal['list']]
-    items_schema: CoreSchema
+    items_schema: 'CoreSchema'
     min_length: int
     max_length: int
     fail_fast: bool
@@ -1642,15 +1640,15 @@ class ListSchema(TypedDict, total=False):
 
 
 def list_schema(
-    items_schema: CoreSchema | None = None,
+    items_schema: 'CoreSchema | None' = None,
     *,
-    min_length: int | None = None,
-    max_length: int | None = None,
-    fail_fast: bool | None = None,
-    strict: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: IncExSeqOrElseSerSchema | None = None,
+    min_length: 'int | None' = None,
+    max_length: 'int | None' = None,
+    fail_fast: 'bool | None' = None,
+    strict: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'IncExSeqOrElseSerSchema | None' = None,
 ) -> ListSchema:
     """
     Returns a schema that matches a list value, e.g.:
@@ -1688,14 +1686,14 @@ def list_schema(
 
 # @deprecated('tuple_positional_schema is deprecated. Use pydantic_core.core_schema.tuple_schema instead.')
 def tuple_positional_schema(
-    items_schema: list[CoreSchema],
+    items_schema: 'list[CoreSchema]',
     *,
-    extras_schema: CoreSchema | None = None,
-    strict: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: IncExSeqOrElseSerSchema | None = None,
-) -> TupleSchema:
+    extras_schema: 'CoreSchema | None' = None,
+    strict: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'IncExSeqOrElseSerSchema | None' = None,
+) -> 'TupleSchema':
     """
     Returns a schema that matches a tuple of schemas, e.g.:
 
@@ -1737,15 +1735,15 @@ def tuple_positional_schema(
 
 # @deprecated('tuple_variable_schema is deprecated. Use pydantic_core.core_schema.tuple_schema instead.')
 def tuple_variable_schema(
-    items_schema: CoreSchema | None = None,
+    items_schema: 'CoreSchema | None' = None,
     *,
-    min_length: int | None = None,
-    max_length: int | None = None,
-    strict: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: IncExSeqOrElseSerSchema | None = None,
-) -> TupleSchema:
+    min_length: 'int | None' = None,
+    max_length: 'int | None' = None,
+    strict: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'IncExSeqOrElseSerSchema | None' = None,
+) -> 'TupleSchema':
     """
     Returns a schema that matches a tuple of a given schema, e.g.:
 
@@ -1782,7 +1780,7 @@ def tuple_variable_schema(
 
 class TupleSchema(TypedDict, total=False):
     type: Required[Literal['tuple']]
-    items_schema: Required[list[CoreSchema]]
+    items_schema: Required[list['CoreSchema']]
     variadic_item_index: int
     min_length: int
     max_length: int
@@ -1794,16 +1792,16 @@ class TupleSchema(TypedDict, total=False):
 
 
 def tuple_schema(
-    items_schema: list[CoreSchema],
+    items_schema: 'list[CoreSchema]',
     *,
-    variadic_item_index: int | None = None,
-    min_length: int | None = None,
-    max_length: int | None = None,
-    fail_fast: bool | None = None,
-    strict: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: IncExSeqOrElseSerSchema | None = None,
+    variadic_item_index: 'int | None' = None,
+    min_length: 'int | None' = None,
+    max_length: 'int | None' = None,
+    fail_fast: 'bool | None' = None,
+    strict: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'IncExSeqOrElseSerSchema | None' = None,
 ) -> TupleSchema:
     """
     Returns a schema that matches a tuple of schemas, with an optional variadic item, e.g.:
@@ -1846,7 +1844,7 @@ def tuple_schema(
 
 class SetSchema(TypedDict, total=False):
     type: Required[Literal['set']]
-    items_schema: CoreSchema
+    items_schema: 'CoreSchema'
     min_length: int
     max_length: int
     fail_fast: bool
@@ -1857,15 +1855,15 @@ class SetSchema(TypedDict, total=False):
 
 
 def set_schema(
-    items_schema: CoreSchema | None = None,
+    items_schema: 'CoreSchema | None' = None,
     *,
-    min_length: int | None = None,
-    max_length: int | None = None,
-    fail_fast: bool | None = None,
-    strict: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    min_length: 'int | None' = None,
+    max_length: 'int | None' = None,
+    fail_fast: 'bool | None' = None,
+    strict: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> SetSchema:
     """
     Returns a schema that matches a set of a given schema, e.g.:
@@ -1905,7 +1903,7 @@ def set_schema(
 
 class FrozenSetSchema(TypedDict, total=False):
     type: Required[Literal['frozenset']]
-    items_schema: CoreSchema
+    items_schema: 'CoreSchema'
     min_length: int
     max_length: int
     fail_fast: bool
@@ -1916,15 +1914,15 @@ class FrozenSetSchema(TypedDict, total=False):
 
 
 def frozenset_schema(
-    items_schema: CoreSchema | None = None,
+    items_schema: 'CoreSchema | None' = None,
     *,
-    min_length: int | None = None,
-    max_length: int | None = None,
-    fail_fast: bool | None = None,
-    strict: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    min_length: 'int | None' = None,
+    max_length: 'int | None' = None,
+    fail_fast: 'bool | None' = None,
+    strict: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> FrozenSetSchema:
     """
     Returns a schema that matches a frozenset of a given schema, e.g.:
@@ -1964,7 +1962,7 @@ def frozenset_schema(
 
 class GeneratorSchema(TypedDict, total=False):
     type: Required[Literal['generator']]
-    items_schema: CoreSchema
+    items_schema: 'CoreSchema'
     min_length: int
     max_length: int
     ref: str
@@ -1973,13 +1971,13 @@ class GeneratorSchema(TypedDict, total=False):
 
 
 def generator_schema(
-    items_schema: CoreSchema | None = None,
+    items_schema: 'CoreSchema | None' = None,
     *,
-    min_length: int | None = None,
-    max_length: int | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: IncExSeqOrElseSerSchema | None = None,
+    min_length: 'int | None' = None,
+    max_length: 'int | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'IncExSeqOrElseSerSchema | None' = None,
 ) -> GeneratorSchema:
     """
     Returns a schema that matches a generator value, e.g.:
@@ -2028,7 +2026,7 @@ class IncExDictSerSchema(TypedDict, total=False):
     exclude: IncExDict
 
 
-def filter_dict_schema(*, include: IncExDict | None = None, exclude: IncExDict | None = None) -> IncExDictSerSchema:
+def filter_dict_schema(*, include: 'IncExDict | None' = None, exclude: 'IncExDict | None' = None) -> IncExDictSerSchema:
     return _dict_not_none(type='include-exclude-dict', include=include, exclude=exclude)
 
 
@@ -2037,8 +2035,8 @@ IncExDictOrElseSerSchema: TypeAlias = IncExDictSerSchema | SerSchema
 
 class DictSchema(TypedDict, total=False):
     type: Required[Literal['dict']]
-    keys_schema: CoreSchema  # default: AnySchema
-    values_schema: CoreSchema  # default: AnySchema
+    keys_schema: 'CoreSchema'  # default: AnySchema
+    values_schema: 'CoreSchema'  # default: AnySchema
     min_length: int
     max_length: int
     fail_fast: bool
@@ -2049,16 +2047,16 @@ class DictSchema(TypedDict, total=False):
 
 
 def dict_schema(
-    keys_schema: CoreSchema | None = None,
-    values_schema: CoreSchema | None = None,
+    keys_schema: 'CoreSchema | None' = None,
+    values_schema: 'CoreSchema | None' = None,
     *,
-    min_length: int | None = None,
-    max_length: int | None = None,
-    fail_fast: bool | None = None,
-    strict: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    min_length: 'int | None' = None,
+    max_length: 'int | None' = None,
+    fail_fast: 'bool | None' = None,
+    strict: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> DictSchema:
     """
     Returns a schema that matches a dict value, e.g.:
@@ -2122,7 +2120,7 @@ ValidationFunction: TypeAlias = NoInfoValidatorFunctionSchema | WithInfoValidato
 
 class _ValidatorFunctionSchema(TypedDict, total=False):
     function: Required[ValidationFunction]
-    schema: Required[CoreSchema]
+    schema: Required['CoreSchema']
     ref: str
     metadata: dict[str, Any]
     serialization: SerSchema
@@ -2130,17 +2128,17 @@ class _ValidatorFunctionSchema(TypedDict, total=False):
 
 class BeforeValidatorFunctionSchema(_ValidatorFunctionSchema, total=False):
     type: Required[Literal['function-before']]
-    json_schema_input_schema: CoreSchema
+    json_schema_input_schema: 'CoreSchema'
 
 
 def no_info_before_validator_function(
     function: NoInfoValidatorFunction,
-    schema: CoreSchema,
+    schema: 'CoreSchema',
     *,
-    ref: str | None = None,
-    json_schema_input_schema: CoreSchema | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    ref: 'str | None' = None,
+    json_schema_input_schema: 'CoreSchema | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> BeforeValidatorFunctionSchema:
     """
     Returns a schema that calls a validator function before validating, no `info` argument is provided, e.g.:
@@ -2181,13 +2179,13 @@ def no_info_before_validator_function(
 
 def with_info_before_validator_function(
     function: WithInfoValidatorFunction,
-    schema: CoreSchema,
+    schema: 'CoreSchema',
     *,
-    field_name: str | None = None,
-    ref: str | None = None,
-    json_schema_input_schema: CoreSchema | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    field_name: 'str | None' = None,
+    ref: 'str | None' = None,
+    json_schema_input_schema: 'CoreSchema | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> BeforeValidatorFunctionSchema:
     """
     Returns a schema that calls a validator function before validation, the function is called with
@@ -2243,12 +2241,12 @@ class AfterValidatorFunctionSchema(_ValidatorFunctionSchema, total=False):
 
 def no_info_after_validator_function(
     function: NoInfoValidatorFunction,
-    schema: CoreSchema,
+    schema: 'CoreSchema',
     *,
-    ref: str | None = None,
-    json_schema_input_schema: CoreSchema | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    ref: 'str | None' = None,
+    json_schema_input_schema: 'CoreSchema | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> AfterValidatorFunctionSchema:
     """
     Returns a schema that calls a validator function after validating, no `info` argument is provided, e.g.:
@@ -2287,12 +2285,12 @@ def no_info_after_validator_function(
 
 def with_info_after_validator_function(
     function: WithInfoValidatorFunction,
-    schema: CoreSchema,
+    schema: 'CoreSchema',
     *,
-    field_name: str | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    field_name: 'str | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> AfterValidatorFunctionSchema:
     """
     Returns a schema that calls a validator function after validation, the function is called with
@@ -2341,7 +2339,7 @@ def with_info_after_validator_function(
 
 
 class ValidatorFunctionWrapHandler(Protocol):
-    def __call__(self, input_value: Any, outer_location: str | int | None = None, /) -> Any:  # pragma: no cover
+    def __call__(self, input_value: Any, outer_location: 'str | int | None' = None, /) -> Any:  # pragma: no cover
         ...
 
 
@@ -2370,21 +2368,21 @@ WrapValidatorFunction: TypeAlias = NoInfoWrapValidatorFunctionSchema | WithInfoW
 class WrapValidatorFunctionSchema(TypedDict, total=False):
     type: Required[Literal['function-wrap']]
     function: Required[WrapValidatorFunction]
-    schema: Required[CoreSchema]
+    schema: Required['CoreSchema']
     ref: str
-    json_schema_input_schema: CoreSchema
+    json_schema_input_schema: 'CoreSchema'
     metadata: dict[str, Any]
     serialization: SerSchema
 
 
 def no_info_wrap_validator_function(
     function: NoInfoWrapValidatorFunction,
-    schema: CoreSchema,
+    schema: 'CoreSchema',
     *,
-    ref: str | None = None,
-    json_schema_input_schema: CoreSchema | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    ref: 'str | None' = None,
+    json_schema_input_schema: 'CoreSchema | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> WrapValidatorFunctionSchema:
     """
     Returns a schema which calls a function with a `validator` callable argument which can
@@ -2428,13 +2426,13 @@ def no_info_wrap_validator_function(
 
 def with_info_wrap_validator_function(
     function: WithInfoWrapValidatorFunction,
-    schema: CoreSchema,
+    schema: 'CoreSchema',
     *,
-    field_name: str | None = None,
-    json_schema_input_schema: CoreSchema | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    field_name: 'str | None' = None,
+    json_schema_input_schema: 'CoreSchema | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> WrapValidatorFunctionSchema:
     """
     Returns a schema which calls a function with a `validator` callable argument which can
@@ -2489,7 +2487,7 @@ class PlainValidatorFunctionSchema(TypedDict, total=False):
     type: Required[Literal['function-plain']]
     function: Required[ValidationFunction]
     ref: str
-    json_schema_input_schema: CoreSchema
+    json_schema_input_schema: 'CoreSchema'
     metadata: dict[str, Any]
     serialization: SerSchema
 
@@ -2497,10 +2495,10 @@ class PlainValidatorFunctionSchema(TypedDict, total=False):
 def no_info_plain_validator_function(
     function: NoInfoValidatorFunction,
     *,
-    ref: str | None = None,
-    json_schema_input_schema: CoreSchema | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    ref: 'str | None' = None,
+    json_schema_input_schema: 'CoreSchema | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> PlainValidatorFunctionSchema:
     """
     Returns a schema that uses the provided function for validation, no `info` argument is passed, e.g.:
@@ -2537,11 +2535,11 @@ def no_info_plain_validator_function(
 def with_info_plain_validator_function(
     function: WithInfoValidatorFunction,
     *,
-    field_name: str | None = None,
-    ref: str | None = None,
-    json_schema_input_schema: CoreSchema | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    field_name: 'str | None' = None,
+    ref: 'str | None' = None,
+    json_schema_input_schema: 'CoreSchema | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> PlainValidatorFunctionSchema:
     """
     Returns a schema that uses the provided function for validation, an `info` argument is passed, e.g.:
@@ -2585,7 +2583,7 @@ def with_info_plain_validator_function(
 
 class WithDefaultSchema(TypedDict, total=False):
     type: Required[Literal['default']]
-    schema: Required[CoreSchema]
+    schema: Required['CoreSchema']
     default: Any
     default_factory: Callable[[], Any] | Callable[[dict[str, Any]], Any]
     default_factory_takes_data: bool
@@ -2598,17 +2596,17 @@ class WithDefaultSchema(TypedDict, total=False):
 
 
 def with_default_schema(
-    schema: CoreSchema,
+    schema: 'CoreSchema',
     *,
     default: Any = PydanticUndefined,
-    default_factory: Callable[[], Any] | Callable[[dict[str, Any]], Any] | None = None,
-    default_factory_takes_data: bool | None = None,
-    on_error: Literal['raise', 'omit', 'default'] | None = None,
-    validate_default: bool | None = None,
-    strict: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    default_factory: 'Callable[[], Any] | Callable[[dict[str, Any]], Any] | None' = None,
+    default_factory_takes_data: 'bool | None' = None,
+    on_error: "Literal['raise', 'omit', 'default'] | None" = None,
+    validate_default: 'bool | None' = None,
+    strict: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> WithDefaultSchema:
     """
     Returns a schema that adds a default value to the given schema, e.g.:
@@ -2663,7 +2661,7 @@ def with_default_schema(
 
 class NullableSchema(TypedDict, total=False):
     type: Required[Literal['nullable']]
-    schema: Required[CoreSchema]
+    schema: Required['CoreSchema']
     strict: bool
     ref: str
     metadata: dict[str, Any]
@@ -2671,12 +2669,12 @@ class NullableSchema(TypedDict, total=False):
 
 
 def nullable_schema(
-    schema: CoreSchema,
+    schema: 'CoreSchema',
     *,
-    strict: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    strict: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> NullableSchema:
     """
     Returns a schema that matches a nullable value, e.g.:
@@ -2713,7 +2711,7 @@ def nullable_schema(
 
 class UnionSchema(TypedDict, total=False):
     type: Required[Literal['union']]
-    choices: Required[list[CoreSchema | tuple[CoreSchema, str]]]
+    choices: Required['list[CoreSchema | tuple[CoreSchema, str]]']
     # default true, whether to automatically collapse unions with one element to the inner validator
     auto_collapse: bool
     custom_error_type: str
@@ -2727,16 +2725,16 @@ class UnionSchema(TypedDict, total=False):
 
 
 def union_schema(
-    choices: list[CoreSchema | tuple[CoreSchema, str]],
+    choices: 'list[CoreSchema | tuple[CoreSchema, str]]',
     *,
-    auto_collapse: bool | None = None,
-    custom_error_type: str | None = None,
-    custom_error_message: str | None = None,
-    custom_error_context: dict[str, str | int] | None = None,
-    mode: Literal['smart', 'left_to_right'] | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    auto_collapse: 'bool | None' = None,
+    custom_error_type: 'str | None' = None,
+    custom_error_message: 'str | None' = None,
+    custom_error_context: 'dict[str, str | int] | None' = None,
+    mode: "Literal['smart', 'left_to_right'] | None" = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> UnionSchema:
     """
     Returns a schema that matches a union value, e.g.:
@@ -2779,7 +2777,7 @@ def union_schema(
 
 class TaggedUnionSchema(TypedDict, total=False):
     type: Required[Literal['tagged-union']]
-    choices: Required[dict[Hashable, CoreSchema]]
+    choices: Required[dict[Hashable, 'CoreSchema']]
     discriminator: Required[str | list[str | int] | list[list[str | int]] | Callable[[Any], Hashable]]
     custom_error_type: str
     custom_error_message: str
@@ -2792,17 +2790,17 @@ class TaggedUnionSchema(TypedDict, total=False):
 
 
 def tagged_union_schema(
-    choices: dict[Any, CoreSchema],
-    discriminator: str | list[str | int] | list[list[str | int]] | Callable[[Any], Any],
+    choices: 'dict[Any, CoreSchema]',
+    discriminator: 'str | list[str | int] | list[list[str | int]] | Callable[[Any], Any]',
     *,
-    custom_error_type: str | None = None,
-    custom_error_message: str | None = None,
-    custom_error_context: dict[str, int | str | float] | None = None,
-    strict: bool | None = None,
-    from_attributes: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    custom_error_type: 'str | None' = None,
+    custom_error_message: 'str | None' = None,
+    custom_error_context: 'dict[str, int | str | float] | None' = None,
+    strict: 'bool | None' = None,
+    from_attributes: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> TaggedUnionSchema:
     """
     Returns a schema that matches a tagged union value, e.g.:
@@ -2876,18 +2874,18 @@ def tagged_union_schema(
 
 class ChainSchema(TypedDict, total=False):
     type: Required[Literal['chain']]
-    steps: Required[list[CoreSchema]]
+    steps: Required[list['CoreSchema']]
     ref: str
     metadata: dict[str, Any]
     serialization: SerSchema
 
 
 def chain_schema(
-    steps: list[CoreSchema],
+    steps: 'list[CoreSchema]',
     *,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> ChainSchema:
     """
     Returns a schema that chains the provided validation schemas, e.g.:
@@ -2918,8 +2916,8 @@ def chain_schema(
 
 class LaxOrStrictSchema(TypedDict, total=False):
     type: Required[Literal['lax-or-strict']]
-    lax_schema: Required[CoreSchema]
-    strict_schema: Required[CoreSchema]
+    lax_schema: Required['CoreSchema']
+    strict_schema: Required['CoreSchema']
     strict: bool
     ref: str
     metadata: dict[str, Any]
@@ -2927,13 +2925,13 @@ class LaxOrStrictSchema(TypedDict, total=False):
 
 
 def lax_or_strict_schema(
-    lax_schema: CoreSchema,
-    strict_schema: CoreSchema,
+    lax_schema: 'CoreSchema',
+    strict_schema: 'CoreSchema',
     *,
-    strict: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    strict: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> LaxOrStrictSchema:
     """
     Returns a schema that uses the lax or strict schema, e.g.:
@@ -2982,20 +2980,20 @@ def lax_or_strict_schema(
 
 class JsonOrPythonSchema(TypedDict, total=False):
     type: Required[Literal['json-or-python']]
-    json_schema: Required[CoreSchema]
-    python_schema: Required[CoreSchema]
+    json_schema: Required['CoreSchema']
+    python_schema: Required['CoreSchema']
     ref: str
     metadata: dict[str, Any]
     serialization: SerSchema
 
 
 def json_or_python_schema(
-    json_schema: CoreSchema,
-    python_schema: CoreSchema,
+    json_schema: 'CoreSchema',
+    python_schema: 'CoreSchema',
     *,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> JsonOrPythonSchema:
     """
     Returns a schema that uses the Json or Python schema depending on the input:
@@ -3039,7 +3037,7 @@ def json_or_python_schema(
 
 class TypedDictField(TypedDict, total=False):
     type: Required[Literal['typed-dict-field']]
-    schema: Required[CoreSchema]
+    schema: Required['CoreSchema']
     required: bool
     validation_alias: str | list[str | int] | list[list[str | int]]
     serialization_alias: str
@@ -3049,14 +3047,14 @@ class TypedDictField(TypedDict, total=False):
 
 
 def typed_dict_field(
-    schema: CoreSchema,
+    schema: 'CoreSchema',
     *,
-    required: bool | None = None,
-    validation_alias: str | list[str | int] | list[list[str | int]] | None = None,
-    serialization_alias: str | None = None,
-    serialization_exclude: bool | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization_exclude_if: Callable[[Any], bool] | None = None,
+    required: 'bool | None' = None,
+    validation_alias: 'str | list[str | int] | list[list[str | int]] | None' = None,
+    serialization_alias: 'str | None' = None,
+    serialization_exclude: 'bool | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization_exclude_if: 'Callable[[Any], bool] | None' = None,
 ) -> TypedDictField:
     """
     Returns a schema that matches a typed dict field, e.g.:
@@ -3095,7 +3093,7 @@ class TypedDictSchema(TypedDict, total=False):
     cls_name: str
     computed_fields: list[ComputedField]
     strict: bool
-    extras_schema: CoreSchema
+    extras_schema: 'CoreSchema'
     # all these values can be set via config, equivalent fields have `typed_dict_` prefix
     extra_behavior: ExtraBehavior
     total: bool  # default: True
@@ -3106,19 +3104,19 @@ class TypedDictSchema(TypedDict, total=False):
 
 
 def typed_dict_schema(
-    fields: dict[str, TypedDictField],
+    fields: 'dict[str, TypedDictField]',
     *,
-    cls: type[Any] | None = None,
-    cls_name: str | None = None,
-    computed_fields: list[ComputedField] | None = None,
-    strict: bool | None = None,
-    extras_schema: CoreSchema | None = None,
-    extra_behavior: ExtraBehavior | None = None,
-    total: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
-    config: CoreConfig | None = None,
+    cls: 'type[Any] | None' = None,
+    cls_name: 'str | None' = None,
+    computed_fields: 'list[ComputedField] | None' = None,
+    strict: 'bool | None' = None,
+    extras_schema: 'CoreSchema | None' = None,
+    extra_behavior: 'ExtraBehavior | None' = None,
+    total: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
+    config: 'CoreConfig | None' = None,
 ) -> TypedDictSchema:
     """
     Returns a schema that matches a typed dict, e.g.:
@@ -3171,7 +3169,7 @@ def typed_dict_schema(
 
 class ModelField(TypedDict, total=False):
     type: Required[Literal['model-field']]
-    schema: Required[CoreSchema]
+    schema: Required['CoreSchema']
     validation_alias: str | list[str | int] | list[list[str | int]]
     serialization_alias: str
     serialization_exclude: bool  # default: False
@@ -3181,14 +3179,14 @@ class ModelField(TypedDict, total=False):
 
 
 def model_field(
-    schema: CoreSchema,
+    schema: 'CoreSchema',
     *,
-    validation_alias: str | list[str | int] | list[list[str | int]] | None = None,
-    serialization_alias: str | None = None,
-    serialization_exclude: bool | None = None,
-    serialization_exclude_if: Callable[[Any], bool] | None = None,
-    frozen: bool | None = None,
-    metadata: dict[str, Any] | None = None,
+    validation_alias: 'str | list[str | int] | list[list[str | int]] | None' = None,
+    serialization_alias: 'str | None' = None,
+    serialization_exclude: 'bool | None' = None,
+    serialization_exclude_if: 'Callable[[Any], bool] | None' = None,
+    frozen: 'bool | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
 ) -> ModelField:
     """
     Returns a schema for a model field, e.g.:
@@ -3233,8 +3231,8 @@ class ModelFieldsSchema(TypedDict, total=False):
     model_name: str
     computed_fields: list[ComputedField]
     strict: bool
-    extras_schema: CoreSchema
-    extras_keys_schema: CoreSchema
+    extras_schema: 'CoreSchema'
+    extras_keys_schema: 'CoreSchema'
     extra_behavior: ExtraBehavior
     from_attributes: bool
     ref: str
@@ -3243,18 +3241,18 @@ class ModelFieldsSchema(TypedDict, total=False):
 
 
 def model_fields_schema(
-    fields: dict[str, ModelField],
+    fields: 'dict[str, ModelField]',
     *,
-    model_name: str | None = None,
-    computed_fields: list[ComputedField] | None = None,
-    strict: bool | None = None,
-    extras_schema: CoreSchema | None = None,
-    extras_keys_schema: CoreSchema | None = None,
-    extra_behavior: ExtraBehavior | None = None,
-    from_attributes: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    model_name: 'str | None' = None,
+    computed_fields: 'list[ComputedField] | None' = None,
+    strict: 'bool | None' = None,
+    extras_schema: 'CoreSchema | None' = None,
+    extras_keys_schema: 'CoreSchema | None' = None,
+    extra_behavior: 'ExtraBehavior | None' = None,
+    from_attributes: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> ModelFieldsSchema:
     """
     Returns a schema that matches the fields of a Pydantic model, e.g.:
@@ -3314,7 +3312,7 @@ class ModelSchema(TypedDict, total=False):
     type: Required[Literal['model']]
     cls: Required[type[Any]]
     generic_origin: type[Any]
-    schema: Required[CoreSchema]
+    schema: Required['CoreSchema']
     custom_init: bool
     root_model: bool
     post_init: str
@@ -3329,21 +3327,21 @@ class ModelSchema(TypedDict, total=False):
 
 
 def model_schema(  # noqa: C901
-    cls: type[Any],
-    schema: CoreSchema,
+    cls: 'type[Any]',
+    schema: 'CoreSchema',
     *,
-    generic_origin: type[Any] | None = None,
-    custom_init: bool | None = None,
-    root_model: bool | None = None,
-    post_init: str | None = None,
-    revalidate_instances: Literal['always', 'never', 'subclass-instances'] | None = None,
-    strict: bool | None = None,
-    frozen: bool | None = None,
-    extra_behavior: ExtraBehavior | None = None,
-    config: CoreConfig | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    generic_origin: 'type[Any] | None' = None,
+    custom_init: 'bool | None' = None,
+    root_model: 'bool | None' = None,
+    post_init: 'str | None' = None,
+    revalidate_instances: "Literal['always', 'never', 'subclass-instances'] | None" = None,
+    strict: 'bool | None' = None,
+    frozen: 'bool | None' = None,
+    extra_behavior: 'ExtraBehavior | None' = None,
+    config: 'CoreConfig | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> ModelSchema:
     """
     A model schema generally contains a typed-dict schema.
@@ -3430,7 +3428,7 @@ def model_schema(  # noqa: C901
 class DataclassField(TypedDict, total=False):
     type: Required[Literal['dataclass-field']]
     name: Required[str]
-    schema: Required[CoreSchema]
+    schema: Required['CoreSchema']
     kw_only: bool  # default: True
     init: bool  # default: True
     init_only: bool  # default: False
@@ -3444,17 +3442,17 @@ class DataclassField(TypedDict, total=False):
 
 def dataclass_field(
     name: str,
-    schema: CoreSchema,
+    schema: 'CoreSchema',
     *,
-    kw_only: bool | None = None,
-    init: bool | None = None,
-    init_only: bool | None = None,
-    validation_alias: str | list[str | int] | list[list[str | int]] | None = None,
-    serialization_alias: str | None = None,
-    serialization_exclude: bool | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization_exclude_if: Callable[[Any], bool] | None = None,
-    frozen: bool | None = None,
+    kw_only: 'bool | None' = None,
+    init: 'bool | None' = None,
+    init_only: 'bool | None' = None,
+    validation_alias: 'str | list[str | int] | list[list[str | int]] | None' = None,
+    serialization_alias: 'str | None' = None,
+    serialization_exclude: 'bool | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization_exclude_if: 'Callable[[Any], bool] | None' = None,
+    frozen: 'bool | None' = None,
 ) -> DataclassField:
     """
     Returns a schema for a dataclass field, e.g.:
@@ -3513,14 +3511,14 @@ class DataclassArgsSchema(TypedDict, total=False):
 
 def dataclass_args_schema(
     dataclass_name: str,
-    fields: list[DataclassField],
+    fields: 'list[DataclassField]',
     *,
-    computed_fields: list[ComputedField] | None = None,
-    collect_init_only: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
-    extra_behavior: ExtraBehavior | None = None,
+    computed_fields: 'list[ComputedField] | None' = None,
+    collect_init_only: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
+    extra_behavior: 'ExtraBehavior | None' = None,
 ) -> DataclassArgsSchema:
     """
     Returns a schema for validating dataclass arguments, e.g.:
@@ -3566,7 +3564,7 @@ class DataclassSchema(TypedDict, total=False):
     type: Required[Literal['dataclass']]
     cls: Required[type[Any]]
     generic_origin: type[Any]
-    schema: Required[CoreSchema]
+    schema: Required['CoreSchema']
     fields: Required[list[str]]
     cls_name: str
     post_init: bool  # default: False
@@ -3581,21 +3579,21 @@ class DataclassSchema(TypedDict, total=False):
 
 
 def dataclass_schema(
-    cls: type[Any],
-    schema: CoreSchema,
-    fields: list[str],
+    cls: 'type[Any]',
+    schema: 'CoreSchema',
+    fields: 'list[str]',
     *,
-    generic_origin: type[Any] | None = None,
-    cls_name: str | None = None,
-    post_init: bool | None = None,
-    revalidate_instances: Literal['always', 'never', 'subclass-instances'] | None = None,
-    strict: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
-    frozen: bool | None = None,
-    slots: bool | None = None,
-    config: CoreConfig | None = None,
+    generic_origin: 'type[Any] | None' = None,
+    cls_name: 'str | None' = None,
+    post_init: 'bool | None' = None,
+    revalidate_instances: "Literal['always', 'never', 'subclass-instances'] | None" = None,
+    strict: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
+    frozen: 'bool | None' = None,
+    slots: 'bool | None' = None,
+    config: 'CoreConfig | None' = None,
 ) -> DataclassSchema:
     """
     Returns a schema for a dataclass. As with `ModelSchema`, this schema can only be used as a field within
@@ -3641,17 +3639,17 @@ def dataclass_schema(
 
 class ArgumentsParameter(TypedDict, total=False):
     name: Required[str]
-    schema: Required[CoreSchema]
+    schema: Required['CoreSchema']
     mode: Literal['positional_only', 'positional_or_keyword', 'keyword_only']  # default positional_or_keyword
     alias: str | list[str | int] | list[list[str | int]]
 
 
 def arguments_parameter(
     name: str,
-    schema: CoreSchema,
+    schema: 'CoreSchema',
     *,
-    mode: Literal['positional_only', 'positional_or_keyword', 'keyword_only'] | None = None,
-    alias: str | list[str | int] | list[list[str | int]] | None = None,
+    mode: "Literal['positional_only', 'positional_or_keyword', 'keyword_only'] | None" = None,
+    alias: 'str | list[str | int] | list[list[str | int]] | None' = None,
 ) -> ArgumentsParameter:
     """
     Returns a schema that matches an argument parameter, e.g.:
@@ -3684,25 +3682,25 @@ class ArgumentsSchema(TypedDict, total=False):
     arguments_schema: Required[list[ArgumentsParameter]]
     validate_by_name: bool
     validate_by_alias: bool
-    var_args_schema: CoreSchema
+    var_args_schema: 'CoreSchema'
     var_kwargs_mode: VarKwargsMode
-    var_kwargs_schema: CoreSchema
+    var_kwargs_schema: 'CoreSchema'
     ref: str
     metadata: dict[str, Any]
     serialization: SerSchema
 
 
 def arguments_schema(
-    arguments: list[ArgumentsParameter],
+    arguments: 'list[ArgumentsParameter]',
     *,
-    validate_by_name: bool | None = None,
-    validate_by_alias: bool | None = None,
-    var_args_schema: CoreSchema | None = None,
-    var_kwargs_mode: VarKwargsMode | None = None,
-    var_kwargs_schema: CoreSchema | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    validate_by_name: 'bool | None' = None,
+    validate_by_alias: 'bool | None' = None,
+    var_args_schema: 'CoreSchema | None' = None,
+    var_kwargs_mode: 'VarKwargsMode | None' = None,
+    var_kwargs_schema: 'CoreSchema | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> ArgumentsSchema:
     """
     Returns a schema that matches an arguments schema, e.g.:
@@ -3750,7 +3748,7 @@ def arguments_schema(
 
 class ArgumentsV3Parameter(TypedDict, total=False):
     name: Required[str]
-    schema: Required[CoreSchema]
+    schema: Required['CoreSchema']
     mode: Literal[
         'positional_only',
         'positional_or_keyword',
@@ -3764,18 +3762,10 @@ class ArgumentsV3Parameter(TypedDict, total=False):
 
 def arguments_v3_parameter(
     name: str,
-    schema: CoreSchema,
+    schema: 'CoreSchema',
     *,
-    mode: Literal[
-        'positional_only',
-        'positional_or_keyword',
-        'keyword_only',
-        'var_args',
-        'var_kwargs_uniform',
-        'var_kwargs_unpacked_typed_dict',
-    ]
-    | None = None,
-    alias: str | list[str | int] | list[list[str | int]] | None = None,
+    mode: "Literal[ 'positional_only', 'positional_or_keyword', 'keyword_only', 'var_args', 'var_kwargs_uniform', 'var_kwargs_unpacked_typed_dict', ] | None" = None,
+    alias: 'str | list[str | int] | list[list[str | int]] | None' = None,
 ) -> ArgumentsV3Parameter:
     """
     Returns a schema that matches an argument parameter, e.g.:
@@ -3812,14 +3802,14 @@ class ArgumentsV3Schema(TypedDict, total=False):
 
 
 def arguments_v3_schema(
-    arguments: list[ArgumentsV3Parameter],
+    arguments: 'list[ArgumentsV3Parameter]',
     *,
-    validate_by_name: bool | None = None,
-    validate_by_alias: bool | None = None,
-    extra_behavior: Literal['forbid', 'ignore'] | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    validate_by_name: 'bool | None' = None,
+    validate_by_alias: 'bool | None' = None,
+    extra_behavior: "Literal['forbid', 'ignore'] | None" = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> ArgumentsV3Schema:
     """
     Returns a schema that matches an arguments schema, e.g.:
@@ -3864,24 +3854,24 @@ def arguments_v3_schema(
 
 class CallSchema(TypedDict, total=False):
     type: Required[Literal['call']]
-    arguments_schema: Required[CoreSchema]
+    arguments_schema: Required['CoreSchema']
     function: Required[Callable[..., Any]]
     function_name: str  # default function.__name__
-    return_schema: CoreSchema
+    return_schema: 'CoreSchema'
     ref: str
     metadata: dict[str, Any]
     serialization: SerSchema
 
 
 def call_schema(
-    arguments: CoreSchema,
-    function: Callable[..., Any],
+    arguments: 'CoreSchema',
+    function: 'Callable[..., Any]',
     *,
-    function_name: str | None = None,
-    return_schema: CoreSchema | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    function_name: 'str | None' = None,
+    return_schema: 'CoreSchema | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> CallSchema:
     """
     Returns a schema that matches an arguments schema, then calls a function, e.g.:
@@ -3929,7 +3919,7 @@ def call_schema(
 
 class CustomErrorSchema(TypedDict, total=False):
     type: Required[Literal['custom-error']]
-    schema: Required[CoreSchema]
+    schema: Required['CoreSchema']
     custom_error_type: Required[str]
     custom_error_message: str
     custom_error_context: dict[str, str | int | float]
@@ -3939,14 +3929,14 @@ class CustomErrorSchema(TypedDict, total=False):
 
 
 def custom_error_schema(
-    schema: CoreSchema,
+    schema: 'CoreSchema',
     custom_error_type: str,
     *,
-    custom_error_message: str | None = None,
-    custom_error_context: dict[str, Any] | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    custom_error_message: 'str | None' = None,
+    custom_error_context: 'dict[str, Any] | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> CustomErrorSchema:
     """
     Returns a schema that matches a custom error value, e.g.:
@@ -3986,18 +3976,18 @@ def custom_error_schema(
 
 class JsonSchema(TypedDict, total=False):
     type: Required[Literal['json']]
-    schema: CoreSchema
+    schema: 'CoreSchema'
     ref: str
     metadata: dict[str, Any]
     serialization: SerSchema
 
 
 def json_schema(
-    schema: CoreSchema | None = None,
+    schema: 'CoreSchema | None' = None,
     *,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> JsonSchema:
     """
     Returns a schema that matches a JSON value, e.g.:
@@ -4054,17 +4044,17 @@ class UrlSchema(TypedDict, total=False):
 
 def url_schema(
     *,
-    max_length: int | None = None,
-    allowed_schemes: list[str] | None = None,
-    host_required: bool | None = None,
-    default_host: str | None = None,
-    default_port: int | None = None,
-    default_path: str | None = None,
-    preserve_empty_path: bool | None = None,
-    strict: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    max_length: 'int | None' = None,
+    allowed_schemes: 'list[str] | None' = None,
+    host_required: 'bool | None' = None,
+    default_host: 'str | None' = None,
+    default_port: 'int | None' = None,
+    default_path: 'str | None' = None,
+    preserve_empty_path: 'bool | None' = None,
+    strict: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> UrlSchema:
     """
     Returns a schema that matches a URL value, e.g.:
@@ -4123,17 +4113,17 @@ class MultiHostUrlSchema(TypedDict, total=False):
 
 def multi_host_url_schema(
     *,
-    max_length: int | None = None,
-    allowed_schemes: list[str] | None = None,
-    host_required: bool | None = None,
-    default_host: str | None = None,
-    default_port: int | None = None,
-    default_path: str | None = None,
-    preserve_empty_path: bool | None = None,
-    strict: bool | None = None,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    max_length: 'int | None' = None,
+    allowed_schemes: 'list[str] | None' = None,
+    host_required: 'bool | None' = None,
+    default_host: 'str | None' = None,
+    default_port: 'int | None' = None,
+    default_path: 'str | None' = None,
+    preserve_empty_path: 'bool | None' = None,
+    strict: 'bool | None' = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> MultiHostUrlSchema:
     """
     Returns a schema that matches a URL value with possibly multiple hosts, e.g.:
@@ -4178,13 +4168,13 @@ def multi_host_url_schema(
 
 class DefinitionsSchema(TypedDict, total=False):
     type: Required[Literal['definitions']]
-    schema: Required[CoreSchema]
-    definitions: Required[list[CoreSchema]]
+    schema: Required['CoreSchema']
+    definitions: Required[list['CoreSchema']]
     metadata: dict[str, Any]
     serialization: SerSchema
 
 
-def definitions_schema(schema: CoreSchema, definitions: list[CoreSchema]) -> DefinitionsSchema:
+def definitions_schema(schema: 'CoreSchema', definitions: 'list[CoreSchema]') -> DefinitionsSchema:
     """
     Build a schema that contains both an inner schema and a list of definitions which can be used
     within the inner schema.
@@ -4217,9 +4207,9 @@ class DefinitionReferenceSchema(TypedDict, total=False):
 
 def definition_reference_schema(
     schema_ref: str,
-    ref: str | None = None,
-    metadata: dict[str, Any] | None = None,
-    serialization: SerSchema | None = None,
+    ref: 'str | None' = None,
+    metadata: 'dict[str, Any] | None' = None,
+    serialization: 'SerSchema | None' = None,
 ) -> DefinitionReferenceSchema:
     """
     Returns a schema that points to a schema stored in "definitions", this is useful for nested recursive
@@ -4504,7 +4494,7 @@ except ImportError:  # pragma: no cover
         return {k: v for k, v in kwargs.items() if v is not None}
 
 
-def iter_union_choices(union_schema: UnionSchema) -> Generator[CoreSchema]:
+def iter_union_choices(union_schema: UnionSchema) -> 'Generator[CoreSchema]':
     """Iterate over the choices of a `'union'` schema."""
     for choice in union_schema['choices']:
         if isinstance(choice, tuple):
@@ -4519,7 +4509,9 @@ def iter_union_choices(union_schema: UnionSchema) -> Generator[CoreSchema]:
 
 
 @deprecated('`field_before_validator_function` is deprecated, use `with_info_before_validator_function` instead.')
-def field_before_validator_function(function: WithInfoValidatorFunction, field_name: str, schema: CoreSchema, **kwargs):
+def field_before_validator_function(
+    function: WithInfoValidatorFunction, field_name: str, schema: 'CoreSchema', **kwargs
+):
     warnings.warn(
         '`field_before_validator_function` is deprecated, use `with_info_before_validator_function` instead.',
         DeprecationWarning,
@@ -4537,7 +4529,9 @@ def general_before_validator_function(*args, **kwargs):
 
 
 @deprecated('`field_after_validator_function` is deprecated, use `with_info_after_validator_function` instead.')
-def field_after_validator_function(function: WithInfoValidatorFunction, field_name: str, schema: CoreSchema, **kwargs):
+def field_after_validator_function(
+    function: WithInfoValidatorFunction, field_name: str, schema: 'CoreSchema', **kwargs
+):
     warnings.warn(
         '`field_after_validator_function` is deprecated, use `with_info_after_validator_function` instead.',
         DeprecationWarning,
@@ -4556,7 +4550,7 @@ def general_after_validator_function(*args, **kwargs):
 
 @deprecated('`field_wrap_validator_function` is deprecated, use `with_info_wrap_validator_function` instead.')
 def field_wrap_validator_function(
-    function: WithInfoWrapValidatorFunction, field_name: str, schema: CoreSchema, **kwargs
+    function: WithInfoWrapValidatorFunction, field_name: str, schema: 'CoreSchema', **kwargs
 ):
     warnings.warn(
         '`field_wrap_validator_function` is deprecated, use `with_info_wrap_validator_function` instead.',

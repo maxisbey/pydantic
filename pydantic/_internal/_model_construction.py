@@ -4,6 +4,7 @@ from __future__ import annotations as _annotations
 
 import operator
 import sys
+import threading
 import typing
 import warnings
 import weakref
@@ -13,7 +14,7 @@ from functools import cache, wraps
 from types import FunctionType
 from typing import TYPE_CHECKING, Any, ForwardRef, Generic, Literal, NoReturn, TypeVar, cast
 
-from pydantic_core import PydanticUndefined, SchemaSerializer, SchemaValidator, _pydantic_core
+from pydantic_core import CoreSchema, PydanticUndefined, SchemaSerializer, SchemaValidator, _pydantic_core
 from typing_extensions import (  # noqa: UP035 (for `get_args` and `get_origin`)
     TypeAliasType,
     dataclass_transform,
@@ -40,7 +41,7 @@ from ._fields import (
 from ._generate_schema import GenerateSchema, InvalidSchemaError
 from ._generics import PydanticGenericMetadata, get_model_typevars_map
 from ._import_utils import import_cached_base_model, import_cached_field_info
-from ._mock_val_ser import set_model_mocks
+from ._mock_val_ser import MockCoreSchema, set_model_mocks
 from ._namespace_utils import NsResolver
 from ._signature import LazySignature
 from ._typing_extra import (
@@ -61,6 +62,20 @@ else:
     PydanticModelPrivateAttr = object()
 
 object_setattr = object.__setattr__
+
+_rebuild_lock = threading.RLock()
+"""
+A lock used to make model rebuilds thread-safe when first instantiating an incomplete model.
+
+Rebuilding a model isn't thread-safe (the class attributes are mutated during the rebuild,
+while other threads may be reading them to perform validation/serialization), so `model_rebuild()`
+calls are serialized using this lock. The lock is reentrant, as rebuilding a model can trigger the
+rebuild of another one (e.g. when a generic origin is rebuilt during parametrization in
+`__class_getitem__()`). For the same reason, the lock is global and not per-class: two threads
+holding their own class's lock could otherwise request the other's and deadlock.
+
+The same lock is used when completing a parametrized generic model class whose completion was deferred.
+"""
 
 
 _dict_setitem = dict.__setitem__
@@ -314,6 +329,14 @@ class ModelMetaclass(ABCMeta):
 
             if defer_build:
                 set_model_mocks(cls)
+            elif generic_metadata['origin'] is not None:
+                # This is a parametrized generic model class (e.g. `Model[int]`), being created by
+                # `BaseModel.__class_getitem__()`. Such classes are commonly only created to be subclassed
+                # (`class IntModel(Model[int]): ...`) or are never used directly, so the (costly) core schema,
+                # validator and serializer creation is deferred until the class is actually used (instantiated,
+                # referenced as an annotation in another model or type adapter, rebuilt, or any access to these
+                # attributes).
+                defer_model_class_completion(cls, config_wrapper, _create_model_module)
             else:
                 # Any operation that requires accessing the field infos instances should be put inside
                 # `complete_model_class()`:
@@ -723,6 +746,81 @@ def set_model_fields(
     return fields_complete
 
 
+class _LazyClassValSer:
+    """Base class of `_LazyClassSerializer`: the `__pydantic_serializer__` class attribute of a complete model class
+    until it is first accessed: a non-data descriptor building the actual `SchemaSerializer` -- from the very same
+    core schema, core config and options -- on that first access (through the class or an instance), and replacing
+    itself by it in the class namespace.
+
+    Most model classes of a large hierarchy of models are never serialized *directly* in a given process (only
+    through the models referencing them, whose serializers embed theirs), if at all, so this saves building (and
+    finalizing) these structures at import for nothing.
+
+    pydantic-core looks the attribute up in the class namespace when building the serializer of another model
+    referencing this one (to reuse "prebuilt" structures), and knows how to get the actual object from such a
+    placeholder through the `__pydantic_schema_serializer__` property (which builds it just the same).
+    """
+
+    __slots__ = ('_cls', '_spec', '_building_thread')
+    _name: typing.ClassVar[str]
+
+    def __init__(self, cls: type[BaseModel], spec: tuple[CoreSchema, Any, bool], /) -> None:
+        self._cls = cls
+        # (schema, core config, use prebuilt structures):
+        self._spec = spec
+        self._building_thread: int | None = None
+
+    def _build(self, schema: CoreSchema, core_config: Any, use_prebuilt: bool, /) -> Any:
+        raise NotImplementedError
+
+    def _force(self) -> Any:
+        """Build the object and set it on the class (unless the attribute was replaced in the meantime), or return
+        `None` if this is a re-entrant call (the object is being built higher in the stack of this thread: the
+        class references itself, in a way its own structure isn't reused anyway).
+        """
+        thread = threading.get_ident()
+        if self._building_thread == thread:
+            return None
+        self._building_thread = thread
+        try:
+            value = self._build(*self._spec)
+        finally:
+            self._building_thread = None
+        cls = self._cls
+        current = type_own_dict_get(cls, self._name, None)
+        if current is self:
+            setattr(cls, self._name, value)
+        elif current is not None:
+            # Replaced in the meantime (e.g. built by another thread): use what the class now provides.
+            return getattr(cls, self._name)
+        return value
+
+    def __get__(self, instance: Any, owner: type[Any] | None = None, /) -> Any:
+        value = self._force()
+        if value is None:
+            raise AttributeError(self._name)
+        return value
+
+    def __repr__(self) -> str:
+        return f'<{self._name} of {self._cls.__qualname__} (built on first access)>'
+
+
+class _LazyClassSerializer(_LazyClassValSer):
+    __slots__ = ()
+    _name = '__pydantic_serializer__'
+
+    def _build(self, schema: CoreSchema, core_config: Any, use_prebuilt: bool, /) -> Any:
+        return SchemaSerializer(schema, core_config, use_prebuilt)
+
+    @property
+    def __pydantic_schema_serializer__(self) -> SchemaSerializer:
+        """For pydantic-core, reusing prebuilt serializers of referenced models (see `PrebuiltSerializer`)."""
+        value = self._force()
+        if value is None:
+            raise AttributeError('__pydantic_schema_serializer__')
+        return value
+
+
 def complete_model_class(
     cls: type[BaseModel],
     config_wrapper: ConfigWrapper,
@@ -856,7 +954,8 @@ def complete_model_class(
         # What `create_schema_validator()` comes down to without plugins, minus the cost of the call and of
         # computing its arguments (`_use_prebuilt` passed positionally: no kwargs dict):
         cls.__pydantic_validator__ = SchemaValidator(schema, core_config, not is_force_rebuild)
-    cls.__pydantic_serializer__ = SchemaSerializer(schema, core_config, not is_force_rebuild)
+    # The `SchemaSerializer` instance is only built when first accessed (see `_LazyClassSerializer`):
+    cls.__pydantic_serializer__ = _LazyClassSerializer(cls, (schema, core_config, not is_force_rebuild))  # pyright: ignore[reportAttributeAccessIssue]
 
     # set __signature__ attr only for model class, but not for its instances
     # (because instances can define `__call__`, and `inspect.signature` shouldn't
@@ -870,6 +969,53 @@ def complete_model_class(
         cls.__pydantic_on_complete__()
 
     return True
+
+
+def defer_model_class_completion(
+    cls: type[BaseModel], config_wrapper: ConfigWrapper, create_model_module: str | None = None
+) -> None:
+    """Defer the completion of a (parametrized generic) model class being created.
+
+    Mock core schema, validator and serializer are set on the class; the actual completion (which is
+    performed by `complete_model_class()` for other classes during class creation) happens on the first
+    call to `complete_deferred_model()` with this class (which `model_rebuild()` -- and as such any access
+    to the mocks' attributes -- does first), with the same arguments as if it was done during class creation.
+
+    Args:
+        cls: The parametrized generic model class (its generic origin holds the relevant parent namespace).
+        config_wrapper: The config wrapper instance of the class.
+        create_model_module: The module of the class to be created, if created by `create_model`.
+    """
+
+    def complete() -> None:
+        with _rebuild_lock:
+            schema = cls.__dict__.get('__pydantic_core_schema__')
+            if type(schema) is not MockCoreSchema or schema._deferred_completion is None:
+                # Already done (or being done higher in the stack, in which case this class is being referenced
+                # while generating its own core schema; proceeding matches what happens for other classes).
+                return
+            schema._deferred_completion = None
+
+            # What follows matches was is done in `ModelMetaclass.__new__()` for classes created
+            # by `create_generic_submodel()` (i.e. with `__pydantic_reset_parent_namespace__=False`):
+            parent_namespace: dict[str, Any] | None = getattr(cls, '__pydantic_parent_namespace__', None)
+            if isinstance(parent_namespace, dict):
+                parent_namespace = unpack_lenient_weakvaluedict(parent_namespace)
+
+            complete_model_class(
+                cls,
+                config_wrapper,
+                NsResolver(None, parent_namespace),
+                raise_errors=False,
+                create_model_module=create_model_module,
+            )
+
+    set_model_mocks(cls, deferred_completion=complete)
+
+    # As in `complete_model_class()` (this only requires the model fields, and e.g. `inspect.signature()`
+    # shouldn't require the class to be completed):
+    validate_by_name, extra = config_wrapper._settings('validate_by_name', 'extra')
+    cls.__signature__ = LazySignature(cls.__init__, cls.__pydantic_fields__, validate_by_name, extra)  # pyright: ignore[reportAttributeAccessIssue]
 
 
 def set_deprecated_descriptors(cls: type[BaseModel]) -> None:
@@ -1057,3 +1203,77 @@ def default_ignored_types() -> tuple[type[Any], ...]:
         ignored_types.append(typing.TypeAliasType)
 
     return tuple(ignored_types)
+
+
+_RELEASED_AT_SHUTDOWN = (
+    '__pydantic_validator__',
+    '__pydantic_serializer__',
+    '__pydantic_core_schema__',
+    '__pydantic_fields__',
+    '__signature__',
+)
+
+
+class _ShutdownRelease:
+    """Release the per-class validation structures of all models when the interpreter shuts down.
+
+    Class objects are self-referential (through their MRO and descriptors), so they -- and everything stored
+    in their `__dict__`: core schema, `SchemaValidator`, `SchemaSerializer`, field infos -- can only be reclaimed
+    by the cyclic garbage collector. At interpreter shutdown this means these (numerous) objects are traversed
+    by the full collections run by `Py_Finalize()` and finally disposed of through the comparatively slow
+    unreachable-objects machinery of the very last one.
+
+    A single instance of this class is stored as a global of this module. The interpreter clears module
+    globals during finalization *after* `atexit` callbacks ran, `sys.modules` was emptied and unreferenced
+    modules were collected, but *before* that last collection. When the instance is finalized at that point
+    (and only if the interpreter is actually shutting down), the attributes above are removed from every
+    `BaseModel` subclass so that the structures are freed right away by reference counting.
+    """
+
+    __slots__ = ('_root',)
+
+    def __init__(self, root: type[Any]) -> None:
+        self._root = root
+
+    def __del__(
+        self,
+        _is_finalizing: Callable[[], bool] = sys.is_finalizing,
+        _subclasses: Callable[[type[Any]], list[type[Any]]] = type.__subclasses__,
+        _type_dict: Callable[[type[Any]], Any] = type.__dict__['__dict__'].__get__,  # pyright: ignore[reportIndexIssue]
+        _type_delattr: Callable[[type[Any], str], None] = type.__delattr__,
+        _names: tuple[str, ...] = _RELEASED_AT_SHUTDOWN,
+        # Builtins are captured too, so that this doesn't depend on the state of the `builtins` module:
+        _set: type[set[Any]] = set,
+        _Exception: type[Exception] = Exception,
+    ) -> None:
+        if not _is_finalizing():
+            return
+        stack = [self._root]
+        seen = _set()
+        while stack:
+            try:
+                subclasses = _subclasses(stack.pop())
+            except _Exception:  # pragma: no cover
+                continue
+            for cls in subclasses:
+                if cls in seen:
+                    continue
+                seen.add(cls)
+                stack.append(cls)
+                try:
+                    cls_dict = _type_dict(cls)
+                    for name in _names:
+                        if name in cls_dict:
+                            _type_delattr(cls, name)
+                except _Exception:  # pragma: no cover
+                    pass
+
+
+def install_shutdown_release(root: type[BaseModel]) -> None:
+    """Register `root` (the `BaseModel` class) for `_ShutdownRelease`. No-op where `sys.is_finalizing()` is missing."""
+    global _shutdown_release
+    if hasattr(sys, 'is_finalizing'):
+        _shutdown_release = _ShutdownRelease(root)
+
+
+_shutdown_release: _ShutdownRelease | None = None
