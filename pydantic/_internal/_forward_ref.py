@@ -1,14 +1,28 @@
 from __future__ import annotations as _annotations
 
-from dataclasses import dataclass
 from typing import Union
 
+from ._repr import dataclass_style_eq
 
-@dataclass
+
 class PydanticRecursiveRef:
     type_ref: str
 
     __name__ = 'PydanticRecursiveRef'
+
+    def __init__(self, type_ref: str) -> None:
+        self.type_ref = type_ref
+
+    def __repr__(self) -> str:
+        return f'{self.__class__.__qualname__}(type_ref={self.type_ref!r})'
+
+    def __eq__(self, other: object) -> bool:
+        if other is self:
+            return True
+        if not isinstance(other, PydanticRecursiveRef) or other.__class__ is not self.__class__:
+            return NotImplemented
+        return dataclass_style_eq([(self.type_ref, other.type_ref)])
+
     __hash__ = object.__hash__
 
     def __call__(self) -> None:

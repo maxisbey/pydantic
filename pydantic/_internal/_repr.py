@@ -2,9 +2,11 @@
 
 from __future__ import annotations as _annotations
 
+import sys
 import types
+import typing
 from collections.abc import Callable, Collection, Generator, Iterable
-from typing import TYPE_CHECKING, Any, ForwardRef, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, ForwardRef, Generic, Literal, TypeAlias, Union, cast
 
 import typing_extensions
 from typing_inspection import typing_objects
@@ -87,11 +89,115 @@ class Representation:
         return f'{self.__repr_name__()}({self.__repr_str__(", ")})'
 
 
+class PlainFieldsRepr:
+    # Mixin providing the `__repr__` and `__eq__` implementations that a (non-frozen) `@dataclasses.dataclass`
+    # would generate, driven by the field names listed in the `__slots__` of the concrete class.
+    # Internal record-like classes use this together with an explicit `__init__` instead of `@dataclass`,
+    # purely to avoid the import-time cost of the decorator (each decorated class costs 0.2-0.5 ms to build).
+    # (this is not a docstring to avoid adding a docstring to classes which inherit from it)
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        args = ', '.join(f'{name}={getattr(self, name)!r}' for name in self.__slots__)
+        return f'{self.__class__.__qualname__}({args})'
+
+    def __eq__(self, other: object) -> bool:
+        if other is self:
+            return True
+        if other.__class__ is self.__class__:
+            slots = cast('tuple[str, ...]', self.__slots__)
+            return dataclass_style_eq((getattr(self, name), getattr(other, name)) for name in slots)
+        return NotImplemented
+
+    __hash__ = None  # pyright: ignore[reportAssignmentType]
+
+
+if sys.version_info >= (3, 13):
+
+    def dataclass_style_eq(pairs: Iterable[tuple[Any, Any]], /) -> Any:
+        """The result of the `__eq__()` a `@dataclasses.dataclass` would generate, given the -- lazily produced --
+        pairs of corresponding field values of two instances of the same class (in field order).
+
+        On this Python version, that is `self.f1 == other.f1 and self.f2 == other.f2 and ...` (`True` without
+        fields): short-circuiting, i.e. returning the first falsy comparison result, or the last one as is.
+        """
+        iterator = iter(pairs)
+        for self_value, other_value in iterator:
+            result = self_value == other_value
+            break
+        else:
+            return True
+        for self_value, other_value in iterator:
+            if not result:
+                return result
+            result = self_value == other_value
+        return result
+
+else:
+
+    def dataclass_style_eq(pairs: Iterable[tuple[Any, Any]], /) -> Any:
+        """The result of the `__eq__()` a `@dataclasses.dataclass` would generate, given the -- lazily produced --
+        pairs of corresponding field values of two instances of the same class (in field order).
+
+        On this Python version, that is `(self.f1, self.f2, ...) == (other.f1, other.f2, ...)` (a tuple
+        comparison: identical elements compare equal without their `__eq__()` being called, always a `bool`).
+        """
+        pairs = list(pairs)
+        return tuple([self_value for self_value, _ in pairs]) == tuple([other_value for _, other_value in pairs])
+
+
+_SENTINEL = object()
+
+_PLAIN_CLASS_EXCLUDED_TYPES: tuple[type[Any], ...] = (*_typing_extra.WithArgsTypes, Representation)
+"""A class being an instance of one of these types doesn't take the plain class fast path in `display_as_type()`."""
+
+# The exact types of the most common generic aliases, for which `display_as_type()` reads `__origin__`/`__args__`
+# directly (this is what `get_origin()`/`get_args()` do for them) and skips the checks that can't apply to them:
+_TYPES_UNION_TYPE: Any = types.UnionType  # e.g. `int | str`
+_TYPES_GENERIC_ALIAS: Any = types.GenericAlias  # e.g. `list[int]`
+_TYPING_GENERIC_ALIAS: Any = typing._GenericAlias  # e.g. `List[int]`  # pyright: ignore[reportAttributeAccessIssue]
+_TYPING_LITERAL_ALIAS: Any = Literal[0].__class__ if Literal[0].__class__ is not _TYPING_GENERIC_ALIAS else None
+# (the same class as `types.UnionType` on Python 3.14+):
+_TYPING_UNION_ALIAS: Any = (
+    Union[int, str].__class__ if Union[int, str].__class__ not in (_TYPING_GENERIC_ALIAS, _TYPES_UNION_TYPE) else None  # noqa: UP007
+)
+
+
 def display_as_type(obj: Any) -> str:
     """Pretty representation of a type, should be as close as possible to the original type definition string.
 
     Takes some logic from `typing._type_repr`.
     """
+    obj_type = obj.__class__
+    if isinstance(obj, type):
+        if not isinstance(obj, _PLAIN_CLASS_EXCLUDED_TYPES) and obj is not Generic:
+            # Fast path for plain classes (by far the most common case): none of the `isinstance()` checks
+            # below can be true for a class, and `get_origin()` can only return `None` for them, so this is
+            # what the logic below boils down to.
+            return obj.__qualname__
+    # Fast paths for (exact instances of) the common generic aliases and unions. None of them can be an instance
+    # of the types checked below (functions, `Representation`, `ForwardRef`, `TypeAliasType`), and reading the
+    # `__origin__`/`__args__` attributes is what `get_origin()`/`get_args()` do for them:
+    elif obj_type is _TYPES_UNION_TYPE or obj_type is _TYPING_UNION_ALIAS:
+        args = ', '.join(map(display_as_type, obj.__args__))
+        return f'Union[{args}]'
+    elif obj_type is _TYPING_LITERAL_ALIAS:
+        args = ', '.join(map(repr, obj.__args__))
+        return _display_qualname_with_args(obj, args)
+    elif (obj_type is _TYPES_GENERIC_ALIAS or obj_type is _TYPING_GENERIC_ALIAS) and obj.__origin__ is not Callable:
+        # (a `Callable` origin has a special `get_args()` handling; unions and literals created on older Python
+        # versions may be plain `typing._GenericAlias` instances):
+        origin = obj.__origin__
+        if is_union_origin(origin):
+            args = ', '.join(map(display_as_type, obj.__args__))
+            return f'Union[{args}]'
+        if typing_objects.is_literal(origin):
+            args = ', '.join(map(repr, obj.__args__))
+        else:
+            args = ', '.join(map(display_as_type, obj.__args__))
+        return _display_qualname_with_args(obj, args)
+
     if isinstance(obj, (types.FunctionType, types.BuiltinFunctionType)):
         return obj.__name__
     elif obj is ...:
@@ -101,22 +207,27 @@ def display_as_type(obj: Any) -> str:
     elif isinstance(obj, ForwardRef) or typing_objects.is_typealiastype(obj):
         return str(obj)
 
-    if not isinstance(obj, (_typing_extra.typing_base, _typing_extra.WithArgsTypes, type)):
+    if not isinstance(obj, (type, _typing_extra.typing_base, _typing_extra.WithArgsTypes)):
         obj = obj.__class__
 
-    if is_union_origin(typing_extensions.get_origin(obj)):
+    origin = typing_extensions.get_origin(obj)
+    if is_union_origin(origin):
         args = ', '.join(map(display_as_type, typing_extensions.get_args(obj)))
         return f'Union[{args}]'
     elif isinstance(obj, _typing_extra.WithArgsTypes):
-        if typing_objects.is_literal(typing_extensions.get_origin(obj)):
+        if typing_objects.is_literal(origin):
             args = ', '.join(map(repr, typing_extensions.get_args(obj)))
         else:
             args = ', '.join(map(display_as_type, typing_extensions.get_args(obj)))
-        try:
-            return f'{obj.__qualname__}[{args}]'
-        except AttributeError:
-            return str(obj).replace('typing.', '').replace('typing_extensions.', '')  # handles TypeAliasType in 3.12
+        return _display_qualname_with_args(obj, args)
     elif isinstance(obj, type):
         return obj.__qualname__
     else:
         return repr(obj).replace('typing.', '').replace('typing_extensions.', '')
+
+
+def _display_qualname_with_args(obj: Any, args: str) -> str:
+    qualname = getattr(obj, '__qualname__', _SENTINEL)
+    if qualname is _SENTINEL:
+        return str(obj).replace('typing.', '').replace('typing_extensions.', '')  # handles TypeAliasType in 3.12
+    return f'{qualname}[{args}]'
