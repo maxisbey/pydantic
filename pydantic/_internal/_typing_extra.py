@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import abc
+import collections.abc
 import operator
 import re
 import sys
@@ -21,7 +23,7 @@ from typing_inspection.introspection import is_union_origin
 
 from pydantic.version import version_short
 
-from ._class_namespace import type_own_dict_get
+from ._class_namespace import type_lookup, type_own_dict_get
 from ._namespace_utils import (
     GlobalsNamespace,
     LazyLocalNamespace,
@@ -510,7 +512,8 @@ _EXCEPTION_NOTES_SUPPORTED = sys.version_info >= (3, 11)
 # code on evaluation on Python 3.14+). Instead, we cache the (immutable) code objects, exactly as compiled by
 # the `ForwardRef` class:
 
-_forward_ref_codes: dict[str, types.CodeType] = {}
+_forward_ref_codes: dict[str, Any] = {}
+"""The code objects by annotation string (or, until actual code is needed, their `_AnnotationExpression`, see below)."""
 _FORWARD_REF_CODES_MAX_SIZE = 4096
 """Annotation strings normally come from source code and are thus naturally bounded, but avoid
 unbounded growth with programmatically generated annotations (the cache is simply reset when full,
@@ -524,12 +527,197 @@ def _get_forward_ref_code(arg: str, /) -> types.CodeType:
     If it fails to compile, the `SyntaxError` from the `ForwardRef` class propagates on every call.
     """
     code = _forward_ref_codes.get(arg)
-    if code is None:
+    if type(code) is not types.CodeType:
+        # (not cached yet, or cached as an `_AnnotationExpression` -- see below -- while actual code is now needed)
         code = ForwardRef(arg, is_argument=False, is_class=True).__forward_code__  # pyright: ignore[reportAssignmentType]
         if len(_forward_ref_codes) >= _FORWARD_REF_CODES_MAX_SIZE:
             _forward_ref_codes.clear()
         _forward_ref_codes[arg] = code
     return code  # pyright: ignore[reportReturnType]
+
+
+# Better, on CPython, `pydantic-core` can parse the usual annotation expressions (names, subscripts, `|` unions,
+# calls such as `Field(...)`, constants, ...) into `_AnnotationExpression` objects, whose evaluation gives exactly
+# what the evaluation of the compiled code gives, in a fraction of the time it takes to only compile such code
+# (see the `annotation_expr` module of `pydantic-core` for the exact subset of expressions and the conditions
+# under which such an evaluation is known to be equivalent; whenever it isn't, code is compiled and evaluated).
+# These parsed expressions are cached in place of code objects in `_forward_ref_codes` (an entry being replaced
+# by the code object if it turns out to be needed, e.g. to create a `ForwardRef` instance for an unresolvable
+# annotation).
+
+try:
+    from pydantic_core._pydantic_core import _AnnotationEvalContext, _parse_annotation_expression
+except ImportError:  # pragma: no cover
+    _AnnotationEvalContext: Any = None
+    _parse_annotation_expression: Any = None
+
+_annotation_eval_context: Any = None
+"""The `_AnnotationEvalContext` (the objects vetted for a direct evaluation), created on first use."""
+
+_UNSUPPORTED_EVALUATION = object()
+"""The sentinel value of evaluations that require the compiled code."""
+
+_annotation_callables: list[tuple[Any, frozenset[str] | None]] = []
+"""The callables registered with `register_annotation_callable()` (kept to create the context)."""
+
+
+def register_annotation_callable(func: Any, allowed_keywords: frozenset[str] | None = None) -> None:
+    """Register a callable known to behave identically whether it is called from the frame of compiled annotation
+    code or directly (it doesn't inspect the calling frames, e.g. by emitting warnings -- if only for some keyword
+    arguments, `allowed_keywords` restricts the direct calls to these), so that annotation expressions involving
+    it (e.g. `Annotated[int, Field(gt=0)]`) can be evaluated without compiling code.
+    """
+    _annotation_callables.append((func, allowed_keywords))
+    if _annotation_eval_context is not None:
+        _annotation_eval_context.register_callable(func, allowed_keywords)
+
+
+def _standard_class_access_metaclass(metaclass: type[Any], /) -> bool:
+    """Whether classes with this metaclass use the standard class attribute access, and can't be subscripted
+    through the metaclass (i.e. subscripting such a class only involves its `__class_getitem__()` class method).
+    """
+    type_namespace = type.__dict__
+    return (
+        type_lookup(metaclass, '__getattribute__', None) is type_namespace['__getattribute__']
+        and type_lookup(metaclass, '__getattr__', None) is None
+        and type_lookup(metaclass, '__getitem__', None) is None
+        and type_lookup(metaclass, '__class_getitem__', None) is type_namespace.get('__class_getitem__')
+    )
+
+
+def _create_annotation_eval_context() -> Any:
+    """Create the `_AnnotationEvalContext`: the objects for which the operations found in annotation expressions
+    (subscript, call, `|`) are vetted to not depend on the calling frame (see the `annotation_expr` module of
+    `pydantic-core`), all from the standard library and the `typing` machinery (including `typing_extensions`),
+    plus the registered callables (see `register_annotation_callable()`).
+    """
+    global _annotation_eval_context
+
+    # `typing` special forms (`Union`, `Optional`, `Literal`, `Annotated`, `ClassVar`, ...) and special aliases
+    # (`List`, `Dict`, `Callable`, ...): subscripting them only involves the `typing` module logic.
+    form_types = tuple(
+        {
+            getattr(module, name)
+            for module in (typing, typing_extensions)
+            for name in ('_SpecialForm', '_SpecialGenericAlias')
+            if isinstance(getattr(module, name, None), type)
+        }
+    )
+    # (`type[X]` is special cased by the subscript operation itself, `type` having no `__class_getitem__`)
+    subscript_objects: dict[int, Any] = {id(type): type}
+    for module in (typing, typing_extensions):
+        for value in vars(module).values():
+            if (
+                isinstance(value, form_types)
+                and type(value).__module__ in ('typing', 'typing_extensions')
+                and 'Deprecated' not in type(value).__name__
+            ):
+                subscript_objects.setdefault(id(value), value)
+
+    metaclasses = {
+        id(metaclass): metaclass
+        for metaclass in (
+            type,
+            abc.ABCMeta,
+            type(Protocol),
+            type(typing_extensions.Protocol),
+            *filter(None, (getattr(module, '_TypedDictMeta', None) for module in (typing, typing_extensions))),
+        )
+        if _standard_class_access_metaclass(metaclass)
+    }
+
+    # `Generic.__class_getitem__` (inherited by generic classes) where implemented in Python (the C implementation
+    # of Python 3.12+ imports `typing` on each call through the C API, and this involves the globals of the calling
+    # frame, which an import hook could look at), and the `Annotated` class of older versions:
+    class_getitem_descriptors = [Generic.__dict__['__class_getitem__']] if sys.version_info < (3, 12) else []
+    for module in (typing, typing_extensions):
+        annotated = getattr(module, 'Annotated', None)
+        if isinstance(annotated, type) and '__class_getitem__' in annotated.__dict__:
+            class_getitem_descriptors.append(annotated.__dict__['__class_getitem__'])
+    # `__class_getitem__ = classmethod(GenericAlias)` (or the `collections.abc.Callable` variant):
+    class_getitem_functions: list[Any] = [types.GenericAlias]
+    if isinstance(callable_alias := getattr(collections.abc, '_CallableGenericAlias', None), type):
+        class_getitem_functions.append(callable_alias)
+
+    # The `__or__`/`__ror__` methods of classes (`type`), `typing` generic aliases and special forms (but not those
+    # of type variables and alike: implemented in C on Python 3.12+, they import `typing` on each call, see above):
+    or_methods: dict[int, Any] = {}
+    for sample in (
+        int,
+        int | str,
+        list[int],
+        *((TypeVar('T'), ParamSpec('P')) if sys.version_info < (3, 12) else ()),
+        typing.List[int],  # noqa: UP006
+        typing.Union,
+        typing.Optional[int],  # noqa: UP045
+        typing.Literal[1],
+        typing_extensions.Literal[1],
+        typing_extensions.ReadOnly,
+    ):
+        for base in type(sample).__mro__:
+            if base.__module__ in ('builtins', 'types', 'typing', 'typing_extensions'):
+                for name in ('__or__', '__ror__'):
+                    if (method := base.__dict__.get(name)) is not None:
+                        or_methods.setdefault(id(method), method)
+
+    context = _AnnotationEvalContext(
+        subscript_objects=list(subscript_objects.values()),
+        metaclasses=list(metaclasses.values()),
+        class_getitem_descriptors=class_getitem_descriptors,
+        class_getitem_functions=class_getitem_functions,
+        list_class_getitem=list.__dict__['__class_getitem__'],
+        classmethod_type=classmethod,
+        or_methods=list(or_methods.values()),
+        # On Python 3.14+, `types.UnionType.__or__()` type checks unusual operands (e.g. `int | str | 'Fwd'`)
+        # through a C API import of `typing`, which involves the calling frame:
+        checked_union_type=types.UnionType if sys.version_info >= (3, 14) else None,
+        generic_alias_type=types.GenericAlias,
+        type_alias_type=getattr(typing, 'TypeAliasType', None),
+        unsupported=_UNSUPPORTED_EVALUATION,
+    )
+    for func, allowed_keywords in _annotation_callables:
+        context.register_callable(func, allowed_keywords)
+    _annotation_eval_context = context
+    return context
+
+
+def _builtins_dict(globalns: dict[str, Any], /) -> dict[str, Any] | None:
+    """The dictionary used as the builtins namespace by code evaluated with these globals, if this doesn't involve
+    anything unusual: an existing `'__builtins__'` entry (`eval()` adds one otherwise), being the `builtins`
+    module (or another one) or a dictionary exactly (used as is). `None` otherwise.
+    """
+    builtins_ns = globalns.get('__builtins__')
+    builtins_ns_type = type(builtins_ns)
+    if builtins_ns_type is types.ModuleType:
+        builtins_ns = builtins_ns.__dict__
+        builtins_ns_type = type(builtins_ns)
+    return builtins_ns if builtins_ns_type is dict else None  # pyright: ignore[reportReturnType]
+
+
+def _get_evaluation_recipe(arg: str, /) -> Any:
+    """Get the (cached) `_AnnotationExpression` of the `arg` annotation string if it can be parsed as such (and
+    if `pydantic-core` provides this), or else its (cached) code object (see `_get_forward_ref_code()`).
+    """
+    recipe = _forward_ref_codes.get(arg)
+    if recipe is None:
+        if _parse_annotation_expression is None or (recipe := _parse_annotation_expression(arg)) is None:
+            return _get_forward_ref_code(arg)
+        if len(_forward_ref_codes) >= _FORWARD_REF_CODES_MAX_SIZE:
+            _forward_ref_codes.clear()
+        _forward_ref_codes[arg] = recipe
+    return recipe
+
+
+def _evaluate_recipe(recipe: Any, globalns: Any, localns: Any) -> Any:
+    """Evaluate an `_AnnotationExpression` (see `_get_evaluation_recipe()`) if the namespaces are the usual exact
+    dictionaries, like the evaluation of the code of the annotation with these would. Returns
+    `_UNSUPPORTED_EVALUATION` if the code evaluation has to be used instead.
+    """
+    if type(localns) is dict and type(globalns) is dict and (builtins_ns := _builtins_dict(globalns)) is not None:
+        return recipe.evaluate(
+            globalns, localns, builtins_ns, _annotation_eval_context or _create_annotation_eval_context()
+        )
+    return _UNSUPPORTED_EVALUATION
 
 
 if (
@@ -723,10 +911,15 @@ if (
                             value = _lookup_builtin(globalns, name)  # pyright: ignore[reportArgumentType]
                     if optional and value is not _NOT_FOUND:
                         value = _optional_class(value)
-                if value is _NOT_FOUND and (code := _forward_ref_codes.get(arg)) is None:
+                if value is _NOT_FOUND:
                     # Any other expression, an undefined name (the genuine `NameError` is to be raised) or unusual
-                    # namespaces: evaluate the (compiled once) code.
-                    code = _get_forward_ref_code(arg)
+                    # namespaces: evaluate the (parsed once) expression if possible, or the (compiled once) code.
+                    code = _get_evaluation_recipe(arg)
+                    if type(code) is not types.CodeType:
+                        value = _evaluate_recipe(code, globalns, localns)
+                        if value is _UNSUPPORTED_EVALUATION:
+                            value = _NOT_FOUND
+                            code = _get_forward_ref_code(arg)
             if value is _NOT_FOUND:
                 value = eval(code, globalns, localns)  # pyright: ignore[reportArgumentType]
             if value is None:
@@ -834,7 +1027,12 @@ elif sys.version_info >= (3, 14) and sys.version_info < (3, 15) and _typing_eval
                 else:
                     raise NameError(f"name '{arg:.200}' is not defined", name=arg)
             else:
-                value = eval(_get_forward_ref_code(arg), globalns, localns)  # pyright: ignore[reportArgumentType]
+                code = _get_evaluation_recipe(arg)
+                if (
+                    type(code) is types.CodeType
+                    or (value := _evaluate_recipe(code, globalns, localns)) is _UNSUPPORTED_EVALUATION
+                ):
+                    value = eval(_get_forward_ref_code(arg), globalns, localns)  # pyright: ignore[reportArgumentType]
         except NameError:
             if lenient:
                 return _make_class_forward_ref(arg), False
