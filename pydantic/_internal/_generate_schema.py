@@ -111,7 +111,7 @@ from ._fields import (
 from ._forward_ref import PydanticRecursiveRef
 from ._generics import get_standard_typevars_map, replace_types
 from ._import_utils import import_cached_base_model, import_cached_field_info
-from ._mock_val_ser import MockCoreSchema
+from ._mock_val_ser import MockCoreSchema, complete_deferred_model
 from ._namespace_utils import NamespacesTuple, NsResolver
 from ._schema_gather import MissingDefinitionError, _inline_definitions, gather_schemas_for_cleaning
 from ._schema_generation_shared import CallbackGetCoreSchemaHandler
@@ -1028,8 +1028,15 @@ class GenerateSchema:
         schema = type_own_dict_get(cls, '__pydantic_core_schema__', None)
         # (The `schema_type is dict` check is an optimization, as `MockCoreSchema` is an ABC (slow instance check)):
         schema_type = type(schema)
-        if schema is not None and (schema_type is dict or not isinstance(schema, MockCoreSchema)):
-            return self.defs.unpack_complete_schema(schema, cls, finalized=cls.__pydantic_complete__)
+        if schema is not None:
+            if schema_type is dict or not isinstance(schema, MockCoreSchema):
+                return self.defs.unpack_complete_schema(schema, cls, finalized=cls.__pydantic_complete__)
+            if schema_type is MockCoreSchema and schema._deferred_completion is not None:
+                # Parametrized generic model class, whose completion was deferred at class creation:
+                complete_deferred_model(cls)
+                schema = type_own_dict_get(cls, '__pydantic_core_schema__', None)
+                if type(schema) is dict:
+                    return self.defs.unpack_complete_schema(schema, cls, finalized=cls.__pydantic_complete__)  # pyright: ignore[reportArgumentType]
 
         BaseModel_ = import_cached_base_model()
 

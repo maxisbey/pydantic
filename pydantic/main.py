@@ -8,7 +8,6 @@ from __future__ import annotations as _annotations
 
 import operator
 import sys
-import threading
 import types
 import warnings
 from collections.abc import Generator, Mapping
@@ -80,17 +79,7 @@ IncEx: TypeAlias = set[int] | set[str] | Mapping[int, Union['IncEx', bool]] | Ma
 
 _object_setattr = _model_construction.object_setattr
 
-_rebuild_lock = threading.RLock()
-"""
-A lock used to make model rebuilds thread-safe when first instantiating an incomplete model.
-
-Rebuilding a model isn't thread-safe (the class attributes are mutated during the rebuild,
-while other threads may be reading them to perform validation/serialization), so `model_rebuild()`
-calls are serialized using this lock. The lock is reentrant, as rebuilding a model can trigger the
-rebuild of another one (e.g. when a generic origin is rebuilt during parametrization in
-`__class_getitem__()`). For the same reason, the lock is global and not per-class: two threads
-holding their own class's lock could otherwise request the other's and deadlock.
-"""
+_rebuild_lock = _model_construction._rebuild_lock
 
 
 def _check_frozen(model_cls: type[BaseModel], name: str, value: Any) -> None:
@@ -699,6 +688,10 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
         # already complete:
         if cls.__pydantic_complete__ and not force:
             return None
+
+        # If this is a parametrized generic model whose completion was deferred at class creation,
+        # now is the time to complete it (in any other case, this is a no-op):
+        _mock_val_ser.complete_deferred_model(cls)
 
         with _rebuild_lock:
             # Re-check inside the lock, as another thread may have rebuilt the model while we were waiting:

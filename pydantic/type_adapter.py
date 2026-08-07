@@ -295,6 +295,10 @@ class TypeAdapter(Generic[T]):
             self.pydantic_complete = False
             return False
 
+        # If the type is a parametrized generic model whose completion was deferred at class creation,
+        # now is the time to complete it (in any other case, this is a no-op):
+        _mock_val_ser.complete_deferred_model(self._type)
+
         try:
             self.core_schema = _getattr_no_parents(self._type, '__pydantic_core_schema__')
             self.validator = _getattr_no_parents(self._type, '__pydantic_validator__')

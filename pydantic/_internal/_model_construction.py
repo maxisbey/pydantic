@@ -41,7 +41,7 @@ from ._fields import (
 from ._generate_schema import GenerateSchema, InvalidSchemaError
 from ._generics import PydanticGenericMetadata, get_model_typevars_map
 from ._import_utils import import_cached_base_model, import_cached_field_info
-from ._mock_val_ser import set_model_mocks
+from ._mock_val_ser import MockCoreSchema, set_model_mocks
 from ._namespace_utils import NsResolver
 from ._signature import LazySignature
 from ._typing_extra import (
@@ -62,6 +62,20 @@ else:
     PydanticModelPrivateAttr = object()
 
 object_setattr = object.__setattr__
+
+_rebuild_lock = threading.RLock()
+"""
+A lock used to make model rebuilds thread-safe when first instantiating an incomplete model.
+
+Rebuilding a model isn't thread-safe (the class attributes are mutated during the rebuild,
+while other threads may be reading them to perform validation/serialization), so `model_rebuild()`
+calls are serialized using this lock. The lock is reentrant, as rebuilding a model can trigger the
+rebuild of another one (e.g. when a generic origin is rebuilt during parametrization in
+`__class_getitem__()`). For the same reason, the lock is global and not per-class: two threads
+holding their own class's lock could otherwise request the other's and deadlock.
+
+The same lock is used when completing a parametrized generic model class whose completion was deferred.
+"""
 
 
 _dict_setitem = dict.__setitem__
@@ -315,6 +329,14 @@ class ModelMetaclass(ABCMeta):
 
             if defer_build:
                 set_model_mocks(cls)
+            elif generic_metadata['origin'] is not None:
+                # This is a parametrized generic model class (e.g. `Model[int]`), being created by
+                # `BaseModel.__class_getitem__()`. Such classes are commonly only created to be subclassed
+                # (`class IntModel(Model[int]): ...`) or are never used directly, so the (costly) core schema,
+                # validator and serializer creation is deferred until the class is actually used (instantiated,
+                # referenced as an annotation in another model or type adapter, rebuilt, or any access to these
+                # attributes).
+                defer_model_class_completion(cls, config_wrapper, _create_model_module)
             else:
                 # Any operation that requires accessing the field infos instances should be put inside
                 # `complete_model_class()`:
@@ -947,6 +969,53 @@ def complete_model_class(
         cls.__pydantic_on_complete__()
 
     return True
+
+
+def defer_model_class_completion(
+    cls: type[BaseModel], config_wrapper: ConfigWrapper, create_model_module: str | None = None
+) -> None:
+    """Defer the completion of a (parametrized generic) model class being created.
+
+    Mock core schema, validator and serializer are set on the class; the actual completion (which is
+    performed by `complete_model_class()` for other classes during class creation) happens on the first
+    call to `complete_deferred_model()` with this class (which `model_rebuild()` -- and as such any access
+    to the mocks' attributes -- does first), with the same arguments as if it was done during class creation.
+
+    Args:
+        cls: The parametrized generic model class (its generic origin holds the relevant parent namespace).
+        config_wrapper: The config wrapper instance of the class.
+        create_model_module: The module of the class to be created, if created by `create_model`.
+    """
+
+    def complete() -> None:
+        with _rebuild_lock:
+            schema = cls.__dict__.get('__pydantic_core_schema__')
+            if type(schema) is not MockCoreSchema or schema._deferred_completion is None:
+                # Already done (or being done higher in the stack, in which case this class is being referenced
+                # while generating its own core schema; proceeding matches what happens for other classes).
+                return
+            schema._deferred_completion = None
+
+            # What follows matches was is done in `ModelMetaclass.__new__()` for classes created
+            # by `create_generic_submodel()` (i.e. with `__pydantic_reset_parent_namespace__=False`):
+            parent_namespace: dict[str, Any] | None = getattr(cls, '__pydantic_parent_namespace__', None)
+            if isinstance(parent_namespace, dict):
+                parent_namespace = unpack_lenient_weakvaluedict(parent_namespace)
+
+            complete_model_class(
+                cls,
+                config_wrapper,
+                NsResolver(None, parent_namespace),
+                raise_errors=False,
+                create_model_module=create_model_module,
+            )
+
+    set_model_mocks(cls, deferred_completion=complete)
+
+    # As in `complete_model_class()` (this only requires the model fields, and e.g. `inspect.signature()`
+    # shouldn't require the class to be completed):
+    validate_by_name, extra = config_wrapper._settings('validate_by_name', 'extra')
+    cls.__signature__ = LazySignature(cls.__init__, cls.__pydantic_fields__, validate_by_name, extra)  # pyright: ignore[reportAttributeAccessIssue]
 
 
 def set_deprecated_descriptors(cls: type[BaseModel]) -> None:

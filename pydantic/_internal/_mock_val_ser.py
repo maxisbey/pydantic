@@ -23,7 +23,7 @@ class MockCoreSchema(Mapping[str, Any]):
     rebuild the thing it's mocking when one of its methods is accessed and raises an error if that fails.
     """
 
-    __slots__ = '_error_message', '_code', '_attempt_rebuild', '_built_memo'
+    __slots__ = '_error_message', '_code', '_attempt_rebuild', '_built_memo', '_deferred_completion'
 
     def __init__(
         self,
@@ -31,11 +31,15 @@ class MockCoreSchema(Mapping[str, Any]):
         *,
         code: PydanticErrorCodes,
         attempt_rebuild: Callable[[], CoreSchema | None] | None = None,
+        deferred_completion: Callable[[], None] | None = None,
     ) -> None:
         self._error_message = error_message
         self._code: PydanticErrorCodes = code
         self._attempt_rebuild = attempt_rebuild
         self._built_memo: CoreSchema | None = None
+        # Only set for parametrized generic model classes whose completion was deferred
+        # at class creation (see `_model_construction.defer_model_class_completion()`):
+        self._deferred_completion = deferred_completion
 
     def __getitem__(self, key: str) -> Any:
         return self._get_built().__getitem__(key)
@@ -157,17 +161,41 @@ class _RebuildModelAndGetAttribute:
     frame, the mock frame, and then the user's frames).
     """
 
-    __slots__ = ('_cls', '_attribute')
+    __slots__ = ('_cls', '_attribute', '_mock')
 
     def __init__(self, cls: type[BaseModel], attribute: str, /) -> None:
         self._cls = cls
         self._attribute = attribute
+        # The mock object this is the `attempt_rebuild` of, only set if the completion of the class was deferred:
+        self._mock: MockCoreSchema | MockValSer[Any] | None = None
 
     def __call__(self) -> Any | None:
         cls = self._cls
         if cls.model_rebuild(raise_errors=False, _parent_namespace_depth=5) is not False:
             return getattr(cls, self._attribute)
+        if (mock := self._mock) is not None:
+            # The completion of this class was deferred, and has now been attempted by `model_rebuild()` exactly
+            # as it would have been during class creation -- and failed the same way: the mock objects that would
+            # have been set on the class back then are now set. To raise the same error as these would, their
+            # error message (mentioning the undefined annotation) is used from now on:
+            replacement = cls.__dict__.get(self._attribute)
+            if isinstance(replacement, (MockCoreSchema, MockValSer)) and replacement is not mock:
+                mock._error_message = replacement._error_message
         return None
+
+
+def complete_deferred_model(cls: type[Any]) -> None:
+    """If `cls` is a (parametrized generic) model class whose completion was deferred at class creation
+    and not attempted since then, complete it now (exactly as it would have been at class creation).
+
+    This is a no-op in any other case.
+    """
+    try:
+        schema = cls.__dict__['__pydantic_core_schema__']
+    except (AttributeError, KeyError, TypeError):
+        return
+    if type(schema) is MockCoreSchema and (deferred_completion := schema._deferred_completion) is not None:
+        deferred_completion()
 
 
 class _RebuildDataclassAndGetAttribute:
@@ -188,12 +216,16 @@ class _RebuildDataclassAndGetAttribute:
         return None
 
 
-def set_model_mocks(cls: type[BaseModel], undefined_name: str | None = None) -> None:
+def set_model_mocks(
+    cls: type[BaseModel], undefined_name: str | None = None, *, deferred_completion: Callable[[], None] | None = None
+) -> None:
     """Set `__pydantic_core_schema__`, `__pydantic_validator__` and `__pydantic_serializer__` to mock core types on a model.
 
     Args:
         cls: The model class to set the mocks on
         undefined_name: Name of the undefined thing, used in error messages
+        deferred_completion: The function completing the class as it would have been during class creation,
+            if this was deferred (in which case `cls.model_rebuild()` will call it first).
     """
     undefined_name = undefined_name if undefined_name is not None else 'all referenced types'
 
@@ -202,23 +234,31 @@ def set_model_mocks(cls: type[BaseModel], undefined_name: str | None = None) -> 
         f' then call `{cls.__name__}.model_rebuild()`.'
     )
 
-    cls.__pydantic_core_schema__ = MockCoreSchema(  # pyright: ignore[reportAttributeAccessIssue]
+    core_schema_rebuild = _RebuildModelAndGetAttribute(cls, '__pydantic_core_schema__')
+    validator_rebuild = _RebuildModelAndGetAttribute(cls, '__pydantic_validator__')
+    serializer_rebuild = _RebuildModelAndGetAttribute(cls, '__pydantic_serializer__')
+    core_schema = cls.__pydantic_core_schema__ = MockCoreSchema(  # pyright: ignore[reportAttributeAccessIssue]
         undefined_type_error_message,
         code='class-not-fully-defined',
-        attempt_rebuild=_RebuildModelAndGetAttribute(cls, '__pydantic_core_schema__'),
+        attempt_rebuild=core_schema_rebuild,
+        deferred_completion=deferred_completion,
     )
-    cls.__pydantic_validator__ = MockValSer(  # pyright: ignore[reportAttributeAccessIssue]
+    validator = cls.__pydantic_validator__ = MockValSer(  # pyright: ignore[reportAttributeAccessIssue]
         undefined_type_error_message,
         code='class-not-fully-defined',
         val_or_ser='validator',
-        attempt_rebuild=_RebuildModelAndGetAttribute(cls, '__pydantic_validator__'),
+        attempt_rebuild=validator_rebuild,
     )
-    cls.__pydantic_serializer__ = MockValSer(  # pyright: ignore[reportAttributeAccessIssue]
+    serializer = cls.__pydantic_serializer__ = MockValSer(  # pyright: ignore[reportAttributeAccessIssue]
         undefined_type_error_message,
         code='class-not-fully-defined',
         val_or_ser='serializer',
-        attempt_rebuild=_RebuildModelAndGetAttribute(cls, '__pydantic_serializer__'),
+        attempt_rebuild=serializer_rebuild,
     )
+    if deferred_completion is not None:
+        core_schema_rebuild._mock = core_schema
+        validator_rebuild._mock = validator
+        serializer_rebuild._mock = serializer
 
 
 def set_dataclass_mocks(cls: type[PydanticDataclass], undefined_name: str | None = None) -> None:
