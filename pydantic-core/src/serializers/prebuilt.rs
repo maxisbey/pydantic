@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
@@ -18,7 +19,19 @@ pub struct PrebuiltSerializer {
 impl PrebuiltSerializer {
     pub fn try_get_from_schema(type_: &str, schema: &Bound<'_, PyDict>) -> PyResult<Option<CombinedSerializer>> {
         get_prebuilt(type_, schema, PrebuiltAttr::Serializer, |py_any| {
-            let schema_serializer = py_any.extract::<Py<SchemaSerializer>>()?;
+            let schema_serializer: Py<SchemaSerializer> = match py_any.extract() {
+                Ok(schema_serializer) => schema_serializer,
+                // `__pydantic_serializer__` may not be built yet (a placeholder set by pydantic, see
+                // `_model_construction._LazyClassSerializer`), in which case the actual `SchemaSerializer`
+                // is exposed (and built) through this property:
+                Err(_) => match py_any.getattr(intern!(py_any.py(), "__pydantic_schema_serializer__")) {
+                    Ok(inner) => match inner.extract() {
+                        Ok(schema_serializer) => schema_serializer,
+                        Err(_) => return Ok(None),
+                    },
+                    Err(_) => return Ok(None),
+                },
+            };
 
             let mut serializer = schema_serializer.get().serializer.as_ref();
 

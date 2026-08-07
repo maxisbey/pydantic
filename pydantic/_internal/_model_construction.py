@@ -4,6 +4,7 @@ from __future__ import annotations as _annotations
 
 import operator
 import sys
+import threading
 import typing
 import warnings
 import weakref
@@ -13,7 +14,7 @@ from functools import cache, wraps
 from types import FunctionType
 from typing import TYPE_CHECKING, Any, ForwardRef, Generic, Literal, NoReturn, TypeVar, cast
 
-from pydantic_core import PydanticUndefined, SchemaSerializer, SchemaValidator, _pydantic_core
+from pydantic_core import CoreSchema, PydanticUndefined, SchemaSerializer, SchemaValidator, _pydantic_core
 from typing_extensions import (  # noqa: UP035 (for `get_args` and `get_origin`)
     TypeAliasType,
     dataclass_transform,
@@ -723,6 +724,81 @@ def set_model_fields(
     return fields_complete
 
 
+class _LazyClassValSer:
+    """Base class of `_LazyClassSerializer`: the `__pydantic_serializer__` class attribute of a complete model class
+    until it is first accessed: a non-data descriptor building the actual `SchemaSerializer` -- from the very same
+    core schema, core config and options -- on that first access (through the class or an instance), and replacing
+    itself by it in the class namespace.
+
+    Most model classes of a large hierarchy of models are never serialized *directly* in a given process (only
+    through the models referencing them, whose serializers embed theirs), if at all, so this saves building (and
+    finalizing) these structures at import for nothing.
+
+    pydantic-core looks the attribute up in the class namespace when building the serializer of another model
+    referencing this one (to reuse "prebuilt" structures), and knows how to get the actual object from such a
+    placeholder through the `__pydantic_schema_serializer__` property (which builds it just the same).
+    """
+
+    __slots__ = ('_cls', '_spec', '_building_thread')
+    _name: typing.ClassVar[str]
+
+    def __init__(self, cls: type[BaseModel], spec: tuple[CoreSchema, Any, bool], /) -> None:
+        self._cls = cls
+        # (schema, core config, use prebuilt structures):
+        self._spec = spec
+        self._building_thread: int | None = None
+
+    def _build(self, schema: CoreSchema, core_config: Any, use_prebuilt: bool, /) -> Any:
+        raise NotImplementedError
+
+    def _force(self) -> Any:
+        """Build the object and set it on the class (unless the attribute was replaced in the meantime), or return
+        `None` if this is a re-entrant call (the object is being built higher in the stack of this thread: the
+        class references itself, in a way its own structure isn't reused anyway).
+        """
+        thread = threading.get_ident()
+        if self._building_thread == thread:
+            return None
+        self._building_thread = thread
+        try:
+            value = self._build(*self._spec)
+        finally:
+            self._building_thread = None
+        cls = self._cls
+        current = type_own_dict_get(cls, self._name, None)
+        if current is self:
+            setattr(cls, self._name, value)
+        elif current is not None:
+            # Replaced in the meantime (e.g. built by another thread): use what the class now provides.
+            return getattr(cls, self._name)
+        return value
+
+    def __get__(self, instance: Any, owner: type[Any] | None = None, /) -> Any:
+        value = self._force()
+        if value is None:
+            raise AttributeError(self._name)
+        return value
+
+    def __repr__(self) -> str:
+        return f'<{self._name} of {self._cls.__qualname__} (built on first access)>'
+
+
+class _LazyClassSerializer(_LazyClassValSer):
+    __slots__ = ()
+    _name = '__pydantic_serializer__'
+
+    def _build(self, schema: CoreSchema, core_config: Any, use_prebuilt: bool, /) -> Any:
+        return SchemaSerializer(schema, core_config, use_prebuilt)
+
+    @property
+    def __pydantic_schema_serializer__(self) -> SchemaSerializer:
+        """For pydantic-core, reusing prebuilt serializers of referenced models (see `PrebuiltSerializer`)."""
+        value = self._force()
+        if value is None:
+            raise AttributeError('__pydantic_schema_serializer__')
+        return value
+
+
 def complete_model_class(
     cls: type[BaseModel],
     config_wrapper: ConfigWrapper,
@@ -856,7 +932,8 @@ def complete_model_class(
         # What `create_schema_validator()` comes down to without plugins, minus the cost of the call and of
         # computing its arguments (`_use_prebuilt` passed positionally: no kwargs dict):
         cls.__pydantic_validator__ = SchemaValidator(schema, core_config, not is_force_rebuild)
-    cls.__pydantic_serializer__ = SchemaSerializer(schema, core_config, not is_force_rebuild)
+    # The `SchemaSerializer` instance is only built when first accessed (see `_LazyClassSerializer`):
+    cls.__pydantic_serializer__ = _LazyClassSerializer(cls, (schema, core_config, not is_force_rebuild))  # pyright: ignore[reportAttributeAccessIssue]
 
     # set __signature__ attr only for model class, but not for its instances
     # (because instances can define `__call__`, and `inspect.signature` shouldn't

@@ -709,8 +709,10 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
             cls.__pydantic_complete__ = False
 
             for attr in ('__pydantic_core_schema__', '__pydantic_validator__', '__pydantic_serializer__'):
-                if attr in cls.__dict__ and not isinstance(
-                    getattr(cls, attr), (_mock_val_ser.MockCoreSchema, _mock_val_ser.MockValSer)
+                if (current := cls.__dict__.get(attr)) is not None and (
+                    # (serializer not built yet: to be deleted just the same, without building it for nothing)
+                    isinstance(current, _model_construction._LazyClassValSer)
+                    or not isinstance(getattr(cls, attr), (_mock_val_ser.MockCoreSchema, _mock_val_ser.MockValSer))
                 ):
                     # Deleting the validator/serializer is necessary as otherwise they can get reused in
                     # pydantic-core. Same applies for the core schema that can be reused in schema generation.
