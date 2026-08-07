@@ -4,7 +4,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 from copy import copy
 from functools import lru_cache, partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from pydantic_core import CoreSchema, PydanticCustomError, ValidationError, to_jsonable_python
 from pydantic_core import core_schema as cs
@@ -128,9 +128,15 @@ def expand_grouped_metadata(annotations: Iterable[Any]) -> Iterable[Any]:
     import annotated_types as at
 
     FieldInfo = import_cached_field_info()
+    non_grouped_metadata_types = _get_non_grouped_metadata_types()
 
     for annotation in annotations:
-        if isinstance(annotation, at.GroupedMetadata):
+        annotation_type = type(annotation)
+        # `GroupedMetadata` is a runtime checkable protocol, and as such instance checks are pretty slow.
+        # They are skipped for the (by far most common) concrete metadata types known not to be grouped metadata:
+        if annotation_type in non_grouped_metadata_types:
+            yield annotation
+        elif annotation_type is not FieldInfo and isinstance(annotation, at.GroupedMetadata):
             yield from annotation
         elif isinstance(annotation, FieldInfo):
             yield from annotation.metadata
@@ -144,6 +150,34 @@ def expand_grouped_metadata(annotations: Iterable[Any]) -> Iterable[Any]:
             yield annotation
         else:
             yield annotation
+
+
+@lru_cache
+def _get_non_grouped_metadata_types() -> set[type[Any]]:
+    """Return the concrete `annotated_types` constraint types and the Pydantic metadata types
+    commonly used in `Annotated` metadata, that are *not* `annotated_types.GroupedMetadata`.
+
+    Only exact types are meant to be looked up (subclasses could implement the protocol).
+    (The modules imported here are always already imported at this point.)
+    """
+    from ..functional_validators import AfterValidator, BeforeValidator, PlainValidator, WrapValidator
+    from ..json_schema import SkipJsonSchema, WithJsonSchema
+    from ..types import AllowInfNan, Discriminator, FailFast, Strict, Tag
+
+    return {
+        *_get_at_to_constraint_map(),
+        AfterValidator,
+        BeforeValidator,
+        PlainValidator,
+        WrapValidator,
+        WithJsonSchema,
+        cast('type[Any]', SkipJsonSchema),
+        Strict,
+        AllowInfNan,
+        FailFast,
+        Discriminator,
+        Tag,
+    }
 
 
 @lru_cache
