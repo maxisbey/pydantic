@@ -110,6 +110,10 @@ def NoInitField(
 _T = TypeVar('_T')
 
 
+_NO_ABSTRACT_METHODS: frozenset[str] = frozenset()
+"""The `__abstractmethods__` value shared by all the model classes without abstract methods."""
+
+
 @dataclass_transform(kw_only_default=True, field_specifiers=(PydanticModelField, PydanticModelPrivateAttr, NoInitField))
 class ModelMetaclass(ABCMeta):
     def __new__(
@@ -267,6 +271,10 @@ class ModelMetaclass(ABCMeta):
 
             # The class attributes are set next to each other on purpose: setting an attribute on a class
             # invalidates its attribute lookup cache, so interleaving lookups on `cls` with these is slower.
+            if not type_own_dict_get(cls, '__abstractmethods__', True):
+                # `ABCMeta` creates a new (GC-tracked) empty frozenset for every class; share a single one instead,
+                # so that each model class retains one less object to be traversed by the garbage collector.
+                cls.__abstractmethods__ = _NO_ABSTRACT_METHODS
             cls.__pydantic_custom_init__ = custom_init
             cls.__pydantic_post_init__ = post_init
             cls.__pydantic_setattr_handlers__ = {}
