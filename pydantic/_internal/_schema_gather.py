@@ -1,7 +1,7 @@
 # pyright: reportTypedDictNotRequiredAccess=false, reportGeneralTypeIssues=false, reportArgumentType=false, reportAttributeAccessIssue=false
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Container
 from typing import TypeAlias, TypedDict
 
 from pydantic_core.core_schema import (
@@ -11,6 +11,17 @@ from pydantic_core.core_schema import (
     SerSchema,
     iter_union_choices,
 )
+
+try:
+    # Rust port of `traverse_schema()` (the Python implementation below remains the reference
+    # implementation, and is used as a fallback whenever the Rust implementation gives up, e.g.
+    # on missing definitions or unexpected core schema structures, so that the exact same
+    # exceptions are raised), and of the common case of the definitions inlining step of
+    # `_Definitions.finalize_schema()` (used the same way):
+    from pydantic_core._pydantic_core import _gather_schemas_for_cleaning, _inline_definitions
+except ImportError:  # pragma: no cover
+    _gather_schemas_for_cleaning = None
+    _inline_definitions = None
 
 AllSchemas: TypeAlias = 'CoreSchema | SerSchema | ComputedField'
 
@@ -37,23 +48,43 @@ class MissingDefinitionError(LookupError):
         self.schema_reference = schema_reference
 
 
-@dataclass
 class GatherContext:
     """The current context used during core schema traversing.
 
     Context instances should only be used during schema traversing.
     """
 
+    __slots__ = (
+        'definitions',
+        'leaf_schema_ids',
+        'deferred_discriminator_schemas',
+        'collected_references',
+        'visited',
+        'encountered_refs',
+    )
+
+    def __init__(self, definitions: dict[str, CoreSchema], leaf_schema_ids: Container[int] = frozenset()) -> None:
+        self.definitions = definitions
+        self.leaf_schema_ids = leaf_schema_ids
+        self.deferred_discriminator_schemas = []
+        self.collected_references = {}
+        self.visited = {}
+        self.encountered_refs = []
+
     definitions: dict[str, CoreSchema]
     """The available definitions."""
 
-    deferred_discriminator_schemas: list[CoreSchema] = field(init=False, default_factory=list)
+    leaf_schema_ids: Container[int]
+    """IDs of definitions known to not contain any `'definition-ref'` schema or deferred discriminator
+    (and as such don't need to be traversed)."""
+
+    deferred_discriminator_schemas: list[CoreSchema]
     """The list of core schemas having the discriminator application deferred.
 
     Internally, these core schemas have a specific key set in the core metadata dict.
     """
 
-    collected_references: dict[str, DefinitionReferenceSchema | None] = field(init=False, default_factory=dict)
+    collected_references: dict[str, DefinitionReferenceSchema | None]
     """The collected definition references.
 
     If a definition reference schema can be inlined, it means that there is
@@ -64,7 +95,7 @@ class GatherContext:
     (by setting the value to `None`).
     """
 
-    visited: dict[int, tuple[int, int | None]] = field(init=False, default_factory=dict)
+    visited: dict[int, tuple[int, int | None]]
     """A mapping between the traversed core schema IDs and their span in the `encountered_refs`.
 
     Core schemas are stored (and thus shared) on successfully completed Pydantic models (and other
@@ -83,7 +114,7 @@ class GatherContext:
     would then create a cycle).
     """
 
-    encountered_refs: list[str] = field(init=False, default_factory=list)
+    encountered_refs: list[str]
     """A list of the definition references encountered during the traversal, used with `visited`."""
 
 
@@ -105,7 +136,8 @@ def traverse_definition_ref(def_ref_schema: DefinitionReferenceSchema, ctx: Gath
         # The `'definition-ref'` schema was only encountered once, make it
         # a candidate to be inlined:
         ctx.collected_references[schema_ref] = def_ref_schema
-        traverse_schema(definition, ctx)
+        if id(definition) not in ctx.leaf_schema_ids:
+            traverse_schema(definition, ctx)
         if 'serialization' in def_ref_schema:
             traverse_schema(def_ref_schema['serialization'], ctx)
         traverse_metadata(def_ref_schema, ctx)
@@ -231,7 +263,11 @@ def traverse_schema(schema: AllSchemas, context: GatherContext) -> None:
     context.visited[schema_id] = (start, len(context.encountered_refs))
 
 
-def gather_schemas_for_cleaning(schema: CoreSchema, definitions: dict[str, CoreSchema]) -> GatherResult:
+def gather_schemas_for_cleaning(
+    schema: CoreSchema,
+    definitions: dict[str, CoreSchema],
+    leaf_schema_ids: Container[int] = frozenset(),
+) -> GatherResult:
     """Traverse the core schema and definitions and return the necessary information for schema cleaning.
 
     During the core schema traversing, any `'definition-ref'` schema is:
@@ -241,8 +277,20 @@ def gather_schemas_for_cleaning(schema: CoreSchema, definitions: dict[str, CoreS
     - Stored in the context: the actual reference is stored in the context. Depending on whether
       the `'definition-ref'` schema is encountered more that once, the schema itself is also
       saved in the context to be inlined (i.e. replaced by the definition it points to).
+
+    Definitions whose ID is in `leaf_schema_ids` are known to not contain any `'definition-ref'`
+    schema or deferred discriminator metadata, and are not traversed.
     """
-    context = GatherContext(definitions)
+    if _gather_schemas_for_cleaning is not None:
+        result = _gather_schemas_for_cleaning(schema, definitions, leaf_schema_ids)
+        if result is not None:
+            collected_references, deferred_discriminator_schemas = result
+            return {
+                'collected_references': collected_references,
+                'deferred_discriminator_schemas': deferred_discriminator_schemas,
+            }
+
+    context = GatherContext(definitions, leaf_schema_ids)
     traverse_schema(schema, context)
 
     return {

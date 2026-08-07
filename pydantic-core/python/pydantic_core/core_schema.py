@@ -2636,18 +2636,26 @@ def with_default_schema(
         metadata: Any other information you want to include with the schema, not used by pydantic-core
         serialization: Custom serialization schema
     """
-    s = _dict_not_none(
-        type='default',
-        schema=schema,
-        default_factory=default_factory,
-        default_factory_takes_data=default_factory_takes_data,
-        on_error=on_error,
-        validate_default=validate_default,
-        strict=strict,
-        ref=ref,
-        metadata=metadata,
-        serialization=serialization,
-    )
+    # Note: equivalent to (but faster than) `_dict_not_none()`, as this is a hot path:
+    s: Any = {'type': 'default'}
+    if schema is not None:
+        s['schema'] = schema
+    if default_factory is not None:
+        s['default_factory'] = default_factory
+    if default_factory_takes_data is not None:
+        s['default_factory_takes_data'] = default_factory_takes_data
+    if on_error is not None:
+        s['on_error'] = on_error
+    if validate_default is not None:
+        s['validate_default'] = validate_default
+    if strict is not None:
+        s['strict'] = strict
+    if ref is not None:
+        s['ref'] = ref
+    if metadata is not None:
+        s['metadata'] = metadata
+    if serialization is not None:
+        s['serialization'] = serialization
     if default is not PydanticUndefined:
         s['default'] = default
     return s
@@ -2688,9 +2696,19 @@ def nullable_schema(
         metadata: Any other information you want to include with the schema, not used by pydantic-core
         serialization: Custom serialization schema
     """
-    return _dict_not_none(
-        type='nullable', schema=schema, strict=strict, ref=ref, metadata=metadata, serialization=serialization
-    )
+    # Note: equivalent to (but faster than) `_dict_not_none()`, as this is a hot path:
+    s: Any = {'type': 'nullable'}
+    if schema is not None:
+        s['schema'] = schema
+    if strict is not None:
+        s['strict'] = strict
+    if ref is not None:
+        s['ref'] = ref
+    if metadata is not None:
+        s['metadata'] = metadata
+    if serialization is not None:
+        s['serialization'] = serialization
+    return s
 
 
 class UnionSchema(TypedDict, total=False):
@@ -3190,16 +3208,23 @@ def model_field(
         frozen: Whether the field is frozen
         metadata: Any other information you want to include with the schema, not used by pydantic-core
     """
-    return _dict_not_none(
-        type='model-field',
-        schema=schema,
-        validation_alias=validation_alias,
-        serialization_alias=serialization_alias,
-        serialization_exclude=serialization_exclude,
-        serialization_exclude_if=serialization_exclude_if,
-        frozen=frozen,
-        metadata=metadata,
-    )
+    # Note: equivalent to (but faster than) `_dict_not_none()`, as this is a hot path:
+    s: Any = {'type': 'model-field'}
+    if schema is not None:
+        s['schema'] = schema
+    if validation_alias is not None:
+        s['validation_alias'] = validation_alias
+    if serialization_alias is not None:
+        s['serialization_alias'] = serialization_alias
+    if serialization_exclude is not None:
+        s['serialization_exclude'] = serialization_exclude
+    if serialization_exclude_if is not None:
+        s['serialization_exclude_if'] = serialization_exclude_if
+    if frozen is not None:
+        s['frozen'] = frozen
+    if metadata is not None:
+        s['metadata'] = metadata
+    return s
 
 
 class ModelFieldsSchema(TypedDict, total=False):
@@ -3258,20 +3283,31 @@ def model_fields_schema(
         from_attributes: Whether the model fields should be populated from attributes
         serialization: Custom serialization schema
     """
-    return _dict_not_none(
-        type='model-fields',
-        fields=fields,
-        model_name=model_name,
-        computed_fields=computed_fields,
-        strict=strict,
-        extras_schema=extras_schema,
-        extras_keys_schema=extras_keys_schema,
-        extra_behavior=extra_behavior,
-        from_attributes=from_attributes,
-        ref=ref,
-        metadata=metadata,
-        serialization=serialization,
-    )
+    # Note: equivalent to (but faster than) `_dict_not_none()`, as this is a hot path:
+    s: Any = {'type': 'model-fields'}
+    if fields is not None:
+        s['fields'] = fields
+    if model_name is not None:
+        s['model_name'] = model_name
+    if computed_fields is not None:
+        s['computed_fields'] = computed_fields
+    if strict is not None:
+        s['strict'] = strict
+    if extras_schema is not None:
+        s['extras_schema'] = extras_schema
+    if extras_keys_schema is not None:
+        s['extras_keys_schema'] = extras_keys_schema
+    if extra_behavior is not None:
+        s['extra_behavior'] = extra_behavior
+    if from_attributes is not None:
+        s['from_attributes'] = from_attributes
+    if ref is not None:
+        s['ref'] = ref
+    if metadata is not None:
+        s['metadata'] = metadata
+    if serialization is not None:
+        s['serialization'] = serialization
+    return s
 
 
 class ModelSchema(TypedDict, total=False):
@@ -3292,7 +3328,7 @@ class ModelSchema(TypedDict, total=False):
     serialization: SerSchema
 
 
-def model_schema(
+def model_schema(  # noqa: C901
     cls: type[Any],
     schema: CoreSchema,
     *,
@@ -3358,23 +3394,37 @@ def model_schema(
         metadata: Any other information you want to include with the schema, not used by pydantic-core
         serialization: Custom serialization schema
     """
-    return _dict_not_none(
-        type='model',
-        cls=cls,
-        generic_origin=generic_origin,
-        schema=schema,
-        custom_init=custom_init,
-        root_model=root_model,
-        post_init=post_init,
-        revalidate_instances=revalidate_instances,
-        strict=strict,
-        frozen=frozen,
-        extra_behavior=extra_behavior,
-        config=config,
-        ref=ref,
-        metadata=metadata,
-        serialization=serialization,
-    )
+    # Note: equivalent to (but faster than) `_dict_not_none()`, as this is a hot path:
+    s: Any = {'type': 'model'}
+    if cls is not None:
+        s['cls'] = cls
+    if generic_origin is not None:
+        s['generic_origin'] = generic_origin
+    if schema is not None:
+        s['schema'] = schema
+    if custom_init is not None:
+        s['custom_init'] = custom_init
+    if root_model is not None:
+        s['root_model'] = root_model
+    if post_init is not None:
+        s['post_init'] = post_init
+    if revalidate_instances is not None:
+        s['revalidate_instances'] = revalidate_instances
+    if strict is not None:
+        s['strict'] = strict
+    if frozen is not None:
+        s['frozen'] = frozen
+    if extra_behavior is not None:
+        s['extra_behavior'] = extra_behavior
+    if config is not None:
+        s['config'] = config
+    if ref is not None:
+        s['ref'] = ref
+    if metadata is not None:
+        s['metadata'] = metadata
+    if serialization is not None:
+        s['serialization'] = serialization
+    return s
 
 
 class DataclassField(TypedDict, total=False):
@@ -4194,9 +4244,17 @@ def definition_reference_schema(
         metadata: Any other information you want to include with the schema, not used by pydantic-core
         serialization: Custom serialization schema
     """
-    return _dict_not_none(
-        type='definition-ref', schema_ref=schema_ref, ref=ref, metadata=metadata, serialization=serialization
-    )
+    # Note: equivalent to (but faster than) `_dict_not_none()`, as this is a hot path:
+    s: Any = {'type': 'definition-ref'}
+    if schema_ref is not None:
+        s['schema_ref'] = schema_ref
+    if ref is not None:
+        s['ref'] = ref
+    if metadata is not None:
+        s['metadata'] = metadata
+    if serialization is not None:
+        s['serialization'] = serialization
+    return s
 
 
 MYPY = False
@@ -4437,8 +4495,13 @@ ErrorType: TypeAlias = Literal[
 ]
 
 
-def _dict_not_none(**kwargs: Any) -> Any:
-    return {k: v for k, v in kwargs.items() if v is not None}
+try:
+    # Same as the Python implementation below, but reads the keyword arguments directly from the call:
+    from ._pydantic_core import _dict_not_none
+except ImportError:  # pragma: no cover
+
+    def _dict_not_none(**kwargs: Any) -> Any:
+        return {k: v for k, v in kwargs.items() if v is not None}
 
 
 def iter_union_choices(union_schema: UnionSchema) -> Generator[CoreSchema]:

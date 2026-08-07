@@ -1,12 +1,12 @@
 import datetime
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Container, Mapping
 from typing import Any, Generic, Literal, TypeAlias, TypeVar, final, overload
 
 from _typeshed import SupportsAllComparisons
 from typing_extensions import LiteralString, Self
 
 from pydantic_core import ErrorDetails, ErrorTypeInfo, InitErrorDetails, MultiHostHost
-from pydantic_core.core_schema import CoreConfig, CoreSchema, ErrorType, ExtraBehavior
+from pydantic_core.core_schema import CoreConfig, CoreSchema, DefinitionReferenceSchema, ErrorType, ExtraBehavior
 
 __all__ = [
     '__version__',
@@ -1113,3 +1113,98 @@ class TzInfo(datetime.tzinfo):
         More info can be found at [`tzinfo.fromutc`][datetime.tzinfo.fromutc]."""
 
     def __deepcopy__(self, _memo: dict[Any, Any]) -> TzInfo: ...
+
+def _gather_schemas_for_cleaning(
+    schema: CoreSchema, definitions: dict[str, CoreSchema], leaf_schema_ids: Container[int] | None = None
+) -> tuple[dict[str, DefinitionReferenceSchema | None], list[CoreSchema]] | None:
+    """
+    Private helper used by `pydantic._internal._schema_gather` (Rust port of its schema traversal).
+
+    Definitions whose `id()` is in `leaf_schema_ids` are not traversed.
+    Returns a `(collected_references, deferred_discriminator_schemas)` tuple, or `None` if the
+    Python implementation should be used instead (e.g. missing definition, unexpected schema structure).
+    """
+
+def _inline_definitions(
+    definitions: dict[str, CoreSchema],
+    collected_references: dict[str, DefinitionReferenceSchema | None],
+    deferred_discriminator_schemas: list[CoreSchema],
+) -> list[CoreSchema] | None:
+    """
+    Private helper used by `pydantic._internal._generate_schema` (Rust port of the common case of the
+    definitions inlining step of schema cleaning, given a `_gather_schemas_for_cleaning()` result).
+
+    Inlinable `'definition-ref'` schemas are replaced in place by their definition, and the definitions
+    to keep are returned. Returns `None` (without mutating anything) if the Python implementation should
+    be used instead (deferred discriminators, definitions being `'definition-ref'` schemas themselves, ...).
+    """
+
+def _copy_schema(value: Any) -> Any:
+    """
+    Private helper used by `pydantic._internal._generate_schema` (Rust implementation of its `_copy_schema()`):
+    deep copy of a core schema made of dicts, lists and tuples, sharing every other (immutable) value.
+    """
+
+def _dict_not_none(**kwargs: Any) -> Any:
+    """
+    Private helper used by `pydantic_core.core_schema`: `{k: v for k, v in kwargs.items() if v is not None}`,
+    reading the keyword arguments directly from the call. Only available on CPython.
+    """
+
+def _model_class_getattr(cls: type[Any], name: str, default: Any, /) -> Any:
+    """
+    Private helper used by `pydantic._internal._fields`: the equivalent of `getattr(cls, name, default)`
+    for classes whose metaclass is Pydantic's `ModelMetaclass`, cheaper for missing attributes.
+    Only available on CPython.
+    """
+
+def _model_class_hasattr(cls: type[Any], name: str, /) -> bool:
+    """
+    Private helper used by `pydantic._internal._fields`: the equivalent of `hasattr(cls, name)`
+    for classes whose metaclass is Pydantic's `ModelMetaclass`, cheaper for missing attributes.
+    Only available on CPython.
+    """
+
+def _type_own_dict_get(cls: type[Any], name: str, default: Any, /) -> Any:
+    """
+    Private helper used by `pydantic._internal`: the equivalent of `cls.__dict__.get(name, default)`,
+    cheaper for classes with the standard `__dict__` attribute. Only available on CPython.
+    """
+
+def _type_own_namespace_instances(
+    cls: type[Any], class_or_tuple: Any, skipped_types: set[type[Any]] | frozenset[type[Any]], /
+) -> list[tuple[str, Any]]:
+    """
+    Private helper used by `pydantic._internal`: the equivalent of
+    `[(k, v) for k, v in vars(cls).items() if type(v) not in skipped_types and isinstance(v, class_or_tuple)]`.
+    Only available on CPython.
+    """
+
+def _type_lookup(cls: type[Any], name: str, default: Any, /) -> Any:
+    """
+    Private helper used by `pydantic._internal`: the object `name` is bound to in the namespace of the
+    first class of the MRO of `cls` having it (what the interpreter looks up before invoking any descriptor),
+    or `default`. Only available on CPython.
+    """
+
+def _copy_slots_object(obj: _T, /) -> _T:
+    """
+    Private helper used by `pydantic.fields`: a shallow copy of an instance of a class only made of `__slots__`,
+    i.e. a new instance (`__init__()` not called) with every member set to the same object (an `AttributeError`
+    is raised for an unset one). Only available on CPython.
+    """
+
+def _install_model_metaclass_getattro(metaclass: type[type], /) -> None:
+    """
+    Private helper used by `pydantic._internal._model_construction`: implement the class attributes access
+    of Pydantic's `ModelMetaclass` (`type.__getattribute__()`, and for missing attributes the private
+    attributes fallback of its Python `__getattr__()`) as the C-level slot of that exact type object
+    (metaclasses deriving from it are unaffected). Only available on CPython.
+    """
+
+class _ModelNamespaceDict(dict[str, Any]):
+    """
+    Private helper used by `pydantic._internal._model_construction`: the class namespace returned by
+    `ModelMetaclass.__prepare__()`, a `dict` subclass whose (native) `__setitem__()` warns when a name
+    overrides an existing Pydantic decorator. Only available on CPython.
+    """

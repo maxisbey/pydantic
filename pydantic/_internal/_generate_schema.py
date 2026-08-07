@@ -12,31 +12,29 @@ import re
 import sys
 import typing
 import warnings
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Mapping
 from copy import copy
 from decimal import Decimal
 from enum import Enum
 from fractions import Fraction
 from functools import partial
 from inspect import Parameter, _ParameterKind
-from ipaddress import IPv4Address, IPv4Interface, IPv4Network, IPv6Address, IPv6Interface, IPv6Network
 from itertools import chain
 from operator import attrgetter
-from types import EllipsisType, FunctionType, GenericAlias, LambdaType, MethodType, NoneType
+from types import EllipsisType, FunctionType, GenericAlias, LambdaType, MethodType, NoneType, UnionType
 from typing import (
     TYPE_CHECKING,
     Any,
     ClassVar,
     ForwardRef,
+    Generic,
     Literal,
     TypeAlias,
+    TypeGuard,
     TypeVar,
-    cast,
     overload,
 )
 from uuid import UUID
-from zoneinfo import ZoneInfo
 
 import typing_extensions
 from pydantic_core import (
@@ -79,8 +77,9 @@ from ..warnings import (
     UnsupportedFieldAttributeWarning,
 )
 from . import _decorators, _discriminated_union, _known_annotated_metadata, _repr, _typing_extra
+from ._class_namespace import type_lookup, type_own_dict_get
 from ._config import ConfigWrapper, ConfigWrapperStack
-from ._core_metadata import CoreMetadata, update_core_metadata
+from ._core_metadata import update_core_metadata
 from ._core_utils import (
     get_ref,
     get_type_ref,
@@ -103,6 +102,7 @@ from ._decorators import (
 from ._docs_extraction import extract_docstrings_from_cls
 from ._fields import (
     collect_dataclass_fields,
+    hasattr_on_model_class,
     rebuild_dataclass_fields,
     rebuild_model_fields,
     takes_validated_data_argument,
@@ -113,7 +113,7 @@ from ._generics import get_standard_typevars_map, replace_types
 from ._import_utils import import_cached_base_model, import_cached_field_info
 from ._mock_val_ser import MockCoreSchema
 from ._namespace_utils import NamespacesTuple, NsResolver
-from ._schema_gather import MissingDefinitionError, gather_schemas_for_cleaning
+from ._schema_gather import MissingDefinitionError, _inline_definitions, gather_schemas_for_cleaning
 from ._schema_generation_shared import CallbackGetCoreSchemaHandler
 from ._utils import lenient_issubclass, smart_deepcopy
 
@@ -121,13 +121,14 @@ if TYPE_CHECKING:
     from ..fields import ComputedFieldInfo, FieldInfo
     from ..main import BaseModel
     from ..types import Discriminator
-    from ._dataclasses import StandardDataclass
+    from ._dataclasses import PydanticDataclass, StandardDataclass
     from ._schema_generation_shared import GetJsonSchemaFunction
 
 _SUPPORTS_TYPEDDICT = sys.version_info >= (3, 12)
 
 FieldDecoratorInfo: TypeAlias = ValidatorDecoratorInfo | FieldValidatorDecoratorInfo | FieldSerializerDecoratorInfo
 FieldDecoratorInfoType = TypeVar('FieldDecoratorInfoType', bound=FieldDecoratorInfo)
+_StackT = TypeVar('_StackT')
 AnyFieldDecorator = (
     Decorator[ValidatorDecoratorInfo] | Decorator[FieldValidatorDecoratorInfo] | Decorator[FieldSerializerDecoratorInfo]
 )
@@ -137,6 +138,171 @@ GetCoreSchemaFunction: TypeAlias = Callable[[Any, ModifyCoreSchemaWrapHandler], 
 ParametersCallback: TypeAlias = Callable[[int, str, Any], Literal['skip'] | None]
 
 TUPLE_TYPES: list[type] = [typing.Tuple, tuple]  # noqa: UP006
+
+
+# "Pure" annotations are type expressions exclusively made of the leaf types below and of unions,
+# `Literal` forms (of primitive values) and builtin generic containers of pure annotations. The core
+# schema generated for a pure annotation only ever depends on the annotation itself: the leaf types
+# are immutable C types (or typing special forms) which can't carry `__get_pydantic_core_schema__`
+# and alike hooks, no configuration value is involved (at the exception of the deprecated
+# `json_encoders`, which is checked for separately) and no context either (namespaces -- no forward
+# annotations can be present, definitions, typevars map). Such schemas are cached process-wide by
+# `GenerateSchema`, keyed by `_pure_type_key()`.
+# Note: membership is checked by identity (hence the dicts keyed by `id()`; the objects are kept alive
+# by the tuples), so that no user-defined type with a custom `__eq__()`/`__hash__()` can be considered pure.
+_PURE_LEAF_TYPES: tuple[Any, ...] = (
+    str,
+    bytes,
+    int,
+    float,
+    bool,
+    complex,
+    object,
+    None,
+    NoneType,
+    Any,
+    typing_extensions.Any,
+    datetime.date,
+    datetime.datetime,
+    datetime.time,
+    datetime.timedelta,
+    Decimal,
+    list,
+    set,
+    frozenset,
+    dict,
+    tuple,
+)
+_PURE_LEAF_TYPE_IDS: dict[int, Any] = {id(tp): tp for tp in _PURE_LEAF_TYPES}
+_PURE_CONTAINER_ORIGINS: tuple[Any, ...] = (list, set, frozenset, dict, tuple)
+_PURE_CONTAINER_ORIGIN_IDS: dict[int, Any] = {id(tp): tp for tp in _PURE_CONTAINER_ORIGINS}
+_PURE_LITERAL_VALUE_TYPE_IDS: dict[int, Any] = {id(tp): tp for tp in (str, bytes, int, bool, NoneType)}
+
+_NOT_PURE = object()
+"""Sentinel value returned by `_pure_type_key()` for non pure annotations (`None` can't be used as it is pure)."""
+
+_HOOKLESS_GENERIC_ORIGIN_IDS: dict[int, Any] = {id(tp): tp for tp in (*_PURE_CONTAINER_ORIGINS, type)}
+"""Builtin (immutable) classes commonly used as generic alias origins (`list[int]`, `type[int]`), that can't have
+`__get_pydantic_core_schema__` and alike attributes.
+"""
+
+_UNION_TYPE_ORIGIN: Any = get_origin(int | str)
+"""The result of `get_origin()` for any `X | Y` union (instances of `types.UnionType`)."""
+
+_GENERIC_ALIAS_IS_TYPE = isinstance(list[int], type)
+"""On Python 3.10, `isinstance(<types.GenericAlias instance>, type)` is `True`."""
+
+_STOCK_UNION_LITERAL_ALIAS_TYPE_IDS: dict[int, type[Any]] = {
+    id(tp): tp
+    # (`_UnionGenericAlias` is deprecated in 3.14, where `Union[X, Y]` is the same as `X | Y`; not to be even looked up)
+    for name in (*(('_UnionGenericAlias',) if sys.version_info < (3, 14) else ()), '_LiteralGenericAlias')
+    if (tp := typing.__dict__.get(name)) is not None and any(base is typing._GenericAlias for base in tp.__mro__)  # pyright: ignore[reportAttributeAccessIssue]
+}
+"""The (private, by id) `typing._GenericAlias` subclasses of the `Union[...]`/`Optional[...]` (before Python 3.14) and
+`Literal[...]` constructs: for an object whose class is *exactly* one of these, `get_origin()` and `get_args()` return
+its `__origin__` and `__args__` attributes (this is way cheaper than calling these functions).
+"""
+
+
+def _pure_type_key(tp: Any, /) -> Any:
+    """Return a (hashable) cache key if `tp` is a pure annotation (see above), or `_NOT_PURE`.
+
+    The annotation can't be used directly as a key, as unions and `Literal` forms compare equal
+    irrespective of the order of the members, but core schemas depend on the order. Keys are
+    the leaf type for leaf types, or else nested tuples mirroring the type expression.
+    """
+    if id(tp) in _PURE_LEAF_TYPE_IDS:
+        return tp
+    tp_type = type(tp)
+    # Note: the `__origin__` and `__args__` attributes are accessed directly for the `X | Y` and builtin generic
+    # constructs (most common ones), as the `get_origin()` and `get_args()` functions are relatively expensive.
+    if tp_type is UnionType:
+        key: list[Any] = ['union']
+        args = tp.__args__
+    else:
+        if tp_type is GenericAlias or id(tp_type) in _STOCK_UNION_LITERAL_ALIAS_TYPE_IDS:
+            origin = tp.__origin__
+            args = tp.__args__
+        elif isinstance(tp, type) or (origin := get_origin(tp)) is None:
+            # A class (`get_origin()` avoided as an optimization), or anything else not being a generic alias:
+            return _NOT_PURE
+        else:
+            args = get_args(tp)
+        if not args:
+            # Bare (deprecated) `typing` aliases (e.g. `typing.List`) and special cases such as `tuple[()]`:
+            return _NOT_PURE
+        if id(origin) in _PURE_CONTAINER_ORIGIN_IDS:
+            key = [origin]
+        elif is_union_origin(origin):
+            key = ['union']
+        elif typing_objects.is_literal(origin):
+            key = ['literal']
+            for arg in args:
+                arg_type = type(arg)
+                if id(arg_type) not in _PURE_LITERAL_VALUE_TYPE_IDS:
+                    return _NOT_PURE
+                # The type of the value is part of the key to differentiate e.g. `1` and `True`:
+                key.append((arg_type, arg))
+            return tuple(key)
+        else:
+            return _NOT_PURE
+
+    for arg in args:
+        if id(arg) in _PURE_LEAF_TYPE_IDS or arg is Ellipsis:  # (`Ellipsis` for `tuple[<type>, ...]`)
+            key.append(arg)
+            continue
+        arg_key = _pure_type_key(arg)
+        if arg_key is _NOT_PURE:
+            return _NOT_PURE
+        key.append(arg_key)
+    return tuple(key)
+
+
+_CONTAINER_TYPES: tuple[type[Any], ...] = (dict, list, tuple)
+
+
+def _copy_schema(value: Any) -> Any:
+    """Deep copy a core schema generated from a pure annotation (way faster than `deepcopy()`).
+
+    Such core schemas only contain dicts, lists, tuples and immutable leaf values.
+    """
+    if type(value) is dict:
+        if len(value) == 1:
+            # Leaf schemas (e.g. `{'type': 'str'}`) are common; values of `'type'` are strings:
+            return value.copy() if 'type' in value else {k: _copy_schema(v) for k, v in value.items()}
+        return {k: _copy_schema(v) if type(v) in _CONTAINER_TYPES else v for k, v in value.items()}
+    elif type(value) is list:
+        return [_copy_schema(v) if type(v) in _CONTAINER_TYPES else v for v in value]
+    elif type(value) is tuple:
+        return tuple([_copy_schema(v) if type(v) in _CONTAINER_TYPES else v for v in value])
+    else:
+        return value
+
+
+try:
+    # Rust implementation of the above:
+    from pydantic_core._pydantic_core import _copy_schema  # noqa: F811  # pyright: ignore[reportAssignmentType]
+except ImportError:  # pragma: no cover
+    pass
+
+
+_PURE_SCHEMA_CACHE_MAX_SIZE = 1000
+"""The pure schema cache is cleared when reaching this size (this could happen with dynamically created `Literal` types)."""
+
+_pure_schema_cache: dict[Any, CoreSchema] = {}
+"""The cache of core schemas for pure annotations.
+
+Values must never be used directly (as core schemas may be mutated), and copied with `_copy_schema()` instead.
+"""
+
+
+def _cache_pure_schema(key: Any, schema: CoreSchema) -> None:
+    if len(_pure_schema_cache) >= _PURE_SCHEMA_CACHE_MAX_SIZE:
+        # Cleared as a whole (atomic operation, no locking required):
+        _pure_schema_cache.clear()
+    # A copy is stored, as `schema` is going to be handed out to the caller:
+    _pure_schema_cache[key] = _copy_schema(schema)
+
 
 # Note: This does not play very well with type checkers. For example,
 # `a: LambdaType = lambda x: x` will raise a type error by Pyright.
@@ -256,13 +422,16 @@ def apply_each_item_validators(
 def _extract_json_schema_info_from_field_info(
     info: FieldInfo | ComputedFieldInfo,
 ) -> tuple[JsonDict | None, JsonDict | JsonSchemaExtraCallable | None]:
-    json_schema_updates = {
-        'title': info.title,
-        'description': info.description,
-        'deprecated': bool(info.deprecated) or info.deprecated == '' or None,
-        'examples': to_jsonable_python(info.examples),
-    }
-    json_schema_updates = {k: v for k, v in json_schema_updates.items() if v is not None}
+    json_schema_updates: JsonDict = {}
+    if (title := info.title) is not None:
+        json_schema_updates['title'] = title
+    if (description := info.description) is not None:
+        json_schema_updates['description'] = description
+    deprecated = info.deprecated
+    if deprecated or deprecated == '':
+        json_schema_updates['deprecated'] = True
+    if (examples := info.examples) is not None and (examples := to_jsonable_python(examples)) is not None:
+        json_schema_updates['examples'] = examples
     return (json_schema_updates or None, info.json_schema_extra)
 
 
@@ -312,6 +481,16 @@ GENERATE_SCHEMA_ERRORS = (
 """Errors raised during core schema generation. This does *not* include `InvalidSchemaError`, which is raised during schema cleaning."""
 
 
+def _is_pydantic_dataclass(cls: type[Any], /) -> TypeGuard[type[PydanticDataclass]]:
+    """Same as `pydantic.dataclasses.is_pydantic_dataclass()`, but doesn't require the `pydantic.dataclasses`
+    module to be imported (generating a schema for stdlib dataclasses doesn't need it).
+    """
+    try:
+        return '__is_pydantic_dataclass__' in cls.__dict__ and dataclasses.is_dataclass(cls)
+    except AttributeError:
+        return False
+
+
 class InvalidSchemaError(Exception):
     """The core schema is invalid."""
 
@@ -326,6 +505,8 @@ class GenerateSchema:
         'field_name_stack',
         'model_type_stack',
         'defs',
+        '_model_being_completed',
+        '_model_being_completed_core_config',
     )
 
     def __init__(
@@ -333,14 +514,23 @@ class GenerateSchema:
         config_wrapper: ConfigWrapper,
         ns_resolver: NsResolver | None = None,
         typevars_map: Mapping[TypeVar, Any] | None = None,
+        *,
+        _model_being_completed: type[Any] | None = None,
     ) -> None:
+        if _std_model_metaclass is None:
+            _init_base_model_hooks()
         # we need a stack for recursing into nested models
         self._config_wrapper_stack = ConfigWrapperStack(config_wrapper)
         self._ns_resolver = ns_resolver or NsResolver()
         self._typevars_map = typevars_map
-        self.field_name_stack = _FieldNameStack()
-        self.model_type_stack = _ModelTypeStack()
+        self.field_name_stack: _Stack[str] = _Stack()
+        self.model_type_stack: _Stack[type] = _Stack()
         self.defs = _Definitions()
+        # The model class this instance was created for by `complete_model_class()`, if any. Its fields
+        # are known to be complete, and the `(config_dict, core_config)` computed while generating its
+        # schema is kept so that it isn't computed a second time for the schema validator and serializer:
+        self._model_being_completed = _model_being_completed
+        self._model_being_completed_core_config: tuple[Any, core_schema.CoreConfig] | None = None
 
     # The handler lambdas take the `GenerateSchema` instance as their first argument, so that
     # the dicts can be built once at class creation time and shared by all instances:
@@ -385,12 +575,6 @@ class GenerateSchema:
         collections.Counter: lambda self, obj: self._mapping_schema(obj, Any, int),
         collections.abc.Callable: lambda self, obj: core_schema.callable_schema(),
         collections.abc.Hashable: lambda self, obj: self._hashable_schema(),
-        IPv4Address: lambda self, obj: self._ip_schema(obj),
-        IPv4Interface: lambda self, obj: self._ip_schema(obj),
-        IPv4Network: lambda self, obj: self._ip_schema(obj),
-        IPv6Address: lambda self, obj: self._ip_schema(obj),
-        IPv6Interface: lambda self, obj: self._ip_schema(obj),
-        IPv6Network: lambda self, obj: self._ip_schema(obj),
         os.PathLike: lambda self, obj: self._path_schema(obj, Any),
         pathlib.Path: lambda self, obj: self._path_schema(obj, Any),
         pathlib.PurePath: lambda self, obj: self._path_schema(obj, Any),
@@ -399,7 +583,26 @@ class GenerateSchema:
         pathlib.PurePosixPath: lambda self, obj: self._path_schema(obj, Any),
         pathlib.PureWindowsPath: lambda self, obj: self._path_schema(obj, Any),
         re.Pattern: lambda self, obj: self._pattern_schema(obj),
-        ZoneInfo: lambda self, obj: self._zoneinfo_schema(),
+    }
+
+    # Same as `_handlers`, for standard library types living in modules that are relatively expensive
+    # to import (and as such not imported upfront by Pydantic), keyed by module and qualified name.
+    # A type is only looked up in here if its module is present in `sys.modules` (necessarily the
+    # case if the type is being used) and matched by identity, consistently with `_handlers`:
+    _lazily_imported_handlers: ClassVar[
+        dict[str, dict[str, Callable[[GenerateSchema, Any], core_schema.CoreSchema]]]
+    ] = {
+        'ipaddress': {
+            'IPv4Address': lambda self, obj: self._ip_schema(obj),
+            'IPv4Interface': lambda self, obj: self._ip_schema(obj),
+            'IPv4Network': lambda self, obj: self._ip_schema(obj),
+            'IPv6Address': lambda self, obj: self._ip_schema(obj),
+            'IPv6Interface': lambda self, obj: self._ip_schema(obj),
+            'IPv6Network': lambda self, obj: self._ip_schema(obj),
+        },
+        'zoneinfo': {
+            'ZoneInfo': lambda self, obj: self._zoneinfo_schema(),
+        },
     }
 
     _generic_handlers: ClassVar[dict[Any, Callable[[GenerateSchema, Any], core_schema.CoreSchema]]] = {
@@ -553,6 +756,8 @@ class GenerateSchema:
             )
 
     def _ip_schema(self, tp: Any) -> CoreSchema:
+        from ipaddress import IPv4Address, IPv4Interface, IPv4Network, IPv6Address, IPv6Interface, IPv6Network
+
         from ._validators import IP_VALIDATOR_LOOKUP, IpType
 
         ip_type_json_schema_format: dict[type[IpType], str] = {
@@ -760,8 +965,13 @@ class GenerateSchema:
         return self.defs.finalize_schema(schema)
 
     def _add_js_function(self, metadata_schema: CoreSchema, js_function: Callable[..., Any]) -> None:
-        metadata = metadata_schema.get('metadata', {})
-        pydantic_js_functions = metadata.setdefault('pydantic_js_functions', [])
+        metadata: dict[str, Any] | None = metadata_schema.get('metadata')
+        if metadata is None:
+            metadata = {}
+        if 'pydantic_js_functions' in metadata:
+            pydantic_js_functions = metadata['pydantic_js_functions']
+        else:
+            pydantic_js_functions = metadata['pydantic_js_functions'] = []
         # because of how we generate core schemas for nested generic models
         # we can end up adding `BaseModel.__get_pydantic_json_schema__` multiple times
         # this check may fail to catch duplicates if the function is a `functools.partial`
@@ -769,6 +979,36 @@ class GenerateSchema:
         if js_function not in pydantic_js_functions:
             pydantic_js_functions.append(js_function)
         metadata_schema['metadata'] = metadata
+
+    def _standard_js_function_attached(self, cls: type[Any], schema: CoreSchema) -> bool:
+        """For a model class *with the standard metaclass* (i.e. the standard class attributes access), whether
+        attaching its `__get_pydantic_json_schema__()` method to (the original schema of) its schema would be a
+        no-op, as cheaply determined for the most common case: the class doesn't override the `BaseModel` method
+        (nor defines `__modify_schema__`) and its complete core schema -- being referenced again -- already has
+        this very method in its metadata (`_extract_get_pydantic_json_schema()` would bind and return this method,
+        not to be added by `_add_js_function()` as an equal one is present).
+        """
+        if schema['type'] == 'definition-ref':
+            metadata_schema = self.defs._definitions.get(schema['schema_ref'])  # pyright: ignore[reportTypedDictNotRequiredAccess]
+            if metadata_schema is None:
+                return False
+        elif schema['type'] == 'definitions':
+            metadata_schema = schema['schema']  # pyright: ignore[reportTypedDictNotRequiredAccess]
+        else:
+            metadata_schema = schema
+        if (metadata := metadata_schema.get('metadata')) is None or not (
+            js_functions := metadata.get('pydantic_js_functions')
+        ):
+            return False
+        if (
+            type_lookup(cls, '__get_pydantic_json_schema__', None) is not _std_js_classmethod
+            or type_lookup(cls, '__modify_schema__', None) is not None
+        ):
+            return False
+        for existing in js_functions:
+            if type(existing) is MethodType and existing.__self__ is cls and existing.__func__ is _std_js_func:
+                return True
+        return False
 
     def generate_schema(
         self,
@@ -799,40 +1039,44 @@ class GenerateSchema:
         if schema is None:
             schema = self._generate_schema_inner(obj)
 
-        metadata_js_function = _extract_get_pydantic_json_schema(obj)
-        if metadata_js_function is not None:
-            metadata_schema = resolve_original_schema(schema, self.defs)
-            if metadata_schema:
-                self._add_js_function(metadata_schema, metadata_js_function)
+        if type(obj) is not _std_model_metaclass or not self._standard_js_function_attached(obj, schema):
+            metadata_js_function = _extract_get_pydantic_json_schema(obj)
+            if metadata_js_function is not None:
+                metadata_schema = resolve_original_schema(schema, self.defs)
+                if metadata_schema:
+                    self._add_js_function(metadata_schema, metadata_js_function)
 
-        schema = _add_custom_serialization_from_json_encoders(self._config_wrapper.json_encoders, obj, schema)
-
+        if json_encoders := self._config_wrapper_stack.json_encoders:
+            return _add_custom_serialization_from_json_encoders(json_encoders, obj, schema)
         return schema
 
     def _model_schema(self, cls: type[BaseModel]) -> core_schema.CoreSchema:
         """Generate schema for a Pydantic model."""
+        # If the class already has a usable core schema, embed it. This is checked *before* entering
+        # `get_schema_or_ref()`: `unpack_complete_schema()` performs the same already-seen/already-defined
+        # short-circuit, using the reference stored in the schema instead of recomputing `get_type_ref()`.
+        schema = type_own_dict_get(cls, '__pydantic_core_schema__', None)
+        # (The `schema_type is dict` check is an optimization, as `MockCoreSchema` is an ABC (slow instance check)):
+        schema_type = type(schema)
+        if schema is not None and (schema_type is dict or not isinstance(schema, MockCoreSchema)):
+            return self.defs.unpack_complete_schema(schema, cls, finalized=cls.__pydantic_complete__)
+
         BaseModel_ = import_cached_base_model()
 
         with self.defs.get_schema_or_ref(cls) as (model_ref, maybe_schema):
             if maybe_schema is not None:
                 return maybe_schema
 
-            schema = cls.__dict__.get('__pydantic_core_schema__')
-            if schema is not None and not isinstance(schema, MockCoreSchema):
-                if schema['type'] == 'definitions':
-                    schema = self.defs.unpack_definitions(schema)
-                ref = get_ref(schema)
-                if ref:
-                    return self.defs.create_definition_reference_schema(schema)
-                else:
-                    return schema
-
-            config_wrapper = ConfigWrapper(cls.model_config, check=False)
+            config_wrapper = ConfigWrapper._for_dict(cls.model_config)
 
             with self._config_wrapper_stack.push(config_wrapper), self._ns_resolver.push(cls):
                 core_config = self._config_wrapper.core_config(title=cls.__name__)
+                if model_being_completed := cls is self._model_being_completed:
+                    # (a snapshot: the object embedded in the schema below may be mutated by an overridden
+                    # `__get_pydantic_core_schema__()`, which must only affect the schema)
+                    self._model_being_completed_core_config = (config_wrapper.config_dict, core_config.copy())
 
-                if cls.__pydantic_fields_complete__ or cls is BaseModel_:
+                if model_being_completed or cls.__pydantic_fields_complete__ or cls is BaseModel_:
                     fields = getattr(cls, '__pydantic_fields__', {})
                     extra_info = getattr(cls, '__pydantic_extra_info__', None)
                 else:
@@ -862,17 +1106,19 @@ class GenerateSchema:
                         raise PydanticUndefinedAnnotation.from_name_error(e) from e
 
                 decorators = cls.__pydantic_decorators__
-                computed_fields = decorators.computed_fields
-                check_decorator_fields_exist(
-                    chain(
-                        decorators.field_validators.values(),
-                        decorators.field_serializers.values(),
-                        decorators.validators.values(),
-                    ),
-                    {*fields.keys(), *computed_fields.keys()},
-                )
+                # (the private `DecoratorInfos` slots are `None` for empty categories, see `_lazy_dict_slot()`)
+                computed_fields = decorators._computed_fields
+                if decorators._field_validators or decorators._field_serializers or decorators._validators:
+                    check_decorator_fields_exist(
+                        chain(
+                            (decorators._field_validators or {}).values(),
+                            (decorators._field_serializers or {}).values(),
+                            (decorators._validators or {}).values(),
+                        ),
+                        {*fields.keys(), *(computed_fields or {}).keys()},
+                    )
 
-                model_validators = decorators.model_validators.values()
+                model_validators = decorators._model_validators.values() if decorators._model_validators else ()
 
                 extras_schema = None
                 extras_keys_schema = None
@@ -893,7 +1139,10 @@ class GenerateSchema:
                     if not typing_objects.is_any(extra_items_type):
                         extras_schema = self.generate_schema(extra_items_type)
 
-                generic_origin: type[BaseModel] | None = getattr(cls, '__pydantic_generic_metadata__', {}).get('origin')
+                generic_metadata = getattr(cls, '__pydantic_generic_metadata__', None)
+                generic_origin: type[BaseModel] | None = (
+                    generic_metadata.get('origin') if generic_metadata is not None else None
+                )
 
                 if cls.__pydantic_root_model__:
                     inner_schema, metadata = self._common_field_schema('root', fields['root'], decorators)
@@ -925,13 +1174,20 @@ class GenerateSchema:
                         computed_fields=[
                             self._computed_field_schema(d, decorators.field_serializers)
                             for d in computed_fields.values()
-                        ],
+                        ]
+                        if computed_fields
+                        else [],
                         extras_schema=extras_schema,
                         extras_keys_schema=extras_keys_schema,
                         model_name=cls.__name__,
                     )
-                    inner_schema = apply_validators(fields_schema, decorators.root_validators.values())
-                    inner_schema = apply_model_validators(inner_schema, model_validators, 'inner')
+                    if root_validators := decorators._root_validators:
+                        fields_schema = apply_validators(fields_schema, root_validators.values())
+                    if model_validators:
+                        inner_schema = apply_model_validators(fields_schema, model_validators, 'inner')
+                    else:
+                        # (what the call comes down to without any model validator, `fields_schema` having no reference)
+                        inner_schema = fields_schema
 
                     model_schema = core_schema.model_schema(
                         cls,
@@ -944,8 +1200,18 @@ class GenerateSchema:
                         ref=model_ref,
                     )
 
-                schema = self._apply_model_serializers(model_schema, decorators.model_serializers.values())
-                schema = apply_model_validators(schema, model_validators, 'outer')
+                model_serializers = decorators._model_serializers
+                if model_serializers or model_validators:
+                    schema = self._apply_model_serializers(
+                        model_schema, model_serializers.values() if model_serializers else ()
+                    )
+                    schema = apply_model_validators(schema, model_validators, 'outer')
+                else:
+                    # What the two calls above come down to without any model serializer and validator (this is
+                    # the case for most models): the reference ends up as the last key of the schema.
+                    schema = model_schema
+                    if ref := schema.pop('ref', None):  # pyright: ignore[reportCallIssue, reportArgumentType]
+                        schema['ref'] = ref
                 return self.defs.create_definition_reference_schema(schema)
 
     def _resolve_self_type(self, obj: Any) -> Any:
@@ -955,21 +1221,35 @@ class GenerateSchema:
         return obj
 
     def _generate_schema_from_get_schema_method(self, obj: Any, source: Any) -> core_schema.CoreSchema | None:
-        BaseModel_ = import_cached_base_model()
-
+        obj_type = type(obj)
+        if obj_type is UnionType or (obj_type is GenericAlias and id(obj.__origin__) in _HOOKLESS_GENERIC_ORIGIN_IDS):
+            # Optimization for the (common) `X | Y` and e.g. `list[X]` forms: instances of `types.UnionType` don't have
+            # attributes of their own, and `types.GenericAlias` instances proxy the attribute accesses below to their
+            # origin, which is a builtin class that can't have them either:
+            return None
+        if (
+            obj_type is _std_model_metaclass
+            and type_lookup(obj, '__get_pydantic_core_schema__', None) is _std_core_schema_classmethod
+        ):
+            # Optimization for the (common) Pydantic models with the standard metaclass (i.e. the standard class
+            # attribute access) not overriding `BaseModel.__get_pydantic_core_schema__`: this is what would be
+            # bound and returned by the `getattr()` call below (`get_schema` wrapping the very function checked
+            # below), for nothing.
+            return None
         get_schema = getattr(obj, '__get_pydantic_core_schema__', None)
-        is_base_model_get_schema = (
-            getattr(get_schema, '__func__', None) is BaseModel_.__get_pydantic_core_schema__.__func__  # pyright: ignore[reportFunctionMemberAccess]
-        )
+        if get_schema is None:
+            if (validators := getattr(obj, '__get_validators__', None)) is not None:
+                return self._generate_schema_from_get_validators(obj, validators)
+            return None
 
         if (
-            get_schema is not None
             # BaseModel.__get_pydantic_core_schema__ is defined for backwards compatibility,
             # to allow existing code to call `super().__get_pydantic_core_schema__` in Pydantic
             # model that overrides `__get_pydantic_core_schema__`. However, it raises a deprecation
             # warning stating that the method will be removed, and during the core schema gen we actually
-            # don't call the method:
-            and not is_base_model_get_schema
+            # don't call the method (as currently set on the class: it may have been replaced):
+            getattr(get_schema, '__func__', None)
+            is not (_base_model_class or _get_base_model_class()).__get_pydantic_core_schema__.__func__
         ):
             # Some referenceable types might have a `__get_pydantic_core_schema__` method
             # defined on it by users (e.g. on a dataclass). This generally doesn't play well
@@ -998,20 +1278,20 @@ class GenerateSchema:
             # safety measure (because these are inlined in place -- i.e. mutated directly)
             return schema
 
-        if get_schema is None and (validators := getattr(obj, '__get_validators__', None)) is not None:
-            from pydantic.v1 import BaseModel as BaseModelV1
+    def _generate_schema_from_get_validators(self, obj: Any, validators: Callable[[], Any]) -> core_schema.CoreSchema:
+        from pydantic.v1 import BaseModel as BaseModelV1
 
-            if issubclass(obj, BaseModelV1):
-                warnings.warn(
-                    f'Mixing V1 models and V2 models (or constructs, like `TypeAdapter`) is not supported. Please upgrade `{obj.__name__}` to V2.',
-                    UserWarning,
-                )
-            else:
-                warnings.warn(
-                    '`__get_validators__` is deprecated and will be removed, use `__get_pydantic_core_schema__` instead.',
-                    PydanticDeprecatedSince20,
-                )
-            return core_schema.chain_schema([core_schema.with_info_plain_validator_function(v) for v in validators()])
+        if issubclass(obj, BaseModelV1):
+            warnings.warn(
+                f'Mixing V1 models and V2 models (or constructs, like `TypeAdapter`) is not supported. Please upgrade `{obj.__name__}` to V2.',
+                UserWarning,
+            )
+        else:
+            warnings.warn(
+                '`__get_validators__` is deprecated and will be removed, use `__get_pydantic_core_schema__` instead.',
+                PydanticDeprecatedSince20,
+            )
+        return core_schema.chain_schema([core_schema.with_info_plain_validator_function(v) for v in validators()])
 
     def _resolve_forward_ref(self, obj: Any) -> Any:
         # we assume that types_namespace has the target of forward references in its scope,
@@ -1042,15 +1322,34 @@ class GenerateSchema:
     def _get_args_resolving_forward_refs(self, obj: Any) -> tuple[Any, ...] | None: ...
 
     def _get_args_resolving_forward_refs(self, obj: Any, required: bool = False) -> tuple[Any, ...] | None:
-        args = get_args(obj)
+        obj_type = type(obj)
+        if obj_type is UnionType or (obj_type is GenericAlias and id(obj.__origin__) in _HOOKLESS_GENERIC_ORIGIN_IDS):
+            # `get_args()` is relatively slow, this is what it returns for these (common) objects:
+            args = obj.__args__
+        else:
+            args = get_args(obj)
         if args:
             if isinstance(obj, GenericAlias):
                 # PEP 585 generic aliases don't convert args to ForwardRefs, unlike `typing.List/Dict` etc.
                 # This was fixed in https://github.com/python/cpython/pull/30900 (Python 3.11).
                 # TODO: this shouldn't be necessary (probably even this `_get_args_resolving_forward_refs()` function)
                 # once we drop support for Python 3.10 *or* if we implement our own `typing._eval_type()` implementation.
-                args = (ForwardRef(a) if isinstance(a, str) else a for a in args)
-            args = tuple(self._resolve_forward_ref(a) if isinstance(a, ForwardRef) else a for a in args)
+                # Note: list comprehensions rather than generator expressions are used below, as the latter
+                # would make `self` a cell variable, allocated on every call of this method.
+                for a in args:
+                    if isinstance(a, (str, ForwardRef)):
+                        return tuple(
+                            [
+                                self._resolve_forward_ref(ForwardRef(a) if isinstance(a, str) else a)
+                                if isinstance(a, (str, ForwardRef))
+                                else a
+                                for a in args
+                            ]
+                        )
+                return args
+            for a in args:
+                if isinstance(a, ForwardRef):
+                    return tuple([self._resolve_forward_ref(a) if isinstance(a, ForwardRef) else a for a in args])
         elif required:  # pragma: no cover
             raise TypeError(f'Expected {obj} to have generic parameters but it had none')
         return args
@@ -1071,6 +1370,34 @@ class GenerateSchema:
         return args[0], args[1]
 
     def _generate_schema_inner(self, obj: Any) -> core_schema.CoreSchema:
+        if (
+            isinstance(obj, type)
+            and not (_GENERIC_ALIAS_IS_TYPE and isinstance(obj, GenericAlias))
+            and obj is not Generic
+        ):
+            # Fast path for classes (by far the most common case), avoiding the `get_origin()` call (only
+            # `Generic` has an origin -- itself) and other needless checks. On Python < 3.11, generic aliases
+            # such as `list[int]` pretend to be instances of `type`, and are excluded.
+            if issubclass(obj, _base_model_class or _get_base_model_class()):
+                # Equivalent to `with self.model_type_stack.push(obj):` (including *not* removing `obj` from
+                # the stack on exceptions), inlined as this is a really hot path:
+                model_type_stack = self.model_type_stack._stack
+                model_type_stack.append(obj)
+                schema = self._model_schema(obj)  # pyright: ignore[reportArgumentType]
+                model_type_stack.pop()
+                return schema
+            return self.match_type(obj, None)
+
+        obj_type = type(obj)
+        if obj_type is UnionType:
+            # Fast path for `X | Y` (strictly equivalent to going through the checks below):
+            return self._union_schema(obj)
+        if obj_type is GenericAlias and id(origin := obj.__origin__) in _HOOKLESS_GENERIC_ORIGIN_IDS:  # pyright: ignore[reportAttributeAccessIssue]
+            # Fast path for `list[X]`, `dict[X, Y]`, `type[X]` etc. This is strictly equivalent to going through
+            # the checks below and in `match_type()`/`_match_generic_type()`, as these builtin origins can't have
+            # a `__get_pydantic_core_schema__()` method and all have a generic handler:
+            return self._generic_handlers[origin](self, obj)
+
         if typing_objects.is_self(obj):
             obj = self._resolve_self_type(obj)
 
@@ -1098,8 +1425,8 @@ class GenerateSchema:
         BaseModel = import_cached_base_model()
 
         if lenient_issubclass(obj, BaseModel):
-            with self.model_type_stack.push(obj):
-                return self._model_schema(obj)
+            with self.model_type_stack.push(obj):  # pyright: ignore[reportArgumentType]
+                return self._model_schema(obj)  # pyright: ignore[reportArgumentType]
 
         if isinstance(obj, PydanticRecursiveRef):
             return core_schema.definition_reference_schema(schema_ref=obj.type_ref)
@@ -1140,6 +1467,14 @@ class GenerateSchema:
             else:
                 if handler is not None:
                     return handler(self, obj)
+
+            module_name = getattr(obj, '__module__', None)
+            if isinstance(module_name, str) and module_name in self._lazily_imported_handlers:
+                name = getattr(obj, '__qualname__', None)
+                if isinstance(name, str) and getattr(sys.modules.get(module_name), name, None) is obj:
+                    handler = self._lazily_imported_handlers[module_name].get(name)
+                    if handler is not None:
+                        return handler(self, obj)
 
             if typing_objects.is_typealiastype(obj):
                 return self._type_alias_type_schema(obj)
@@ -1232,15 +1567,21 @@ class GenerateSchema:
     ) -> core_schema.ModelField:
         """Prepare a ModelField to represent a model field."""
         schema, metadata = self._common_field_schema(name, field_info, decorators)
-        return core_schema.model_field(
-            schema,
-            serialization_exclude=field_info.exclude,
-            validation_alias=_convert_to_aliases(field_info.validation_alias),
-            serialization_alias=field_info.serialization_alias,
-            serialization_exclude_if=field_info.exclude_if,
-            frozen=field_info.frozen,
-            metadata=metadata,
-        )
+        # Equivalent to calling `core_schema.model_field()` (same keys, in the same order), inlined as this
+        # is a really hot path:
+        field_schema: dict[str, Any] = {'type': 'model-field', 'schema': schema}
+        if (validation_alias := field_info.validation_alias) is not None:
+            field_schema['validation_alias'] = _convert_to_aliases(validation_alias)
+        if (serialization_alias := field_info.serialization_alias) is not None:
+            field_schema['serialization_alias'] = serialization_alias
+        if (serialization_exclude := field_info.exclude) is not None:
+            field_schema['serialization_exclude'] = serialization_exclude
+        if (serialization_exclude_if := field_info.exclude_if) is not None:
+            field_schema['serialization_exclude_if'] = serialization_exclude_if
+        if (frozen := field_info.frozen) is not None:
+            field_schema['frozen'] = frozen
+        field_schema['metadata'] = metadata
+        return field_schema  # pyright: ignore[reportReturnType]
 
     def _generate_dc_field_schema(
         self,
@@ -1269,36 +1610,34 @@ class GenerateSchema:
     ) -> tuple[CoreSchema, dict[str, Any]]:
         source_type, annotations = field_info.annotation, field_info.metadata
 
-        def set_discriminator(schema: CoreSchema) -> CoreSchema:
-            schema = self._apply_discriminator_to_union(schema, field_info.discriminator)
-            return schema
-
         # Convert `@field_validator` decorators to `Before/After/Plain/WrapValidator` instances:
-        if decorators.field_validators:
-            validators_from_decorators = [
+        # (the private `DecoratorInfos` slots are `None` for empty categories, see `_lazy_dict_slot()`)
+        if field_validators := decorators._field_validators:
+            annotations = annotations + [
                 _mode_to_validator[decorator.info.mode]._from_decorator(decorator)
-                for decorator in filter_field_decorator_info_by_field(decorators.field_validators.values(), name)
+                for decorator in filter_field_decorator_info_by_field(field_validators.values(), name)
             ]
+
+        # Equivalent to `with self.field_name_stack.push(name):` (including *not* removing `name` from
+        # the stack on exceptions), inlined as this is a really hot path:
+        field_name_stack = self.field_name_stack._stack
+        field_name_stack.append(name)
+        if field_info.discriminator is not None:
+            # A `partial` over a module-level function rather than a nested function: a closure would turn `self`
+            # and `field_info` into cell variables, allocated on *every* call of this (hot) method.
+            schema = self._apply_annotations(
+                source_type, annotations, transform_inner_schema=partial(_set_field_discriminator, self, field_info)
+            )
         else:
-            validators_from_decorators = []
+            schema = self._apply_annotations(source_type, annotations)
+        field_name_stack.pop()
 
-        with self.field_name_stack.push(name):
-            if field_info.discriminator is not None:
-                schema = self._apply_annotations(
-                    source_type, annotations + validators_from_decorators, transform_inner_schema=set_discriminator
-                )
-            else:
-                schema = self._apply_annotations(
-                    source_type,
-                    annotations + validators_from_decorators,
-                )
-
-        if decorators.validators:
+        if validators := decorators._validators:
             # This V1 compatibility shim should eventually be removed
             # push down any `each_item=True` validators
             # note that this won't work for any Annotated types that get wrapped by a function validator
             # but that's okay because that didn't exist in V1
-            this_field_validators = filter_field_decorator_info_by_field(decorators.validators.values(), name)
+            this_field_validators = filter_field_decorator_info_by_field(validators.values(), name)
             if _validators_require_validate_default(this_field_validators):
                 field_info.validate_default = True
             each_item_validators = [v for v in this_field_validators if v.info.each_item is True]
@@ -1310,19 +1649,30 @@ class GenerateSchema:
         # the default validator needs to go outside of any other validators
         # so that it is the topmost validator for the field validator
         # which uses it to check if the field has a default value or not
-        if not field_info.is_required():
+        if field_info.default_factory is None and type(field_info) is import_cached_field_info():
+            if (default := field_info.default) is not PydanticUndefined:
+                # Equivalent to the `is_required()` check and `wrap_default()` call below (same keys as
+                # `core_schema.with_default_schema()`, in the same order), inlined as this is a really hot path:
+                default_schema: core_schema.WithDefaultSchema = {'type': 'default', 'schema': schema}
+                if (validate_default := field_info.validate_default) is not None:
+                    default_schema['validate_default'] = validate_default
+                default_schema['default'] = default
+                schema = default_schema
+        elif not field_info.is_required():
             schema = wrap_default(field_info, schema)
 
-        if decorators.field_serializers:
+        if field_serializers := decorators._field_serializers:
             schema = self._apply_field_serializers(
-                schema, filter_field_decorator_info_by_field(decorators.field_serializers.values(), name)
+                schema, filter_field_decorator_info_by_field(field_serializers.values(), name)
             )
 
         pydantic_js_updates, pydantic_js_extra = _extract_json_schema_info_from_field_info(field_info)
+        # Equivalent to (but faster than) calling `update_core_metadata()` on an empty dict:
         core_metadata: dict[str, Any] = {}
-        update_core_metadata(
-            core_metadata, pydantic_js_updates=pydantic_js_updates, pydantic_js_extra=pydantic_js_extra
-        )
+        if pydantic_js_updates:
+            core_metadata['pydantic_js_updates'] = pydantic_js_updates
+        if pydantic_js_extra is not None:
+            core_metadata['pydantic_js_extra'] = pydantic_js_extra
 
         return schema, core_metadata
 
@@ -1342,7 +1692,8 @@ class GenerateSchema:
         else:
             choices_with_tags: list[CoreSchema | tuple[CoreSchema, str]] = []
             for choice in choices:
-                tag = cast(CoreMetadata, choice.get('metadata', {})).get('pydantic_internal_union_tag_key')
+                metadata: dict[str, Any] | None = choice.get('metadata')
+                tag = metadata.get('pydantic_internal_union_tag_key') if metadata is not None else None
                 if tag is not None:
                     choices_with_tags.append((choice, tag))
                 else:
@@ -1511,17 +1862,22 @@ class GenerateSchema:
                     fields,
                     cls=typed_dict_cls,
                     computed_fields=[
-                        self._computed_field_schema(d, decorators.field_serializers)
-                        for d in decorators.computed_fields.values()
-                    ],
+                        self._computed_field_schema(d, decorators.field_serializers) for d in computed_fields.values()
+                    ]
+                    if (computed_fields := decorators._computed_fields)
+                    else [],
                     extra_behavior=extra_behavior,
                     extras_schema=extras_schema,
                     ref=typed_dict_ref,
                     config=core_config,
                 )
 
-                schema = self._apply_model_serializers(td_schema, decorators.model_serializers.values())
-                schema = apply_model_validators(schema, decorators.model_validators.values(), 'all')
+                schema = self._apply_model_serializers(
+                    td_schema, decorators._model_serializers.values() if decorators._model_serializers else ()
+                )
+                schema = apply_model_validators(
+                    schema, decorators._model_validators.values() if decorators._model_validators else (), 'all'
+                )
                 return self.defs.create_definition_reference_schema(schema)
 
     def _namedtuple_schema(self, namedtuple_cls: Any, origin: Any) -> core_schema.CoreSchema:
@@ -1830,6 +2186,16 @@ class GenerateSchema:
         self, dataclass: type[StandardDataclass], origin: type[StandardDataclass] | None
     ) -> core_schema.CoreSchema:
         """Generate schema for a dataclass."""
+        # Same as in `_model_schema()`: an existing usable core schema is embedded directly, before (and
+        # equivalently to) entering `get_schema_or_ref()`.
+        schema = dataclass.__dict__.get('__pydantic_core_schema__')
+        # (The `schema_type is dict` check is an optimization, as `MockCoreSchema` is an ABC (slow instance check)):
+        schema_type = type(schema)
+        if schema is not None and (schema_type is dict or not isinstance(schema, MockCoreSchema)):
+            return self.defs.unpack_complete_schema(
+                schema, dataclass, finalized=dataclass.__dict__.get('__pydantic_complete__', False)
+            )
+
         with (
             self.model_type_stack.push(dataclass),
             self.defs.get_schema_or_ref(dataclass) as (
@@ -1840,16 +2206,6 @@ class GenerateSchema:
             if maybe_schema is not None:
                 return maybe_schema
 
-            schema = dataclass.__dict__.get('__pydantic_core_schema__')
-            if schema is not None and not isinstance(schema, MockCoreSchema):
-                if schema['type'] == 'definitions':
-                    schema = self.defs.unpack_definitions(schema)
-                ref = get_ref(schema)
-                if ref:
-                    return self.defs.create_definition_reference_schema(schema)
-                else:
-                    return schema
-
             typevars_map = get_standard_typevars_map(dataclass)
             if origin is not None:
                 dataclass = origin
@@ -1859,10 +2215,8 @@ class GenerateSchema:
             # see https://github.com/pydantic/pydantic/issues/10917
             config = getattr(dataclass, '__pydantic_config__', None)
 
-            from ..dataclasses import is_pydantic_dataclass
-
             with self._ns_resolver.push(dataclass), self._config_wrapper_stack.push(config):
-                if is_pydantic_dataclass(dataclass):
+                if _is_pydantic_dataclass(dataclass):
                     if dataclass.__pydantic_fields_complete__():
                         # Copy the field info instances to avoid mutating the `FieldInfo` instances
                         # of the generic dataclass generic origin (e.g. `apply_typevars_map` below).
@@ -1918,15 +2272,19 @@ class GenerateSchema:
                     dataclass.__name__,
                     args,
                     computed_fields=[
-                        self._computed_field_schema(d, decorators.field_serializers)
-                        for d in decorators.computed_fields.values()
-                    ],
+                        self._computed_field_schema(d, decorators.field_serializers) for d in computed_fields.values()
+                    ]
+                    if (computed_fields := decorators._computed_fields)
+                    else [],
                     collect_init_only=has_post_init,
                 )
 
-                inner_schema = apply_validators(args_schema, decorators.root_validators.values())
+                if root_validators := decorators._root_validators:
+                    inner_schema = apply_validators(args_schema, root_validators.values())
+                else:
+                    inner_schema = args_schema
 
-                model_validators = decorators.model_validators.values()
+                model_validators = decorators._model_validators.values() if decorators._model_validators else ()
                 inner_schema = apply_model_validators(inner_schema, model_validators, 'inner')
 
                 core_config = self._config_wrapper.core_config(title=dataclass.__name__)
@@ -1944,7 +2302,9 @@ class GenerateSchema:
                     # pass along the frozen config setting to the pydantic-core schema
                     frozen=self._config_wrapper_stack.tail.frozen,
                 )
-                schema = self._apply_model_serializers(dc_schema, decorators.model_serializers.values())
+                schema = self._apply_model_serializers(
+                    dc_schema, decorators._model_serializers.values() if decorators._model_serializers else ()
+                )
                 schema = apply_model_validators(schema, model_validators, 'outer')
                 return self.defs.create_definition_reference_schema(schema)
 
@@ -2205,7 +2565,7 @@ class GenerateSchema:
         self,
         source_type: Any,
         annotations: list[Any],
-        transform_inner_schema: Callable[[CoreSchema], CoreSchema] = lambda x: x,
+        transform_inner_schema: Callable[[CoreSchema], CoreSchema] | None = None,
         check_unsupported_field_info_attributes: bool = True,
     ) -> CoreSchema:
         """Apply arguments from `Annotated` or from `FieldInfo` to a schema.
@@ -2214,22 +2574,96 @@ class GenerateSchema:
         not expect `source_type` to be an `Annotated` object, it expects it to be  the first argument of that
         (in other words, `GenerateSchema._annotated_schema` just unpacks `Annotated`, this process it).
         """
-        annotations = list(_known_annotated_metadata.expand_grouped_metadata(annotations))
+        if annotations:
+            annotations = list(_known_annotated_metadata.expand_grouped_metadata(annotations))
+        json_encoders = self._config_wrapper_stack.json_encoders
 
+        if not annotations and transform_inner_schema is None:
+            # Fast path for the (common) no annotations case, strictly equivalent to the general case below
+            # (including the `'to-def'` reference mode of the `CallbackGetCoreSchemaHandler` class):
+            if not json_encoders:
+                if isinstance(source_type, type) and not (
+                    _GENERIC_ALIAS_IS_TYPE and isinstance(source_type, GenericAlias)
+                ):
+                    # (what `_pure_type_key()` comes down to for a class, the most common source type)
+                    cache_key = source_type if id(source_type) in _PURE_LEAF_TYPE_IDS else _NOT_PURE
+                else:
+                    cache_key = _pure_type_key(source_type)
+                if cache_key is not _NOT_PURE and (cached_schema := _pure_schema_cache.get(cache_key)) is not None:
+                    return _copy_schema(cached_schema)
+            else:
+                cache_key = _NOT_PURE
+
+            schema = self._generate_schema_from_get_schema_method(source_type, source_type)
+            if schema is None:
+                schema = self._generate_schema_inner(source_type)
+            if type(source_type) is not _std_model_metaclass or not self._standard_js_function_attached(
+                source_type, schema
+            ):
+                metadata_js_function = _extract_get_pydantic_json_schema(source_type)
+                if metadata_js_function is not None:
+                    metadata_schema = resolve_original_schema(schema, self.defs)
+                    if metadata_schema is not None:
+                        self._add_js_function(metadata_schema, metadata_js_function)
+            ref = schema.get('ref')
+            if ref is not None:
+                schema = self.defs.create_definition_reference_schema(schema)
+
+            if cache_key is not _NOT_PURE:
+                _cache_pure_schema(cache_key, schema)
+                return schema
+            if json_encoders:
+                return _add_custom_serialization_from_json_encoders(json_encoders, source_type, schema)
+            return schema
+
+        return self._apply_annotations_using_handler(
+            source_type, annotations, transform_inner_schema, check_unsupported_field_info_attributes, json_encoders
+        )
+
+    def _apply_annotations_using_handler(
+        self,
+        source_type: Any,
+        annotations: list[Any],
+        transform_inner_schema: Callable[[CoreSchema], CoreSchema] | None,
+        check_unsupported_field_info_attributes: bool,
+        json_encoders: JsonEncoders | None,
+    ) -> CoreSchema:
+        """The general case of `_apply_annotations()`.
+
+        This lives in a separate method because the `inner_handler()` closure turns the variables it uses
+        into cell variables, which would otherwise be allocated on every `_apply_annotations()` call,
+        including the ones taking the fast path.
+        """
         pydantic_js_annotation_functions: list[GetJsonSchemaFunction] = []
 
         def inner_handler(obj: Any) -> CoreSchema:
+            if not json_encoders:
+                cache_key = _pure_type_key(obj)
+                if cache_key is not _NOT_PURE and (cached_schema := _pure_schema_cache.get(cache_key)) is not None:
+                    schema = _copy_schema(cached_schema)
+                    if transform_inner_schema is not None:
+                        schema = transform_inner_schema(schema)
+                    return schema
+            else:
+                cache_key = _NOT_PURE
+
             schema = self._generate_schema_from_get_schema_method(obj, source_type)
 
             if schema is None:
                 schema = self._generate_schema_inner(obj)
 
-            metadata_js_function = _extract_get_pydantic_json_schema(obj)
-            if metadata_js_function is not None:
-                metadata_schema = resolve_original_schema(schema, self.defs)
-                if metadata_schema is not None:
-                    self._add_js_function(metadata_schema, metadata_js_function)
-            return transform_inner_schema(schema)
+            if type(obj) is not _std_model_metaclass or not self._standard_js_function_attached(obj, schema):
+                metadata_js_function = _extract_get_pydantic_json_schema(obj)
+                if metadata_js_function is not None:
+                    metadata_schema = resolve_original_schema(schema, self.defs)
+                    if metadata_schema is not None:
+                        self._add_js_function(metadata_schema, metadata_js_function)
+
+            if cache_key is not _NOT_PURE:
+                _cache_pure_schema(cache_key, schema)
+            if transform_inner_schema is not None:
+                schema = transform_inner_schema(schema)
+            return schema
 
         get_inner_schema = CallbackGetCoreSchemaHandler(inner_handler, self)
 
@@ -2247,7 +2681,9 @@ class GenerateSchema:
         if pydantic_js_annotation_functions:
             core_metadata = schema.setdefault('metadata', {})
             update_core_metadata(core_metadata, pydantic_js_annotation_functions=pydantic_js_annotation_functions)
-        return _add_custom_serialization_from_json_encoders(self._config_wrapper.json_encoders, source_type, schema)
+        if json_encoders:
+            return _add_custom_serialization_from_json_encoders(json_encoders, source_type, schema)
+        return schema
 
     def _apply_single_annotation(
         self,
@@ -2674,11 +3110,35 @@ def wrap_default(field_info: FieldInfo, schema: core_schema.CoreSchema) -> core_
         return schema
 
 
+def _set_field_discriminator(gen: GenerateSchema, field_info: FieldInfo, schema: CoreSchema) -> CoreSchema:
+    """Apply the field's discriminator to the schema (used as `transform_inner_schema` for fields)."""
+    return gen._apply_discriminator_to_union(schema, field_info.discriminator)
+
+
 def _extract_get_pydantic_json_schema(tp: Any) -> GetJsonSchemaFunction | None:
     """Extract `__get_pydantic_json_schema__` from a type, handling the deprecated `__modify_schema__`."""
+    tp_type = type(tp)
+    if tp_type is UnionType:
+        # Optimization for the (common) `X | Y` form: instances of `types.UnionType` don't have attributes
+        # of their own, only the origin needs to be checked (as done below for other generic aliases):
+        return _extract_get_pydantic_json_schema(_UNION_TYPE_ORIGIN)
+    if tp_type is GenericAlias:
+        # Optimization for the (common) `list[X]` (and alike) forms: `types.GenericAlias` instances proxy the
+        # attribute accesses below to their origin, meaning this call is strictly equivalent to the same
+        # call on the origin (as done below):
+        origin = tp.__origin__
+        if id(origin) in _HOOKLESS_GENERIC_ORIGIN_IDS:
+            return None
+        return _extract_get_pydantic_json_schema(origin)
+
     js_modify_function = getattr(tp, '__get_pydantic_json_schema__', None)
 
-    if hasattr(tp, '__modify_schema__'):
+    # (avoid the relatively expensive missing attribute lookup for Pydantic models, see `hasattr_on_model_class()`):
+    if (
+        hasattr_on_model_class(tp, '__modify_schema__')
+        if tp_type is type(_base_model_class or _get_base_model_class())
+        else hasattr(tp, '__modify_schema__')
+    ):
         BaseModel = import_cached_base_model()
 
         has_custom_v2_modify_js_func = (
@@ -2695,15 +3155,50 @@ def _extract_get_pydantic_json_schema(tp: Any) -> GetJsonSchemaFunction | None:
                 code='custom-json-schema',
             )
 
-    if (origin := get_origin(tp)) is not None:
+    # Note: `not isinstance(tp, type)` is a micro-optimization to avoid calling `get_origin()` on classes,
+    # for which it always returns `None`, except for `Generic` (and generic aliases such as `list[int]`,
+    # instances of `types.GenericAlias`, which pass the `isinstance()` check on Python < 3.11).
+    if (not isinstance(tp, type) or isinstance(tp, GenericAlias) or tp is Generic) and (
+        origin := get_origin(tp)
+    ) is not None:
         # Generic aliases proxy attribute access to the origin, *except* dunder attributes,
         # such as `__get_pydantic_json_schema__`, hence the explicit check.
         return _extract_get_pydantic_json_schema(origin)
 
-    if js_modify_function is None:
-        return None
-
     return js_modify_function
+
+
+_base_model_class: Any = None
+"""The `BaseModel` class (which can't be imported when this module is), once first needed."""
+
+
+def _get_base_model_class() -> type[BaseModel]:
+    global _base_model_class
+    BaseModel = _base_model_class = import_cached_base_model()
+    return BaseModel
+
+
+_std_model_metaclass: Any = None
+"""The `BaseModel` metaclass (i.e. the standard class attributes access for models), once `_init_base_model_hooks()`
+was called (when the first `GenerateSchema` instance is created), along with the following objects."""
+_std_js_classmethod: Any = None
+"""The `BaseModel.__get_pydantic_json_schema__` classmethod object (as in the class namespace)."""
+_std_js_func: Any = None
+"""The function wrapped by `_std_js_classmethod`."""
+_std_core_schema_classmethod: Any = None
+"""The `BaseModel.__get_pydantic_core_schema__` classmethod object (as in the class namespace).
+
+(Like the previous ones, only used to recognize the standard objects cheaply: if these were to be replaced on the
+`BaseModel` class, the general code paths -- looking the current attributes up -- are taken.)"""
+
+
+def _init_base_model_hooks() -> None:
+    global _std_model_metaclass, _std_js_classmethod, _std_js_func, _std_core_schema_classmethod
+    BaseModel = import_cached_base_model()
+    _std_js_classmethod = BaseModel.__dict__['__get_pydantic_json_schema__']
+    _std_js_func = _std_js_classmethod.__func__
+    _std_core_schema_classmethod = BaseModel.__dict__['__get_pydantic_core_schema__']
+    _std_model_metaclass = type(BaseModel)
 
 
 def resolve_original_schema(schema: CoreSchema, definitions: _Definitions) -> CoreSchema | None:
@@ -2713,6 +3208,61 @@ def resolve_original_schema(schema: CoreSchema, definitions: _Definitions) -> Co
         return schema['schema']
     else:
         return schema
+
+
+_FUNCTION_SCHEMA_TYPES_WITH_INNER_SCHEMA = ('function-before', 'function-after', 'function-wrap', 'function-plain')
+
+
+_MUTABLY_EXPOSED_SCHEMA_IDS_LIMIT = 10_000
+
+_mutably_exposed_schema_ids: set[int] = set()
+"""The ids of the definition schemas ever handed out to arbitrary code through the `GetCoreSchemaHandler` API
+(`resolve_ref_schema()`), process-wide.
+
+Such code may mutate them in place in a way that adds `'definition-ref'` schemas (e.g. a serialization schema
+referencing another model) *inside the `__pydantic_core_schema__` object of an already complete class*, which
+therefore can't be considered a finalized leaf schema (see `_Definitions._finalized_leaf_schemas`) in any later
+schema generation either. A stale id (of a schema collected since) can only make an unrelated new schema be
+traversed for nothing. Bounded: past `_MUTABLY_EXPOSED_SCHEMA_IDS_LIMIT` entries, leaf schemas stop being
+registered at all (`_register_leaf_schemas`), which is always correct.
+"""
+
+_register_leaf_schemas: bool = True
+
+
+def _mark_mutably_exposed(schema: CoreSchema) -> None:
+    """Record that `schema` was handed out to arbitrary code that may mutate it (see `_mutably_exposed_schema_ids`)."""
+    global _register_leaf_schemas
+    if _register_leaf_schemas:
+        if len(_mutably_exposed_schema_ids) >= _MUTABLY_EXPOSED_SCHEMA_IDS_LIMIT:
+            _register_leaf_schemas = False
+            _mutably_exposed_schema_ids.clear()
+        else:
+            _mutably_exposed_schema_ids.add(id(schema))
+
+
+def _is_finalized_class_schema(schema: CoreSchema) -> bool:
+    """Whether the schema is the `__pydantic_core_schema__` of a complete Pydantic model or dataclass, that
+    didn't require to be wrapped in a `'definitions'` schema, and was never handed out mutably to arbitrary code.
+
+    Such a schema is the result of a previous `finalize_schema()` call, and can't contain any `'definition-ref'`
+    schema (they were all inlined) or deferred discriminator.
+    """
+    if not _register_leaf_schemas or id(schema) in _mutably_exposed_schema_ids:
+        return False
+    inner = schema
+    # Model validators/serializers wrap the `'model'`/`'dataclass'` schema in function schemas:
+    while inner['type'] in _FUNCTION_SCHEMA_TYPES_WITH_INNER_SCHEMA:
+        if 'schema' not in inner:
+            return False
+        inner = inner['schema']  # pyright: ignore[reportGeneralTypeIssues]
+    cls = inner.get('cls') if inner['type'] in ('model', 'dataclass') else None
+    if cls is None:
+        return False
+    cls_dict = getattr(cls, '__dict__', None)
+    if cls_dict is None:
+        return False
+    return cls_dict.get('__pydantic_core_schema__') is schema and cls_dict.get('__pydantic_complete__', False)
 
 
 def _inlining_behavior(
@@ -2756,16 +3306,34 @@ class _Definitions:
     manager.
     """
 
+    _finalized_leaf_schemas: dict[int, core_schema.CoreSchema]
+    """Schemas (stored as definitions) that are the output of a previous `finalize_schema()` call
+    and did not require any definition to be kept, keyed by their id.
+
+    Such schemas can't contain any `'definition-ref'` schema or deferred discriminator (they would
+    have been inlined/applied, or the schema would have been wrapped in a `'definitions'` schema),
+    so there is nothing to gather from them and they don't need to be traversed again during
+    schema cleaning. This avoids re-traversing the (possibly deeply nested) core schema of every
+    already built model referenced by the model being built. Schemas handed out mutably to arbitrary
+    code (in this schema generation or any previous one, see `_mutably_exposed_schema_ids`) are excluded.
+    """
+
     def __init__(self) -> None:
         self._recursively_seen = set()
         self._definitions = {}
+        self._finalized_leaf_schemas = {}
+        # State backing the `get_schema_or_ref()` context manager protocol (see below):
+        self._entered_refs: list[str | None] = []
+        self._pending: tuple[str, core_schema.DefinitionReferenceSchema | None] = ('', None)
 
-    @contextmanager
-    def get_schema_or_ref(self, tp: Any, /) -> Generator[tuple[str, core_schema.DefinitionReferenceSchema | None]]:
+    def get_schema_or_ref(self, tp: Any, /) -> _Definitions:
         """Get a definition for `tp` if one exists.
 
-        If a definition exists, a tuple of `(ref_string, CoreSchema)` is returned.
-        If no definition exists yet, a tuple of `(ref_string, None)` is returned.
+        To be used as a context manager: `with defs.get_schema_or_ref(tp) as (ref, maybe_schema): ...`.
+
+        If a definition exists, a tuple of `(ref_string, CoreSchema)` is provided.
+        If no definition exists yet, a tuple of `(ref_string, None)` is provided, and the reference
+        is considered to be "recursively seen" for the duration of the `with` block.
 
         Note that the returned `CoreSchema` will always be a `DefinitionReferenceSchema`,
         not the actual definition itself.
@@ -2782,20 +3350,46 @@ class _Definitions:
         - `TypeAliasType` instances
         - Enums
         """
+        # Note: this used to be implemented as a generator-based context manager, but these are
+        # comparatively slow, and this is called for every referenceable type. Instead, `self` acts as
+        # a (re-entrant) context manager: the value to be bound by `__enter__()` is stashed in `_pending`
+        # (`__enter__()` is always called right after this method returns), and `_entered_refs` is a stack
+        # of the references to be discarded from `_recursively_seen` by `__exit__()`.
         ref = get_type_ref(tp)
         # return the reference if we're either (1) in a cycle or (2) it the reference was already encountered:
         if ref in self._recursively_seen or ref in self._definitions:
-            yield (ref, core_schema.definition_reference_schema(ref))
+            self._pending = (ref, {'type': 'definition-ref', 'schema_ref': ref})
+            self._entered_refs.append(None)
         else:
             self._recursively_seen.add(ref)
-            try:
-                yield (ref, None)
-            finally:
-                self._recursively_seen.discard(ref)
+            self._pending = (ref, None)
+            self._entered_refs.append(ref)
+        return self
 
-    def get_schema_from_ref(self, ref: str) -> CoreSchema | None:
-        """Resolve the schema from the given reference."""
-        return self._definitions.get(ref)
+    def __enter__(self) -> tuple[str, core_schema.DefinitionReferenceSchema | None]:
+        return self._pending
+
+    def __exit__(self, *exc_info: object) -> None:
+        ref = self._entered_refs.pop()
+        if ref is not None:
+            self._recursively_seen.discard(ref)
+
+    def get_schema_from_ref(self, ref: str, *, will_mutate: bool = False) -> CoreSchema | None:
+        """Resolve the schema from the given reference.
+
+        Args:
+            ref: The reference to resolve.
+            will_mutate: Whether the returned schema may be mutated in a way that could add `'definition-ref'`
+                schemas to it (e.g. when handed out to arbitrary code through the `GetCoreSchemaHandler` API),
+                in which case it can't be considered as a finalized leaf schema anymore.
+        """
+        schema = self._definitions.get(ref)
+        if will_mutate and schema is not None:
+            self._finalized_leaf_schemas.pop(id(schema), None)
+            # This is commonly the `__pydantic_core_schema__` object of a complete class, referenced again in later
+            # schema generations: never to be considered a finalized leaf schema anymore.
+            _mark_mutably_exposed(schema)
+        return schema
 
     def create_definition_reference_schema(self, schema: CoreSchema) -> core_schema.DefinitionReferenceSchema:
         """Store the schema as a definition and return a `'definition-reference'` schema pointing to it.
@@ -2804,13 +3398,66 @@ class _Definitions:
         """
         ref = schema['ref']  # pyright: ignore
         self._definitions[ref] = schema
-        return core_schema.definition_reference_schema(ref)
+        return {'type': 'definition-ref', 'schema_ref': ref}
 
     def unpack_definitions(self, schema: core_schema.DefinitionsSchema) -> CoreSchema:
         """Store the definitions of the `'definitions'` core schema and return the inner core schema."""
         for def_schema in schema['definitions']:
             self._definitions[def_schema['ref']] = def_schema  # pyright: ignore
+            # Definitions are commonly the (finalized) core schema of another complete class:
+            if _is_finalized_class_schema(def_schema):
+                self._finalized_leaf_schemas[id(def_schema)] = def_schema
         return schema['schema']
+
+    def unpack_complete_schema(self, schema: CoreSchema, tp: type[Any], /, *, finalized: bool) -> CoreSchema:
+        """Store the definition(s) of the existing core schema of a Pydantic model (or dataclass) and return
+        a `'definition-reference'` schema pointing to it (or the inner schema directly if it has no reference).
+
+        This is equivalent to entering `get_schema_or_ref(tp)` and unpacking the schema if no definition
+        exists yet for the type, but avoids recomputing the type reference which is available from the schema.
+
+        Args:
+            schema: The `__pydantic_core_schema__` of the class.
+            tp: The class.
+            finalized: Whether the class is fully built by Pydantic (`__pydantic_complete__` is set), in which
+                case the schema is known to be the result of a previous `finalize_schema()` call.
+        """
+        definitions_schema: core_schema.DefinitionsSchema | None = None
+        if schema['type'] == 'definitions':
+            definitions_schema = schema
+            schema = schema['schema']
+
+        schema_ref = get_ref(schema)
+        if schema_ref:
+            ref = schema_ref
+        elif schema['type'] == 'definition-ref':
+            # The reference to the class was kept as a definition in its own schema (e.g. recursive model):
+            ref: str = schema['schema_ref']  # pyright: ignore[reportGeneralTypeIssues]
+        else:
+            ref = get_type_ref(tp)
+
+        # return the reference if we're either (1) in a cycle or (2) it the reference was already encountered
+        # (same as in `get_schema_or_ref()`):
+        if ref in self._recursively_seen or ref in self._definitions:
+            return {'type': 'definition-ref', 'schema_ref': ref}
+
+        if definitions_schema is not None:
+            self.unpack_definitions(definitions_schema)
+
+        if schema_ref:
+            self._definitions[schema_ref] = schema
+            if (
+                finalized
+                and definitions_schema is None
+                and _register_leaf_schemas
+                and id(schema) not in _mutably_exposed_schema_ids
+            ):
+                # No `'definitions'` schema was needed: as it is the result of a previous `finalize_schema()` call,
+                # it can't contain any `'definition-ref'` schema (they were all inlined) or deferred discriminator
+                # -- unless it was handed out mutably to arbitrary code since (see `_mutably_exposed_schema_ids`).
+                self._finalized_leaf_schemas[id(schema)] = schema
+            return {'type': 'definition-ref', 'schema_ref': schema_ref}
+        return schema
 
     def finalize_schema(self, schema: CoreSchema) -> CoreSchema:
         """Finalize the core schema.
@@ -2823,9 +3470,23 @@ class _Definitions:
             gather_result = gather_schemas_for_cleaning(
                 schema,
                 definitions=definitions,
+                leaf_schema_ids=self._finalized_leaf_schemas.keys(),
             )
         except MissingDefinitionError as e:
             raise InvalidSchemaError from e
+
+        if _inline_definitions is not None:
+            # Rust implementation of the logic below, for the most common case (no deferred discriminator,
+            # no definition being a `'definition-ref'` schema itself); returns `None` otherwise:
+            remaining_definitions = _inline_definitions(
+                definitions,
+                gather_result['collected_references'],
+                gather_result['deferred_discriminator_schemas'],
+            )
+            if remaining_definitions is not None:
+                if remaining_definitions:
+                    schema = core_schema.definitions_schema(schema=schema, definitions=remaining_definitions)
+                return schema
 
         remaining_defs: dict[str, CoreSchema] = {}
 
@@ -2906,38 +3567,32 @@ class _Definitions:
         return {**definition, 'ref': ref}  # pyright: ignore[reportReturnType]
 
 
-class _FieldNameStack:
+class _Stack(Generic[_StackT]):
+    """A simple stack, where `push()` is to be used as a context manager: `with stack.push(item): ...`.
+
+    To avoid the overhead of generator-based context managers, the instance itself acts as
+    a (re-entrant) context manager: `push()` returns it, and `__exit__()` pops the last item.
+    """
+
     __slots__ = ('_stack',)
 
     def __init__(self) -> None:
-        self._stack: list[str] = []
+        self._stack: list[_StackT] = []
 
-    @contextmanager
-    def push(self, field_name: str) -> Iterator[None]:
-        self._stack.append(field_name)
-        yield
-        self._stack.pop()
+    def push(self, item: _StackT, /) -> _Stack[_StackT]:
+        self._stack.append(item)
+        return self
 
-    def get(self) -> str | None:
-        if self._stack:
-            return self._stack[-1]
-        else:
-            return None
+    def __enter__(self) -> None:
+        return None
 
+    def __exit__(self, exc_type: type[BaseException] | None, *exc_info: object) -> None:
+        # Note: to match the historical (generator-based) implementation,
+        # the item is *not* popped if an exception occurred.
+        if exc_type is None:
+            self._stack.pop()
 
-class _ModelTypeStack:
-    __slots__ = ('_stack',)
-
-    def __init__(self) -> None:
-        self._stack: list[type] = []
-
-    @contextmanager
-    def push(self, type_obj: type) -> Iterator[None]:
-        self._stack.append(type_obj)
-        yield
-        self._stack.pop()
-
-    def get(self) -> type | None:
+    def get(self) -> _StackT | None:
         if self._stack:
             return self._stack[-1]
         else:

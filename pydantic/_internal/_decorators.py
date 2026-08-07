@@ -2,11 +2,11 @@
 
 from __future__ import annotations as _annotations
 
+import threading
 import types
 from collections import deque
 from collections.abc import Callable, Iterable
 from copy import copy
-from dataclasses import dataclass, field
 from functools import cached_property, partial, partialmethod
 from inspect import Parameter, Signature, isdatadescriptor, ismethoddescriptor
 from itertools import islice
@@ -16,8 +16,10 @@ from pydantic_core import PydanticUndefined, PydanticUndefinedType, core_schema
 from typing_extensions import Self, is_typeddict
 
 from ..errors import PydanticUserError
+from ._class_namespace import type_own_dict_get, type_own_namespace_instances
 from ._core_utils import get_type_ref
 from ._namespace_utils import GlobalsNamespace, MappingNamespace
+from ._repr import PlainFieldsRepr, dataclass_style_eq
 from ._typing_extra import get_function_type_hints, signature_no_eval
 from ._utils import can_be_positional
 
@@ -27,8 +29,12 @@ if TYPE_CHECKING:
     from ._config import ConfigWrapper
 
 
-@dataclass(slots=True)
-class ValidatorDecoratorInfo:
+# NOTE: The record-like classes in this module are equivalent to `@dataclass(slots=True)` classes; they are
+# written out explicitly (`__slots__` and `__init__`, with the dataclass-style `__repr__` and `__eq__` coming
+# from `PlainFieldsRepr`) only to avoid the import-time cost of the `@dataclass` decorator.
+
+
+class ValidatorDecoratorInfo(PlainFieldsRepr):
     """A container for data from `@validator` so that we can access it
     while building the pydantic-core schema.
 
@@ -42,6 +48,8 @@ class ValidatorDecoratorInfo:
         check_fields: Whether to check that the fields actually exist on the model.
     """
 
+    __slots__ = ('fields', 'mode', 'each_item', 'always', 'check_fields')
+
     decorator_repr: ClassVar[str] = '@validator'
 
     fields: tuple[str, ...]
@@ -50,9 +58,22 @@ class ValidatorDecoratorInfo:
     always: bool
     check_fields: bool | None
 
+    def __init__(
+        self,
+        fields: tuple[str, ...],
+        mode: Literal['before', 'after'],
+        each_item: bool,
+        always: bool,
+        check_fields: bool | None,
+    ) -> None:
+        self.fields = fields
+        self.mode = mode
+        self.each_item = each_item
+        self.always = always
+        self.check_fields = check_fields
 
-@dataclass(slots=True)
-class FieldValidatorDecoratorInfo:
+
+class FieldValidatorDecoratorInfo(PlainFieldsRepr):
     """A container for data from `@field_validator` so that we can access it
     while building the pydantic-core schema.
 
@@ -66,6 +87,8 @@ class FieldValidatorDecoratorInfo:
             when `mode` is either `'before'`, `'plain'` or `'wrap'`.
     """
 
+    __slots__ = ('fields', 'mode', 'check_fields', 'json_schema_input_type')
+
     decorator_repr: ClassVar[str] = '@field_validator'
 
     fields: tuple[str, ...]
@@ -73,9 +96,20 @@ class FieldValidatorDecoratorInfo:
     check_fields: bool | None
     json_schema_input_type: Any
 
+    def __init__(
+        self,
+        fields: tuple[str, ...],
+        mode: FieldValidatorModes,
+        check_fields: bool | None,
+        json_schema_input_type: Any,
+    ) -> None:
+        self.fields = fields
+        self.mode = mode
+        self.check_fields = check_fields
+        self.json_schema_input_type = json_schema_input_type
 
-@dataclass(slots=True)
-class RootValidatorDecoratorInfo:
+
+class RootValidatorDecoratorInfo(PlainFieldsRepr):
     """A container for data from `@root_validator` so that we can access it
     while building the pydantic-core schema.
 
@@ -84,12 +118,16 @@ class RootValidatorDecoratorInfo:
         mode: The proposed validator mode.
     """
 
+    __slots__ = ('mode',)
+
     decorator_repr: ClassVar[str] = '@root_validator'
     mode: Literal['before', 'after']
 
+    def __init__(self, mode: Literal['before', 'after']) -> None:
+        self.mode = mode
 
-@dataclass(slots=True)
-class FieldSerializerDecoratorInfo:
+
+class FieldSerializerDecoratorInfo(PlainFieldsRepr):
     """A container for data from `@field_serializer` so that we can access it
     while building the pydantic-core schema.
 
@@ -103,6 +141,8 @@ class FieldSerializerDecoratorInfo:
         check_fields: Whether to check that the fields actually exist on the model.
     """
 
+    __slots__ = ('fields', 'mode', 'return_type', 'when_used', 'check_fields')
+
     decorator_repr: ClassVar[str] = '@field_serializer'
     fields: tuple[str, ...]
     mode: Literal['plain', 'wrap']
@@ -110,9 +150,22 @@ class FieldSerializerDecoratorInfo:
     when_used: core_schema.WhenUsed
     check_fields: bool | None
 
+    def __init__(
+        self,
+        fields: tuple[str, ...],
+        mode: Literal['plain', 'wrap'],
+        return_type: Any,
+        when_used: core_schema.WhenUsed,
+        check_fields: bool | None,
+    ) -> None:
+        self.fields = fields
+        self.mode = mode
+        self.return_type = return_type
+        self.when_used = when_used
+        self.check_fields = check_fields
 
-@dataclass(slots=True)
-class ModelSerializerDecoratorInfo:
+
+class ModelSerializerDecoratorInfo(PlainFieldsRepr):
     """A container for data from `@model_serializer` so that we can access it
     while building the pydantic-core schema.
 
@@ -124,14 +177,20 @@ class ModelSerializerDecoratorInfo:
             and `'json-unless-none'`.
     """
 
+    __slots__ = ('mode', 'return_type', 'when_used')
+
     decorator_repr: ClassVar[str] = '@model_serializer'
     mode: Literal['plain', 'wrap']
     return_type: Any
     when_used: core_schema.WhenUsed
 
+    def __init__(self, mode: Literal['plain', 'wrap'], return_type: Any, when_used: core_schema.WhenUsed) -> None:
+        self.mode = mode
+        self.return_type = return_type
+        self.when_used = when_used
 
-@dataclass(slots=True)
-class ModelValidatorDecoratorInfo:
+
+class ModelValidatorDecoratorInfo(PlainFieldsRepr):
     """A container for data from `@model_validator` so that we can access it
     while building the pydantic-core schema.
 
@@ -140,8 +199,13 @@ class ModelValidatorDecoratorInfo:
         mode: The proposed serializer mode.
     """
 
+    __slots__ = ('mode',)
+
     decorator_repr: ClassVar[str] = '@model_validator'
     mode: Literal['wrap', 'before', 'after']
+
+    def __init__(self, mode: Literal['wrap', 'before', 'after']) -> None:
+        self.mode = mode
 
 
 DecoratorInfo: TypeAlias = 'ValidatorDecoratorInfo | FieldValidatorDecoratorInfo | RootValidatorDecoratorInfo | FieldSerializerDecoratorInfo | ModelSerializerDecoratorInfo | ModelValidatorDecoratorInfo | ComputedFieldInfo'
@@ -152,7 +216,6 @@ DecoratedType: TypeAlias = (
 )
 
 
-@dataclass  # can't use slots here since we set attributes on `__post_init__`
 class PydanticDescriptorProxy(Generic[ReturnType]):
     """Wrap a classmethod, staticmethod, property or unbound function
     and act as a descriptor that allows us to detect decorated items
@@ -167,15 +230,42 @@ class PydanticDescriptorProxy(Generic[ReturnType]):
         shim: A wrapper function to wrap V1 style function.
     """
 
+    # no `__slots__` here, as `setter`/`deleter` attributes may be set in `__init__`
+
     wrapped: DecoratedType[ReturnType]
     decorator_info: DecoratorInfo
-    shim: Callable[[Callable[..., Any]], Callable[..., Any]] | None = None
+    shim: Callable[[Callable[..., Any]], Callable[..., Any]] | None
 
-    def __post_init__(self):
+    def __init__(
+        self,
+        wrapped: DecoratedType[ReturnType],
+        decorator_info: DecoratorInfo,
+        shim: Callable[[Callable[..., Any]], Callable[..., Any]] | None = None,
+    ) -> None:
+        self.wrapped = wrapped
+        self.decorator_info = decorator_info
+        self.shim = shim
         for attr in 'setter', 'deleter':
-            if hasattr(self.wrapped, attr):
+            if hasattr(wrapped, attr):
                 f = partial(self._call_wrapped_attr, name=attr)
                 setattr(self, attr, f)
+
+    def __repr__(self) -> str:
+        return (
+            f'{self.__class__.__qualname__}('
+            f'wrapped={self.wrapped!r}, decorator_info={self.decorator_info!r}, shim={self.shim!r})'
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if other is self:
+            return True
+        if not isinstance(other, PydanticDescriptorProxy) or other.__class__ is not self.__class__:
+            return NotImplemented
+        return dataclass_style_eq(
+            (getattr(self, name), getattr(other, name)) for name in ('wrapped', 'decorator_info', 'shim')
+        )
+
+    __hash__ = None  # pyright: ignore[reportAssignmentType]
 
     def _call_wrapped_attr(self, func: Callable[[Any], None], *, name: str) -> PydanticDescriptorProxy[ReturnType]:
         self.wrapped = getattr(self.wrapped, name)(func)
@@ -206,8 +296,7 @@ class PydanticDescriptorProxy(Generic[ReturnType]):
 DecoratorInfoType = TypeVar('DecoratorInfoType', bound=DecoratorInfo)
 
 
-@dataclass(slots=True)
-class Decorator(Generic[DecoratorInfoType]):
+class Decorator(PlainFieldsRepr, Generic[DecoratorInfoType]):
     """A generic container class to join together the decorator metadata
     (metadata from decorator itself, which we have when the
     decorator is called but not when we are building the core-schema)
@@ -221,11 +310,27 @@ class Decorator(Generic[DecoratorInfoType]):
         info: The decorator info.
     """
 
+    __slots__ = ('cls_ref', 'cls_var_name', 'func', 'shim', 'info')
+
     cls_ref: str
     cls_var_name: str
     func: Callable[..., Any]
     shim: Callable[[Any], Any] | None
     info: DecoratorInfoType
+
+    def __init__(
+        self,
+        cls_ref: str,
+        cls_var_name: str,
+        func: Callable[..., Any],
+        shim: Callable[[Any], Any] | None,
+        info: DecoratorInfoType,
+    ) -> None:
+        self.cls_ref = cls_ref
+        self.cls_var_name = cls_var_name
+        self.func = func
+        self.shim = shim
+        self.info = info
 
     @staticmethod
     def build(
@@ -305,7 +410,10 @@ def mro(tp: type[Any]) -> tuple[type[Any], ...]:
     """
     # try to use the existing mro, for performance mainly
     # but also because it helps verify the implementation below
-    if not is_typeddict(tp):
+    # (a class whose metaclass is exactly `type` can't be a `TypedDict` -- these have a metaclass
+    # of their own -- and always has an `__mro__`: this spares the relatively slow `is_typeddict()`
+    # call for most classes)
+    if type(tp) is type or not is_typeddict(tp):
         try:
             return tp.__mro__
         except AttributeError:
@@ -403,7 +511,39 @@ def get_attribute_from_base_dicts(tp: type[Any], name: str) -> Any:
     return tp.__dict__[name]  # raise the error
 
 
-@dataclass(slots=True)
+# Re-entrant: the first access can be re-entered on the same thread while the lock is held (e.g. a GC
+# finalizer or signal handler running inside the `with` block that itself builds a decorated model).
+_lazy_dict_slot_lock = threading.RLock()
+
+
+def _lazy_dict_slot(slot_name: str) -> property:
+    """A property backed by the given slot, holding either a dictionary or `None`, in which case a new empty
+    dictionary is stored in the slot (and returned) on first access.
+
+    Most classes don't define (or inherit) any decorator, so this avoids creating and keeping alive one empty
+    dictionary per category and per class: only categories that are actually accessed get materialized.
+    Pydantic internals read the underlying slot instead (with `None` meaning empty). The first access is
+    serialized by a lock (double-checked, so only that access pays for it), so that concurrent first accesses
+    all get the one dictionary that is stored, as with an eagerly created one. The lock is re-entrant so that
+    a same-thread re-entry during that first access (finalizers, signal handlers) cannot deadlock.
+    """
+
+    def fget(self: Any) -> dict[str, Any]:
+        value = getattr(self, slot_name)
+        if value is None:
+            with _lazy_dict_slot_lock:
+                value = getattr(self, slot_name)
+                if value is None:
+                    value = {}
+                    setattr(self, slot_name, value)
+        return value
+
+    def fset(self: Any, value: dict[str, Any]) -> None:
+        setattr(self, slot_name, value)
+
+    return property(fget, fset)
+
+
 class DecoratorInfos:
     """Mapping of name in the class namespace to decorator info.
 
@@ -411,13 +551,76 @@ class DecoratorInfos:
     not the field name!
     """
 
-    validators: dict[str, Decorator[ValidatorDecoratorInfo]] = field(default_factory=dict)
-    field_validators: dict[str, Decorator[FieldValidatorDecoratorInfo]] = field(default_factory=dict)
-    root_validators: dict[str, Decorator[RootValidatorDecoratorInfo]] = field(default_factory=dict)
-    field_serializers: dict[str, Decorator[FieldSerializerDecoratorInfo]] = field(default_factory=dict)
-    model_serializers: dict[str, Decorator[ModelSerializerDecoratorInfo]] = field(default_factory=dict)
-    model_validators: dict[str, Decorator[ModelValidatorDecoratorInfo]] = field(default_factory=dict)
-    computed_fields: dict[str, Decorator[ComputedFieldInfo]] = field(default_factory=dict)
+    # Each slot holds the dictionary of the corresponding category, or `None` if it is empty and wasn't
+    # accessed through the public attribute yet (see `_lazy_dict_slot()`).
+    __slots__ = (
+        '_validators',
+        '_field_validators',
+        '_root_validators',
+        '_field_serializers',
+        '_model_serializers',
+        '_model_validators',
+        '_computed_fields',
+    )
+    _categories: ClassVar[tuple[str, ...]] = (
+        'validators',
+        'field_validators',
+        'root_validators',
+        'field_serializers',
+        'model_serializers',
+        'model_validators',
+        'computed_fields',
+    )
+
+    validators: dict[str, Decorator[ValidatorDecoratorInfo]] = _lazy_dict_slot('_validators')  # pyright: ignore[reportAssignmentType]
+    field_validators: dict[str, Decorator[FieldValidatorDecoratorInfo]] = _lazy_dict_slot('_field_validators')  # pyright: ignore[reportAssignmentType]
+    root_validators: dict[str, Decorator[RootValidatorDecoratorInfo]] = _lazy_dict_slot('_root_validators')  # pyright: ignore[reportAssignmentType]
+    field_serializers: dict[str, Decorator[FieldSerializerDecoratorInfo]] = _lazy_dict_slot('_field_serializers')  # pyright: ignore[reportAssignmentType]
+    model_serializers: dict[str, Decorator[ModelSerializerDecoratorInfo]] = _lazy_dict_slot('_model_serializers')  # pyright: ignore[reportAssignmentType]
+    model_validators: dict[str, Decorator[ModelValidatorDecoratorInfo]] = _lazy_dict_slot('_model_validators')  # pyright: ignore[reportAssignmentType]
+    computed_fields: dict[str, Decorator[ComputedFieldInfo]] = _lazy_dict_slot('_computed_fields')  # pyright: ignore[reportAssignmentType]
+
+    _validators: dict[str, Decorator[ValidatorDecoratorInfo]] | None
+    _field_validators: dict[str, Decorator[FieldValidatorDecoratorInfo]] | None
+    _root_validators: dict[str, Decorator[RootValidatorDecoratorInfo]] | None
+    _field_serializers: dict[str, Decorator[FieldSerializerDecoratorInfo]] | None
+    _model_serializers: dict[str, Decorator[ModelSerializerDecoratorInfo]] | None
+    _model_validators: dict[str, Decorator[ModelValidatorDecoratorInfo]] | None
+    _computed_fields: dict[str, Decorator[ComputedFieldInfo]] | None
+
+    def __init__(
+        self,
+        validators: dict[str, Decorator[ValidatorDecoratorInfo]] | None = None,
+        field_validators: dict[str, Decorator[FieldValidatorDecoratorInfo]] | None = None,
+        root_validators: dict[str, Decorator[RootValidatorDecoratorInfo]] | None = None,
+        field_serializers: dict[str, Decorator[FieldSerializerDecoratorInfo]] | None = None,
+        model_serializers: dict[str, Decorator[ModelSerializerDecoratorInfo]] | None = None,
+        model_validators: dict[str, Decorator[ModelValidatorDecoratorInfo]] | None = None,
+        computed_fields: dict[str, Decorator[ComputedFieldInfo]] | None = None,
+    ) -> None:
+        self._validators = validators
+        self._field_validators = field_validators
+        self._root_validators = root_validators
+        self._field_serializers = field_serializers
+        self._model_serializers = model_serializers
+        self._model_validators = model_validators
+        self._computed_fields = computed_fields
+
+    def __repr__(self) -> str:
+        args = ', '.join(f'{name}={getattr(self, "_" + name) or {}!r}' for name in self._categories)
+        return f'{self.__class__.__qualname__}({args})'
+
+    def __eq__(self, other: object) -> bool:
+        if other is self:
+            return True
+        if other.__class__ is self.__class__:
+            # (the underlying slots, `None` meaning an empty dictionary, to not materialize them)
+            return dataclass_style_eq(
+                (getattr(self, name) or {}, getattr(other, name) or {}) for name in self.__slots__
+            )
+        return NotImplemented
+
+    __hash__ = None  # pyright: ignore[reportAssignmentType]
 
     @classmethod
     def build(
@@ -444,36 +647,65 @@ class DecoratorInfos:
                 in mutations of classes Pydantic doesn't "own").
         """
         # reminder: dicts are ordered and replacement does not alter the order
-        res = cls()
+        # (equivalent to `res = cls()`, sparing the keyword arguments handling of `__init__()`:
+        # this method is called for every model class)
+        res = cls.__new__(cls)
+        res._validators = None
+        res._field_validators = None
+        res._root_validators = None
+        res._field_serializers = None
+        res._model_serializers = None
+        res._model_validators = None
+        res._computed_fields = None
         # Iterate over the bases, without the actual `typ`.
         # `1:-1` because we don't need to include `object`/`TypedDict`:
         for base in reversed(mro(typ)[1:-1]):
-            existing: DecoratorInfos | None = base.__dict__.get('__pydantic_decorators__')
+            existing: DecoratorInfos | None = type_own_dict_get(base, '__pydantic_decorators__', None)
             if existing is None:
                 existing, _ = _decorator_infos_for_class(base, collect_to_replace=False)
-            res.validators.update({k: v.bind_to_cls(typ) for k, v in existing.validators.items()})
-            res.field_validators.update({k: v.bind_to_cls(typ) for k, v in existing.field_validators.items()})
-            res.root_validators.update({k: v.bind_to_cls(typ) for k, v in existing.root_validators.items()})
-            res.field_serializers.update({k: v.bind_to_cls(typ) for k, v in existing.field_serializers.items()})
-            res.model_serializers.update({k: v.bind_to_cls(typ) for k, v in existing.model_serializers.items()})
-            res.model_validators.update({k: v.bind_to_cls(typ) for k, v in existing.model_validators.items()})
-            res.computed_fields.update({k: v.bind_to_cls(typ) for k, v in existing.computed_fields.items()})
+                if existing is None:
+                    # No decorators defined on this base:
+                    continue
+            # Most of the classes don't have any decorators defined; only process the non-empty categories:
+            if existing._validators:
+                res.validators.update({k: v.bind_to_cls(typ) for k, v in existing._validators.items()})
+            if existing._field_validators:
+                res.field_validators.update({k: v.bind_to_cls(typ) for k, v in existing._field_validators.items()})
+            if existing._root_validators:
+                res.root_validators.update({k: v.bind_to_cls(typ) for k, v in existing._root_validators.items()})
+            if existing._field_serializers:
+                res.field_serializers.update({k: v.bind_to_cls(typ) for k, v in existing._field_serializers.items()})
+            if existing._model_serializers:
+                res.model_serializers.update({k: v.bind_to_cls(typ) for k, v in existing._model_serializers.items()})
+            if existing._model_validators:
+                res.model_validators.update({k: v.bind_to_cls(typ) for k, v in existing._model_validators.items()})
+            if existing._computed_fields:
+                res.computed_fields.update({k: v.bind_to_cls(typ) for k, v in existing._computed_fields.items()})
 
         decorator_infos, to_replace = _decorator_infos_for_class(typ, collect_to_replace=True)
 
-        res.validators.update(decorator_infos.validators)
-        res.field_validators.update(decorator_infos.field_validators)
-        res.root_validators.update(decorator_infos.root_validators)
-        res.field_serializers.update(decorator_infos.field_serializers)
-        res.model_serializers.update(decorator_infos.model_serializers)
-        res.model_validators.update(decorator_infos.model_validators)
-        res.computed_fields.update(decorator_infos.computed_fields)
+        if decorator_infos is not None:
+            if decorator_infos._validators:
+                res.validators.update(decorator_infos._validators)
+            if decorator_infos._field_validators:
+                res.field_validators.update(decorator_infos._field_validators)
+            if decorator_infos._root_validators:
+                res.root_validators.update(decorator_infos._root_validators)
+            if decorator_infos._field_serializers:
+                res.field_serializers.update(decorator_infos._field_serializers)
+            if decorator_infos._model_serializers:
+                res.model_serializers.update(decorator_infos._model_serializers)
+            if decorator_infos._model_validators:
+                res.model_validators.update(decorator_infos._model_validators)
+            if decorator_infos._computed_fields:
+                res.computed_fields.update(decorator_infos._computed_fields)
 
-        if replace_wrapped_methods and to_replace:
-            for name, value in to_replace:
-                setattr(typ, name, value)
+            if replace_wrapped_methods and to_replace:
+                for name, value in to_replace:
+                    setattr(typ, name, value)
 
-        res._validate()
+        if res._field_serializers:
+            res._validate()
         return res
 
     def _validate(self) -> None:
@@ -489,21 +721,61 @@ class DecoratorInfos:
 
     def update_from_config(self, config_wrapper: ConfigWrapper) -> None:
         """Update the decorator infos from the configuration of the class they are attached to."""
-        for name, computed_field_dec in self.computed_fields.items():
-            computed_field_dec.info._update_from_config(config_wrapper, name)
+        if computed_fields := self._computed_fields:
+            for name, computed_field_dec in computed_fields.items():
+                computed_field_dec.info._update_from_config(config_wrapper, name)
+
+
+_NOT_DESCRIPTOR_PROXY_TYPES: set[type[Any]] = {
+    str,
+    int,
+    bool,
+    float,
+    tuple,
+    list,
+    dict,
+    set,
+    frozenset,
+    type(None),
+    types.FunctionType,
+    types.BuiltinFunctionType,
+    types.MethodDescriptorType,
+    types.ClassMethodDescriptorType,
+    types.WrapperDescriptorType,
+    types.GetSetDescriptorType,
+    types.MemberDescriptorType,
+    classmethod,
+    staticmethod,
+    property,
+}
+"""Builtin types commonly found (as exact types) amongst the values of a class namespace: an object whose class is
+*exactly* one of these can't be an instance (in the `isinstance()` sense) of `PydanticDescriptorProxy`, which is
+noticeably cheaper to check than a negative `isinstance()` call.
+"""
+if (_abc_impl := Iterable.__dict__.get('_abc_impl')) is not None:
+    # (the type of the `_abc_impl` attribute of every `abc.ABC` subclass -- such as Pydantic models -- with
+    # the C implementation of the `abc` module)
+    _NOT_DESCRIPTOR_PROXY_TYPES.add(type(_abc_impl))  # pyright: ignore[reportArgumentType]
 
 
 def _decorator_infos_for_class(
     typ: type[Any],
     *,
     collect_to_replace: bool,
-) -> tuple[DecoratorInfos, list[tuple[str, Any]]]:
-    """Collect a `DecoratorInfos` for class, without looking into bases."""
-    res = DecoratorInfos()
+) -> tuple[DecoratorInfos | None, list[tuple[str, Any]]]:
+    """Collect a `DecoratorInfos` for class, without looking into bases.
+
+    `None` is returned in place of the `DecoratorInfos` instance if the class doesn't have any decorator.
+    """
+    res: DecoratorInfos | None = None
     to_replace: list[tuple[str, Any]] = []
 
-    for var_name, var_value in vars(typ).items():
-        if isinstance(var_value, PydanticDescriptorProxy):
+    # (the exact type pre-check is a cheap way to rule out most of the values, see `_NOT_DESCRIPTOR_PROXY_TYPES`)
+    proxies = type_own_namespace_instances(typ, PydanticDescriptorProxy, _NOT_DESCRIPTOR_PROXY_TYPES)
+    if proxies:
+        for var_name, var_value in proxies:
+            if res is None:
+                res = DecoratorInfos()
             info = var_value.decorator_info
             if isinstance(info, ValidatorDecoratorInfo):
                 res.validators[var_name] = Decorator.build(typ, cls_var_name=var_name, shim=var_value.shim, info=info)

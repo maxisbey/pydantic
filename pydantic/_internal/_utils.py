@@ -5,7 +5,6 @@ This should be reduced as much as possible with functions only used in one place
 
 from __future__ import annotations as _annotations
 
-import dataclasses
 import keyword
 import warnings
 import weakref
@@ -13,7 +12,6 @@ from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from copy import deepcopy
-from functools import cached_property
 from inspect import Parameter
 from itertools import zip_longest
 from types import BuiltinFunctionType, CodeType, FunctionType, GeneratorType, LambdaType, ModuleType, NoneType
@@ -304,27 +302,37 @@ class ValueItems(_repr.Representation):
 
 if TYPE_CHECKING:
 
-    def LazyClassAttribute(name: str, get_value: Callable[[], T]) -> T: ...
+    def LazyClassAttribute(name: str, get_value: Callable[..., T], args: tuple[Any, ...] = ()) -> T: ...
 
 else:
 
     class LazyClassAttribute:
         """A descriptor exposing an attribute only accessible on a class (hidden from instances).
 
-        The attribute is lazily computed and cached during the first access.
+        The attribute is lazily computed (as `get_value(*args)`) and cached during the first access.
         """
 
-        def __init__(self, name: str, get_value: Callable[[], Any]) -> None:
+        __slots__ = ('name', 'get_value', 'args', '_value')
+
+        def __init__(self, name: str, get_value: Callable[..., Any], args: tuple[Any, ...] = ()) -> None:
             self.name = name
             self.get_value = get_value
+            self.args = args
 
-        @cached_property
+        @property
         def value(self) -> Any:
-            return self.get_value()
+            try:
+                return self._value
+            except AttributeError:
+                value = self._value = self.get_value(*self.args)
+                return value
 
         def __get__(self, instance: Any, owner: type[Any]) -> Any:
             if instance is None:
-                return self.value
+                try:
+                    return self._value
+                except AttributeError:
+                    return self.value
             raise AttributeError(f'{self.name!r} attribute of {owner.__name__!r} is class-only')
 
 
@@ -375,14 +383,21 @@ def get_first_not_none(a: Any, b: Any) -> Any:
     return a if a is not None else b
 
 
-@dataclasses.dataclass(frozen=True, slots=True)
 class SafeGetItemProxy:
     """Wrapper redirecting `__getitem__` to `get` with a sentinel value as default
 
     This makes it safe to use in `operator.itemgetter` when some keys may be missing
     """
 
+    __slots__ = ('wrapped',)
+
     wrapped: Mapping[str, Any]
+
+    def __init__(self, wrapped: Mapping[str, Any]) -> None:
+        self.wrapped = wrapped
+
+    def __repr__(self) -> str:
+        return f'{self.__class__.__qualname__}(wrapped={self.wrapped!r})'
 
     def __getitem__(self, key: str, /) -> Any:
         return self.wrapped.get(key, _SENTINEL)

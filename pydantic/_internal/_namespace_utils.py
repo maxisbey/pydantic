@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable, Generator, Iterator, Mapping
-from contextlib import contextmanager
-from functools import cached_property
+from collections.abc import Callable, Iterator, Mapping
+from types import MappingProxyType
 from typing import Any, NamedTuple, TypeAlias, TypeVar
 
 from typing_extensions import ParamSpec, TypeAliasType, TypeVarTuple
@@ -83,12 +82,38 @@ class LazyLocalNamespace(Mapping[str, Any]):
         ```
     """
 
+    __slots__ = ('_namespaces', '_data')
+
     def __init__(self, *namespaces: MappingNamespace) -> None:
         self._namespaces = namespaces
+        self._data: dict[str, Any] | None = None
 
-    @cached_property
+    @property
     def data(self) -> dict[str, Any]:
-        return {k: v for ns in self._namespaces for k, v in ns.items()}
+        """The flattened namespace, as a dictionary."""
+        if (data := self._data) is None:
+            data = {}
+            for ns in self._namespaces:
+                if type(ns) is MappingProxyType:
+                    # Class namespaces (by far the largest namespaces involved) are exposed as mapping proxies.
+                    # Working with a `dict` copy of them (`mappingproxy.copy()` delegates to the underlying
+                    # mapping) is way faster than going through the mapping protocol item by item:
+                    try:
+                        ns_copy = ns.copy()
+                    except AttributeError:  # pragma: no cover
+                        ns_copy = None
+                    if type(ns_copy) is dict:
+                        if data:
+                            data.update(ns_copy)
+                        else:
+                            data = ns_copy
+                        continue
+                # `dict.update()` is way faster than a comprehension for actual dicts (e.g. large module
+                # namespaces used as parent namespace during model rebuilds); other mappings are merged
+                # from their items, as key/value pairs:
+                data.update(ns if type(ns) is dict else ns.items())
+            self._data = data
+        return data
 
     def __len__(self) -> int:
         return len(self.data)
@@ -225,14 +250,24 @@ class NsResolver:
         namespaces_tuple: NamespacesTuple | None = None,
         parent_namespace: MappingNamespace | None = None,
     ) -> None:
-        self._base_ns_tuple = namespaces_tuple or NamespacesTuple({}, {})
+        # An empty namespace tuple is only created if necessary (see `_get_types_namespace()`):
+        self._base_ns_tuple = namespaces_tuple or None
         self._parent_ns = parent_namespace
         self._types_stack: list[type[Any] | TypeAliasType] = []
+        self._types_namespace: NamespacesTuple | None = None
 
-    @cached_property
+    @property
     def types_namespace(self) -> NamespacesTuple:
         """The current global and local namespaces to be used for annotations evaluation."""
+        # The namespaces tuple is computed lazily and cached until the types stack changes:
+        if (types_namespace := self._types_namespace) is None:
+            types_namespace = self._types_namespace = self._get_types_namespace()
+        return types_namespace
+
+    def _get_types_namespace(self) -> NamespacesTuple:
         if not self._types_stack:
+            if self._base_ns_tuple is None:
+                self._base_ns_tuple = NamespacesTuple({}, {})
             # TODO: should we merge the parent namespace here?
             # This is relevant for TypeAdapter, where there are no types on the stack, and we might
             # need access to the parent_ns. Right now, we sidestep this in `type_adapter.py` by passing
@@ -245,7 +280,8 @@ class NsResolver:
             #     return NamespacesTuple(self._base_ns_tuple.globals, LazyLocalNamespace(*locals_list))
             return self._base_ns_tuple
 
-        typ = self._types_stack[-1]
+        types_stack = self._types_stack
+        typ = types_stack[-1]
 
         globalns = get_module_ns_of(typ)
 
@@ -254,8 +290,8 @@ class NsResolver:
         # An optional parent namespace that will be added to the locals with the lowest priority
         if self._parent_ns is not None:
             locals_list.append(self._parent_ns)
-        if len(self._types_stack) > 1:
-            first_type = self._types_stack[0]
+        if len(types_stack) > 1:
+            first_type = types_stack[0]
             locals_list.append({first_type.__name__: first_type})
 
         # Adding `__type_params__` *before* `vars(typ)`, as the latter takes priority
@@ -272,22 +308,30 @@ class NsResolver:
 
         # TypeAliasType instances don't have a `__dict__` attribute, so the check
         # is necessary:
-        if hasattr(typ, '__dict__'):
-            locals_list.append(vars(typ))
+        if (typ_dict := getattr(typ, '__dict__', None)) is not None:
+            locals_list.append(typ_dict)
 
         # The `len(self._types_stack) > 1` check above prevents this from being added twice:
         locals_list.append({typ.__name__: typ})
 
-        return NamespacesTuple(globalns, LazyLocalNamespace(*locals_list))
+        # Equivalent to (but cheaper than) `NamespacesTuple(globalns, LazyLocalNamespace(*locals_list))`:
+        return tuple.__new__(NamespacesTuple, (globalns, LazyLocalNamespace(*locals_list)))
 
-    @contextmanager
-    def push(self, typ: type[Any] | TypeAliasType, /) -> Generator[None]:
-        """Push a type to the stack."""
+    def push(self, typ: type[Any] | TypeAliasType, /) -> NsResolver:
+        """Push a type to the stack.
+
+        To be used as a context manager: the instance itself acts as a (re-entrant) context manager
+        (this is faster than a generator-based one), and the type is popped from the stack on exit.
+        """
         self._types_stack.append(typ)
-        # Reset the cached property:
-        self.__dict__.pop('types_namespace', None)
-        try:
-            yield
-        finally:
-            self._types_stack.pop()
-            self.__dict__.pop('types_namespace', None)
+        # Reset the cached namespace:
+        self._types_namespace = None
+        return self
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *exc_info: object) -> None:
+        self._types_stack.pop()
+        # Reset the cached namespace:
+        self._types_namespace = None

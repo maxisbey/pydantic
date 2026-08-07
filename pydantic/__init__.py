@@ -1,12 +1,20 @@
+# `uuid` (imported by pydantic anyway) loads libuuid, a shared library using thread-local storage. With glibc < 2.39,
+# loading such a library *after* the pydantic-core extension module leaves the thread-local storage accesses of the
+# interpreter (with a shared libpython) and of the extension on glibc's slow path, until a thread-local of the most
+# recently loaded library happens to be accessed (https://sourceware.org/bugzilla/show_bug.cgi?id=19924) -- which
+# slows down everything that follows, model class creation included, by several percent. So import it before
+# pydantic-core (first imported through `.version` below), whose initialization does access its own thread-locals.
+import uuid as _uuid  # isort: skip
 from importlib import import_module
 from typing import TYPE_CHECKING
 from warnings import warn
 
+from . import _internal  # noqa: F401 (binds the -- empty -- subpackage, as importing its submodules here used to)
 from ._migration import getattr_migration
 from .version import VERSION, _ensure_pydantic_core_version
 
 _ensure_pydantic_core_version()
-del _ensure_pydantic_core_version
+del _ensure_pydantic_core_version, _uuid
 
 if TYPE_CHECKING:
     # import of virtually everything is supported via `__getattr__` below,

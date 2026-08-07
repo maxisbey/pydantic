@@ -984,7 +984,7 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
         # this gives us `{T: str, U: bool, V: int}`:
         typevars_map = _generics.map_generic_model_arguments(cls, typevar_values)
         # We also update the provided args to use defaults values (`(str, bool)` becomes `(str, bool, int)`):
-        typevar_values = tuple(v for v in typevars_map.values())
+        typevar_values = tuple(typevars_map.values())
 
         if _utils.all_identical(typevars_map.keys(), typevars_map.values()) and typevars_map:
             submodel = cls  # if arguments are equal to parameters it's the same object
@@ -1001,9 +1001,11 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
             params = tuple(
                 dict.fromkeys(_generics.iter_contained_typevars(typevars_map.values()))
             )  # use dict as ordered set
+            # Part of the cache keys, computed once for the late cache lookup and the cache update:
+            union_orderings_key = _generics._union_orderings_key(typevar_values)
 
             with _generics.generic_recursion_self_type(origin, args) as maybe_self_type:
-                cached = _generics.get_cached_generic_type_late(cls, typevar_values, origin, args)
+                cached = _generics.get_cached_generic_type_late(cls, typevar_values, origin, args, union_orderings_key)
                 if cached is not None:
                     return cached
 
@@ -1026,7 +1028,7 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
 
                 submodel = _generics.create_generic_submodel(model_name, origin, args, params)
 
-                _generics.set_cached_generic_type(cls, typevar_values, submodel, origin, args)
+                _generics.set_cached_generic_type(cls, typevar_values, submodel, origin, args, union_orderings_key)
 
         return submodel
 

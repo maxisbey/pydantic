@@ -134,10 +134,15 @@ JsonSchemaKeyT = TypeVar('JsonSchemaKeyT', bound=Hashable)
 _PRIMITIVE_JSON_SCHEMA_TYPES = ('string', 'boolean', 'null', 'integer', 'number')
 
 
-@dataclasses.dataclass(slots=True)
 class _DefinitionsRemapping:
+    __slots__ = ('defs_remapping', 'json_remapping')
+
     defs_remapping: dict[DefsRef, DefsRef]
     json_remapping: dict[JsonRef, JsonRef]
+
+    def __init__(self, defs_remapping: dict[DefsRef, DefsRef], json_remapping: dict[JsonRef, JsonRef]) -> None:
+        self.defs_remapping = defs_remapping
+        self.json_remapping = json_remapping
 
     @staticmethod
     def from_prioritized_choices(

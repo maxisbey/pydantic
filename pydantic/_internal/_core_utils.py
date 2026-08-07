@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, TypeAlias, TypeGuard
+from typing import TYPE_CHECKING, Any, Generic, TypeAlias, TypeGuard
 
 from pydantic_core import CoreSchema, core_schema
 from typing_extensions import get_args, get_origin  # noqa: UP035
@@ -35,6 +35,8 @@ CoreSchemaField: TypeAlias = (
 
 CoreSchemaOrField: TypeAlias = core_schema.CoreSchema | CoreSchemaField
 
+_MISSING = object()
+
 _CORE_SCHEMA_FIELD_TYPES = {'typed-dict-field', 'dataclass-field', 'model-field', 'computed-field'}
 _FUNCTION_WITH_INNER_SCHEMA_TYPES = {'function-before', 'function-after', 'function-wrap'}
 _LIST_LIKE_SCHEMA_WITH_ITEMS_TYPES = {'list', 'set', 'frozenset'}
@@ -64,40 +66,57 @@ def is_list_like_schema_with_items_schema(
     return schema['type'] in _LIST_LIKE_SCHEMA_WITH_ITEMS_TYPES
 
 
+_GENERIC_ALIAS_IS_TYPE: bool = isinstance(list[int], type)
+"""On Python 3.10, `types.GenericAlias` instances (e.g. `list[int]`) pass `isinstance()` checks against `type`."""
+
+
 def get_type_ref(type_: Any, args_override: tuple[type[Any], ...] | None = None) -> str:
     """Produces the ref to be used for this type by pydantic_core's core schemas.
 
     This `args_override` argument was added for the purpose of creating valid recursive references
     when creating generic models without needing to create a concrete class.
     """
-    origin = get_origin(type_) or type_
-
-    args = get_args(type_) if is_generic_alias(type_) else (args_override or ())
+    if isinstance(type_, type) and not (_GENERIC_ALIAS_IS_TYPE and is_generic_alias(type_)):
+        # A class (by far the most common case, hence checked first). Note: `get_origin()` is relatively
+        # expensive, and can only return a non-`None` value for generic aliases, `Generic`,
+        # `ParamSpec.args/kwargs` and unpacked tuple types:
+        origin = (get_origin(type_) or type_) if type_ is Generic else type_
+        args = args_override or ()
+    elif is_generic_alias(type_):
+        origin = get_origin(type_) or type_
+        args = get_args(type_)
+    else:
+        origin = get_origin(type_) or type_
+        args = args_override or ()
     generic_metadata = getattr(type_, '__pydantic_generic_metadata__', None)
     if generic_metadata:
         origin = generic_metadata['origin'] or origin
         args = generic_metadata['args'] or args
 
     module_name = getattr(origin, '__module__', '<No __module__>')
-    if typing_objects.is_typealiastype(origin):
+    # (type alias types are never classes, no need to perform the relatively expensive check for them):
+    if not isinstance(origin, type) and typing_objects.is_typealiastype(origin):
         type_ref = f'{module_name}.{origin.__name__}:{id(origin)}'
     else:
-        try:
-            qualname = getattr(origin, '__qualname__', f'<No __qualname__: {origin}>')
-        except Exception:
-            qualname = getattr(origin, '__qualname__', '<No __qualname__>')
+        # Note: the formatting of the fallback value is deferred, as `get_type_ref()` is performance sensitive:
+        qualname = getattr(origin, '__qualname__', _MISSING)
+        if qualname is _MISSING:
+            try:
+                qualname = f'<No __qualname__: {origin}>'
+            except Exception:
+                qualname = '<No __qualname__>'
         type_ref = f'{module_name}.{qualname}:{id(origin)}'
 
-    arg_refs: list[str] = []
-    for arg in args:
-        if isinstance(arg, str):
-            # Handle string literals as a special case; we may be able to remove this special handling if we
-            # wrap them in a ForwardRef at some point.
-            arg_ref = f'{arg}:str-{id(arg)}'
-        else:
-            arg_ref = f'{_repr.display_as_type(arg)}:{id(arg)}'
-        arg_refs.append(arg_ref)
-    if arg_refs:
+    if args:
+        arg_refs: list[str] = []
+        for arg in args:
+            if isinstance(arg, str):
+                # Handle string literals as a special case; we may be able to remove this special handling if we
+                # wrap them in a ForwardRef at some point.
+                arg_ref = f'{arg}:str-{id(arg)}'
+            else:
+                arg_ref = f'{_repr.display_as_type(arg)}:{id(arg)}'
+            arg_refs.append(arg_ref)
         type_ref = f'{type_ref}[{",".join(arg_refs)}]'
     return type_ref
 

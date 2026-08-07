@@ -18,11 +18,22 @@ mod argument_markers;
 mod build_tools;
 mod common;
 mod definitions;
+#[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+mod dict_not_none;
 mod errors;
 mod input;
 mod lookup_key;
+#[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+mod model_class_lookup;
+#[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+mod model_namespace_dict;
 mod recursion_guard;
+mod schema_copy;
+mod schema_gather;
+mod schema_keys;
 mod serializers;
+#[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+mod slots_object;
 mod tools;
 mod url;
 mod validators;
@@ -35,6 +46,8 @@ pub use build_tools::SchemaError;
 pub use errors::{
     PydanticCustomError, PydanticKnownError, PydanticOmit, PydanticUseDefault, ValidationError, list_all_errors,
 };
+pub use schema_copy::_copy_schema;
+pub use schema_gather::{_gather_schemas_for_cleaning, _inline_definitions};
 pub use serializers::{
     PydanticSerializationError, PydanticSerializationUnexpectedValue, SchemaSerializer, WarningsArg, to_json,
     to_jsonable_python,
@@ -113,10 +126,10 @@ pub mod _pydantic_core {
 
     #[pymodule_export]
     use crate::{
-        ArgsKwargs, PyMultiHostUrl, PySome, PyUrl, PydanticCustomError, PydanticKnownError, PydanticOmit,
-        PydanticSerializationError, PydanticSerializationUnexpectedValue, PydanticUndefinedType, PydanticUseDefault,
-        SchemaError, SchemaSerializer, SchemaValidator, TzInfo, ValidationError, from_json, list_all_errors, to_json,
-        to_jsonable_python,
+        _copy_schema, _gather_schemas_for_cleaning, _inline_definitions, ArgsKwargs, PyMultiHostUrl, PySome, PyUrl,
+        PydanticCustomError, PydanticKnownError, PydanticOmit, PydanticSerializationError,
+        PydanticSerializationUnexpectedValue, PydanticUndefinedType, PydanticUseDefault, SchemaError, SchemaSerializer,
+        SchemaValidator, TzInfo, ValidationError, from_json, list_all_errors, to_json, to_jsonable_python,
     };
 
     #[pymodule_init]
@@ -126,6 +139,24 @@ pub mod _pydantic_core {
         m.add("build_info", build_info())?;
         m.add("_recursion_limit", recursion_guard::RECURSION_GUARD_LIMIT)?;
         m.add("PydanticUndefined", PydanticUndefinedType::get(m.py()))?;
+        #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+        m.add("_dict_not_none", dict_not_none::make_dict_not_none(m)?)?;
+        #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+        {
+            let objects = model_class_lookup::make_model_class_lookup_objects(m)?;
+            m.add("_model_class_getattr", objects.model_class_getattr)?;
+            m.add("_model_class_hasattr", objects.model_class_hasattr)?;
+            m.add("_type_own_dict_get", objects.type_own_dict_get)?;
+            m.add("_type_own_namespace_instances", objects.type_own_namespace_instances)?;
+            m.add("_type_lookup", objects.type_lookup)?;
+            m.add(
+                "_install_model_metaclass_getattro",
+                objects.install_model_metaclass_getattro,
+            )?;
+            m.add("_copy_slots_object", slots_object::make_copy_slots_object(m)?)?;
+        }
+        #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+        m.add_class::<model_namespace_dict::ModelNamespaceDict>()?;
         Ok(())
     }
 }

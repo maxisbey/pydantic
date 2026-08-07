@@ -5,12 +5,11 @@ import sys
 import types
 import typing
 from collections import ChainMap
-from collections.abc import Generator, Mapping
-from contextlib import contextmanager
+from collections.abc import Iterator, Mapping
 from contextvars import ContextVar
 from functools import reduce
 from itertools import zip_longest
-from types import prepare_class
+from types import NoneType
 from typing import TYPE_CHECKING, Annotated, Any, TypedDict, TypeVar, cast
 from weakref import WeakValueDictionary
 
@@ -21,7 +20,8 @@ from typing_inspection.introspection import is_union_origin
 from . import _typing_extra
 from ._core_utils import get_type_ref
 from ._forward_ref import PydanticRecursiveRef
-from ._utils import all_identical, is_model_class
+from ._import_utils import import_cached_base_model
+from ._utils import all_identical, is_model_class, lenient_issubclass
 
 if TYPE_CHECKING:
     from ..main import BaseModel
@@ -135,8 +135,10 @@ def create_generic_submodel(
     if '__slots__' in origin.__dict__:
         namespace['__slots__'] = origin.__dict__['__slots__']
     bases = (origin,)
-    meta, ns, kwds = prepare_class(model_name, bases)
-    namespace.update(ns)
+    # Equivalent to `meta, ns, kwds = types.prepare_class(model_name, bases)` (with a single base
+    # and no keywords, the most derived metaclass is the one of the base, and `kwds` is empty):
+    meta: type[Any] = type(origin)
+    namespace.update(meta.__prepare__(model_name, bases))
     created_model = meta(
         model_name,
         bases,
@@ -147,7 +149,6 @@ def create_generic_submodel(
             'parameters': params,
         },
         __pydantic_reset_parent_namespace__=False,
-        **kwds,
     )
 
     model_module, called_globally = _get_caller_frame_info(depth=3)
@@ -187,23 +188,37 @@ def _get_caller_frame_info(depth: int = 2) -> tuple[str | None, bool]:
 DictValues: type[Any] = {}.values().__class__
 
 
-def iter_contained_typevars(v: Any) -> Generator[TypeVar]:
+def iter_contained_typevars(v: Any) -> Iterator[TypeVar]:
     """Recursively iterate through all subtypes and type args of `v` and yield any typevars that are found.
 
     This is inspired as an alternative to directly accessing the `__parameters__` attribute of a GenericAlias,
     since __parameters__ of (nested) generic BaseModel subclasses won't show up in that list.
     """
+    typevars: list[TypeVar] = []
+    _collect_contained_typevars(v, typevars, import_cached_base_model())
+    return iter(typevars)
+
+
+_NO_CONTAINED_TYPEVARS_TYPES: set[type[Any]] = {str, int, float, bytes, bool, NoneType}
+"""(Exact) types whose instances can't contain type variables (nor have arguments), e.g. `Literal` values."""
+
+
+def _collect_contained_typevars(v: Any, typevars: list[TypeVar], BaseModel_: type[BaseModel]) -> None:
+    """Recursive accumulator for `iter_contained_typevars()` (avoids the overhead of nested generators)."""
     if isinstance(v, TypeVar):
-        yield v
-    elif is_model_class(v):
-        yield from v.__pydantic_generic_metadata__['parameters']
+        typevars.append(v)
+    elif v.__class__ in _NO_CONTAINED_TYPEVARS_TYPES:
+        # What the `else` branch boils down to for these (`get_args()` returns an empty tuple).
+        return
+    # Inlined version of `is_model_class()`:
+    elif lenient_issubclass(v, BaseModel_) and v is not BaseModel_:
+        typevars.extend(v.__pydantic_generic_metadata__['parameters'])  # pyright: ignore[reportAttributeAccessIssue]
     elif isinstance(v, (DictValues, list)):
-        for var in v:
-            yield from iter_contained_typevars(var)
+        for var in v:  # pyright: ignore[reportGeneralTypeIssues]
+            _collect_contained_typevars(var, typevars, BaseModel_)
     else:
-        args = get_args(v)
-        for arg in args:
-            yield from iter_contained_typevars(arg)
+        for arg in get_args(v):
+            _collect_contained_typevars(arg, typevars, BaseModel_)
 
 
 def get_args(v: Any) -> Any:
@@ -247,11 +262,14 @@ def get_model_typevars_map(cls: type[BaseModel]) -> dict[TypeVar, Any]:
     # TODO: This could be unified with `get_standard_typevars_map` if we stored the generic metadata
     #   in the __origin__, __args__, and __parameters__ attributes of the model.
     generic_metadata = cls.__pydantic_generic_metadata__
-    origin = generic_metadata['origin']
     args = generic_metadata['args']
     if not args:
         # No need to go into `iter_contained_typevars`:
         return {}
+    origin = generic_metadata['origin']
+    if is_model_class(origin):
+        # Equivalent to (but faster than) what `iter_contained_typevars(origin)` gives:
+        return dict(zip(origin.__pydantic_generic_metadata__['parameters'], args, strict=True))
     return dict(zip(iter_contained_typevars(origin), args, strict=True))
 
 
@@ -408,36 +426,55 @@ def map_generic_model_arguments(cls: type[BaseModel], args: tuple[Any, ...]) -> 
 _generic_recursion_cache: ContextVar[set[str] | None] = ContextVar('_generic_recursion_cache', default=None)
 
 
-@contextmanager
-def generic_recursion_self_type(
-    origin: type[BaseModel], args: tuple[Any, ...]
-) -> Generator[PydanticRecursiveRef | None]:
-    """This contextmanager should be placed around the recursive calls used to build a generic type,
+class generic_recursion_self_type:
+    """This context manager should be placed around the recursive calls used to build a generic type,
     and accept as arguments the generic origin type and the type arguments being passed to it.
 
     If the same origin and arguments are observed twice, it implies that a self-reference placeholder
     can be used while building the core schema, and will produce a schema_ref that will be valid in the
     final parent schema.
-    """
-    previously_seen_type_refs = _generic_recursion_cache.get()
-    if previously_seen_type_refs is None:
-        previously_seen_type_refs = set()
-        token = _generic_recursion_cache.set(previously_seen_type_refs)
-    else:
-        token = None
 
-    try:
-        type_ref = get_type_ref(origin, args_override=args)
-        if type_ref in previously_seen_type_refs:
-            self_type = PydanticRecursiveRef(type_ref=type_ref)
-            yield self_type
+    (This is implemented as a class rather than a generator-based context manager for performance reasons.)
+    """
+
+    __slots__ = ('_origin', '_args', '_token', '_seen', '_added_type_ref')
+
+    def __init__(self, origin: type[BaseModel], args: tuple[Any, ...]) -> None:
+        self._origin = origin
+        self._args = args
+
+    def __enter__(self) -> PydanticRecursiveRef | None:
+        previously_seen_type_refs = _generic_recursion_cache.get()
+        if previously_seen_type_refs is None:
+            previously_seen_type_refs = set()
+            self._token = _generic_recursion_cache.set(previously_seen_type_refs)
         else:
-            previously_seen_type_refs.add(type_ref)
-            yield
-            previously_seen_type_refs.remove(type_ref)
-    finally:
-        if token:
-            _generic_recursion_cache.reset(token)
+            self._token = None
+        self._seen = previously_seen_type_refs
+        self._added_type_ref = None
+
+        try:
+            type_ref = get_type_ref(self._origin, args_override=self._args)
+            if type_ref in previously_seen_type_refs:
+                return PydanticRecursiveRef(type_ref=type_ref)
+            else:
+                previously_seen_type_refs.add(type_ref)
+                self._added_type_ref = type_ref
+                return None
+        except BaseException:
+            if self._token:
+                _generic_recursion_cache.reset(self._token)
+            raise
+
+    def __exit__(self, exc_type: type[BaseException] | None, *exc_info: object) -> None:
+        try:
+            if exc_type is None and self._added_type_ref is not None:
+                # (as with the previous generator-based implementation, the type ref
+                # is only removed if no exception happened):
+                self._seen.remove(self._added_type_ref)
+        finally:
+            if self._token:
+                _generic_recursion_cache.reset(self._token)
 
 
 def recursively_defined_type_refs() -> set[str]:
@@ -483,12 +520,21 @@ def get_cached_generic_type_early(parent: type[BaseModel], typevar_values: Any) 
 
 
 def get_cached_generic_type_late(
-    parent: type[BaseModel], typevar_values: Any, origin: type[BaseModel], args: tuple[Any, ...]
+    parent: type[BaseModel],
+    typevar_values: tuple[Any, ...],
+    origin: type[BaseModel],
+    args: tuple[Any, ...],
+    union_orderings_key: tuple[Any, ...] | None = None,
 ) -> type[BaseModel] | None:
-    """See the docstring of `get_cached_generic_type_early` for more information about the two-stage cache lookup."""
-    cached = _generic_cache_get(_late_cache_key(origin, args, typevar_values))
+    """See the docstring of `get_cached_generic_type_early` for more information about the two-stage cache lookup.
+
+    `union_orderings_key` is `_union_orderings_key(typevar_values)`, if already computed by the caller.
+    """
+    if union_orderings_key is None:
+        union_orderings_key = _union_orderings_key(typevar_values)
+    cached = _generic_cache_get(_late_cache_key(origin, args, typevar_values, union_orderings_key))
     if cached is not None:
-        set_cached_generic_type(parent, typevar_values, cached, origin, args)
+        set_cached_generic_type(parent, typevar_values, cached, origin, args, union_orderings_key)
     return cached
 
 
@@ -498,15 +544,23 @@ def set_cached_generic_type(
     type_: type[BaseModel],
     origin: type[BaseModel] | None = None,
     args: tuple[Any, ...] | None = None,
+    union_orderings_key: tuple[Any, ...] | None = None,
 ) -> None:
     """See the docstring of `get_cached_generic_type_early` for more information about why items are cached with
     two different keys.
+
+    `union_orderings_key` is `_union_orderings_key(typevar_values)`, if already computed by the caller.
     """
-    _generic_cache_set(_early_cache_key(parent, typevar_values), type_)
+    keys: tuple[Any, ...] = _union_orderings_key(typevar_values) if union_orderings_key is None else union_orderings_key
+    _generic_cache_set(_early_cache_key(parent, typevar_values, keys), type_)
     if len(typevar_values) == 1:
-        _generic_cache_set(_early_cache_key(parent, typevar_values[0]), type_)
+        # (for a tuple, the union orderings key is the tuple of the keys of the items):
+        _generic_cache_set(_early_cache_key(parent, typevar_values[0], keys[0]), type_)
     if origin and args:
-        _generic_cache_set(_late_cache_key(origin, args, typevar_values), type_)
+        _generic_cache_set(_late_cache_key(origin, args, typevar_values, keys), type_)
+
+
+_MISSING_KEY: Any = object()
 
 
 def _union_orderings_key(typevar_values: Any) -> Any:
@@ -523,14 +577,19 @@ def _union_orderings_key(typevar_values: Any) -> Any:
     (See https://github.com/python/cpython/issues/86483 for reference.)
     """
     if isinstance(typevar_values, tuple):
-        return tuple(_union_orderings_key(value) for value in typevar_values)
+        return tuple([_union_orderings_key(value) for value in typevar_values])
+    elif isinstance(typevar_values, type):
+        # Fast path for classes (the most common type arguments), which can't have a union origin:
+        return ()
     elif typing_objects.is_union(typing_extensions.get_origin(typevar_values)):
         return get_args(typevar_values)
     else:
         return ()
 
 
-def _early_cache_key(cls: type[BaseModel], typevar_values: Any) -> GenericTypesCacheKey:
+def _early_cache_key(
+    cls: type[BaseModel], typevar_values: Any, union_orderings_key: Any = _MISSING_KEY
+) -> GenericTypesCacheKey:
     """This is intended for minimal computational overhead during lookups of cached types.
 
     Note that this is overly simplistic, and it's possible that two different cls/typevar_values
@@ -538,17 +597,27 @@ def _early_cache_key(cls: type[BaseModel], typevar_values: Any) -> GenericTypesC
     To handle this, we have a fallback _late_cache_key that is checked later if the _early_cache_key
     lookup fails, and should result in a cache hit _precisely_ when the inputs to __class_getitem__
     would result in the same type.
+
+    `union_orderings_key` is `_union_orderings_key(typevar_values)`, if already computed by the caller.
     """
-    return cls, typevar_values, _union_orderings_key(typevar_values)
+    if union_orderings_key is _MISSING_KEY:
+        union_orderings_key = _union_orderings_key(typevar_values)
+    return cls, typevar_values, union_orderings_key
 
 
-def _late_cache_key(origin: type[BaseModel], args: tuple[Any, ...], typevar_values: Any) -> GenericTypesCacheKey:
+def _late_cache_key(
+    origin: type[BaseModel], args: tuple[Any, ...], typevar_values: Any, union_orderings_key: Any = _MISSING_KEY
+) -> GenericTypesCacheKey:
     """This is intended for use later in the process of creating a new type, when we have more information
     about the exact args that will be passed. If it turns out that a different set of inputs to
     __class_getitem__ resulted in the same inputs to the generic type creation process, we can still
     return the cached type, and update the cache with the _early_cache_key as well.
+
+    `union_orderings_key` is `_union_orderings_key(typevar_values)`, if already computed by the caller.
     """
     # The _union_orderings_key is placed at the start here to ensure there cannot be a collision with an
     # _early_cache_key, as that function will always produce a BaseModel subclass as the first item in the key,
     # whereas this function will always produce a tuple as the first item in the key.
-    return _union_orderings_key(typevar_values), origin, args
+    if union_orderings_key is _MISSING_KEY:
+        union_orderings_key = _union_orderings_key(typevar_values)
+    return union_orderings_key, origin, args

@@ -37,7 +37,7 @@ from typing_extensions import (  # noqa: UP035 (for `get_args` and `get_origin`)
     get_origin,
 )
 
-from ._internal import _fields, _utils, _validators
+from ._internal import _fields, _utils
 from ._migration import getattr_migration
 from .annotated_handlers import GetCoreSchemaHandler, GetJsonSchemaHandler
 from .errors import PydanticUserError
@@ -1010,15 +1010,15 @@ else:
         def __get_pydantic_core_schema__(
             cls, source: type[Any], handler: GetCoreSchemaHandler
         ) -> core_schema.CoreSchema:
+            from ._internal._validators import import_string
+
             serializer = core_schema.plain_serializer_function_ser_schema(cls._serialize, when_used='json')
             if cls is source:
                 # Treat bare usage of ImportString (`schema is None`) as the same as ImportString[Any]
-                return core_schema.no_info_plain_validator_function(
-                    function=_validators.import_string, serialization=serializer
-                )
+                return core_schema.no_info_plain_validator_function(function=import_string, serialization=serializer)
             else:
                 return core_schema.no_info_before_validator_function(
-                    function=_validators.import_string, schema=handler(source), serialization=serializer
+                    function=import_string, schema=handler(source), serialization=serializer
                 )
 
         @classmethod
