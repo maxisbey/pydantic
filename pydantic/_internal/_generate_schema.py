@@ -1176,7 +1176,7 @@ class GenerateSchema:
                             for d in computed_fields.values()
                         ]
                         if computed_fields
-                        else [],
+                        else None,
                         extras_schema=extras_schema,
                         extras_keys_schema=extras_keys_schema,
                         model_name=cls.__name__,
@@ -1556,7 +1556,7 @@ class GenerateSchema:
             validation_alias=_convert_to_aliases(field_info.validation_alias),
             serialization_alias=field_info.serialization_alias,
             serialization_exclude_if=field_info.exclude_if,
-            metadata=metadata,
+            metadata=metadata or None,
         )
 
     def _generate_md_field_schema(
@@ -1580,7 +1580,8 @@ class GenerateSchema:
             field_schema['serialization_exclude_if'] = serialization_exclude_if
         if (frozen := field_info.frozen) is not None:
             field_schema['frozen'] = frozen
-        field_schema['metadata'] = metadata
+        if metadata:
+            field_schema['metadata'] = metadata
         return field_schema  # pyright: ignore[reportReturnType]
 
     def _generate_dc_field_schema(
@@ -1602,7 +1603,7 @@ class GenerateSchema:
             serialization_alias=field_info.serialization_alias,
             serialization_exclude_if=field_info.exclude_if,
             frozen=field_info.frozen,
-            metadata=metadata,
+            metadata=metadata or None,
         )
 
     def _common_field_schema(  # C901
@@ -1865,7 +1866,7 @@ class GenerateSchema:
                         self._computed_field_schema(d, decorators.field_serializers) for d in computed_fields.values()
                     ]
                     if (computed_fields := decorators._computed_fields)
-                    else [],
+                    else None,
                     extra_behavior=extra_behavior,
                     extras_schema=extras_schema,
                     ref=typed_dict_ref,
@@ -2275,7 +2276,7 @@ class GenerateSchema:
                         self._computed_field_schema(d, decorators.field_serializers) for d in computed_fields.values()
                     ]
                     if (computed_fields := decorators._computed_fields)
-                    else [],
+                    else None,
                     collect_init_only=has_post_init,
                 )
 
