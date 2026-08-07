@@ -6,7 +6,7 @@ import sys
 from copy import deepcopy
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
 from dirty_equals import Contains, IsPartialDict
@@ -19,6 +19,7 @@ from pydantic._internal._core_metadata import update_core_metadata
 from pydantic._internal._fields import resolve_default_value
 from pydantic._internal._generate_schema import GenerateSchema
 from pydantic._internal._repr import Representation
+from pydantic._internal._schema_gather import MissingDefinitionError, gather_schemas_for_cleaning
 from pydantic._internal._validators import _extract_decimal_digits_info
 from pydantic.config import JsonDict
 from pydantic.json_schema import GetJsonSchemaHandler, JsonSchemaValue, PydanticJsonSchemaWarning
@@ -140,6 +141,50 @@ def test_core_schema_with_model_used_in_multiple_places(nested_ref: bool) -> Non
         schema=(IsPartialDict(type='list', items_schema=inner) if nested_ref else inner),
         definitions=[IsPartialDict(type='model', cls=M1)],  # This was used in multiple places
     )
+
+
+def test_gather_schemas_for_cleaning_skips_leaf_definitions() -> None:
+    dangling_ref = cs.definition_reference_schema('dangling')
+    leaf = cs.typed_dict_schema({'a': cs.typed_dict_field(dangling_ref)}, ref='leaf')
+    schema = cs.list_schema(cs.definition_reference_schema('leaf'))
+
+    with pytest.raises(MissingDefinitionError):
+        gather_schemas_for_cleaning(schema, {'leaf': leaf})
+
+    # Definitions marked as leaves are collected but not traversed:
+    result = gather_schemas_for_cleaning(schema, {'leaf': leaf}, leaf_schema_ids={id(leaf)})
+    assert result['collected_references'] == {'leaf': schema['items_schema']}
+    assert result['deferred_discriminator_schemas'] == []
+
+
+def test_complete_model_schema_mutated_through_handler_is_traversed() -> None:
+    """The core schema of an already built model isn't traversed again during schema cleaning
+    of other models, unless it was handed out through the `GetCoreSchemaHandler` API.
+    """
+
+    class Other(BaseModel):
+        x: int
+
+    class M1(BaseModel):
+        a: int
+
+    class AddSerializer:
+        def __get_pydantic_core_schema__(self, source: Any, handler: Any) -> CoreSchema:
+            schema = handler(source)
+            assert schema['type'] == 'definition-ref'
+            model_schema = handler.resolve_ref_schema(schema)
+            model_schema['serialization'] = cs.plain_serializer_function_ser_schema(
+                lambda v: Other(x=v.a), return_schema=handler.generate_schema(Other)
+            )
+            return schema
+
+    class M2(BaseModel):
+        b: Annotated[M1, AddSerializer()]
+
+    b_schema = M2.__pydantic_core_schema__['schema']['fields']['b']['schema']
+    assert b_schema['type'] == 'model'
+    assert b_schema['serialization']['return_schema']['type'] == 'model'
+    assert M2(b={'a': 1}).model_dump() == {'b': {'x': 1}}
 
 
 def test_representation_integrations():

@@ -79,6 +79,7 @@ from ..warnings import (
     UnsupportedFieldAttributeWarning,
 )
 from . import _decorators, _discriminated_union, _known_annotated_metadata, _repr, _typing_extra
+from ._class_namespace import type_own_dict_get
 from ._config import ConfigWrapper, ConfigWrapperStack
 from ._core_metadata import CoreMetadata, update_core_metadata
 from ._core_utils import (
@@ -113,7 +114,7 @@ from ._generics import get_standard_typevars_map, replace_types
 from ._import_utils import import_cached_base_model, import_cached_field_info
 from ._mock_val_ser import MockCoreSchema
 from ._namespace_utils import NamespacesTuple, NsResolver
-from ._schema_gather import MissingDefinitionError, gather_schemas_for_cleaning
+from ._schema_gather import MissingDefinitionError, _inline_definitions, gather_schemas_for_cleaning
 from ._schema_generation_shared import CallbackGetCoreSchemaHandler
 from ._utils import lenient_issubclass, smart_deepcopy
 
@@ -811,21 +812,20 @@ class GenerateSchema:
 
     def _model_schema(self, cls: type[BaseModel]) -> core_schema.CoreSchema:
         """Generate schema for a Pydantic model."""
+        # If the class already has a usable core schema, embed it. This is checked *before* entering
+        # `get_schema_or_ref()`: `unpack_complete_schema()` performs the same already-seen/already-defined
+        # short-circuit, using the reference stored in the schema instead of recomputing `get_type_ref()`.
+        schema = type_own_dict_get(cls, '__pydantic_core_schema__', None)
+        # (The `schema_type is dict` check is an optimization, as `MockCoreSchema` is an ABC (slow instance check)):
+        schema_type = type(schema)
+        if schema is not None and (schema_type is dict or not isinstance(schema, MockCoreSchema)):
+            return self.defs.unpack_complete_schema(schema, cls, finalized=cls.__pydantic_complete__)
+
         BaseModel_ = import_cached_base_model()
 
         with self.defs.get_schema_or_ref(cls) as (model_ref, maybe_schema):
             if maybe_schema is not None:
                 return maybe_schema
-
-            schema = cls.__dict__.get('__pydantic_core_schema__')
-            if schema is not None and not isinstance(schema, MockCoreSchema):
-                if schema['type'] == 'definitions':
-                    schema = self.defs.unpack_definitions(schema)
-                ref = get_ref(schema)
-                if ref:
-                    return self.defs.create_definition_reference_schema(schema)
-                else:
-                    return schema
 
             config_wrapper = ConfigWrapper(cls.model_config, check=False)
 
@@ -1830,6 +1830,16 @@ class GenerateSchema:
         self, dataclass: type[StandardDataclass], origin: type[StandardDataclass] | None
     ) -> core_schema.CoreSchema:
         """Generate schema for a dataclass."""
+        # Same as in `_model_schema()`: an existing usable core schema is embedded directly, before (and
+        # equivalently to) entering `get_schema_or_ref()`.
+        schema = dataclass.__dict__.get('__pydantic_core_schema__')
+        # (The `schema_type is dict` check is an optimization, as `MockCoreSchema` is an ABC (slow instance check)):
+        schema_type = type(schema)
+        if schema is not None and (schema_type is dict or not isinstance(schema, MockCoreSchema)):
+            return self.defs.unpack_complete_schema(
+                schema, dataclass, finalized=dataclass.__dict__.get('__pydantic_complete__', False)
+            )
+
         with (
             self.model_type_stack.push(dataclass),
             self.defs.get_schema_or_ref(dataclass) as (
@@ -1839,16 +1849,6 @@ class GenerateSchema:
         ):
             if maybe_schema is not None:
                 return maybe_schema
-
-            schema = dataclass.__dict__.get('__pydantic_core_schema__')
-            if schema is not None and not isinstance(schema, MockCoreSchema):
-                if schema['type'] == 'definitions':
-                    schema = self.defs.unpack_definitions(schema)
-                ref = get_ref(schema)
-                if ref:
-                    return self.defs.create_definition_reference_schema(schema)
-                else:
-                    return schema
 
             typevars_map = get_standard_typevars_map(dataclass)
             if origin is not None:
@@ -2715,6 +2715,61 @@ def resolve_original_schema(schema: CoreSchema, definitions: _Definitions) -> Co
         return schema
 
 
+_FUNCTION_SCHEMA_TYPES_WITH_INNER_SCHEMA = ('function-before', 'function-after', 'function-wrap', 'function-plain')
+
+
+_MUTABLY_EXPOSED_SCHEMA_IDS_LIMIT = 10_000
+
+_mutably_exposed_schema_ids: set[int] = set()
+"""The ids of the definition schemas ever handed out to arbitrary code through the `GetCoreSchemaHandler` API
+(`resolve_ref_schema()`), process-wide.
+
+Such code may mutate them in place in a way that adds `'definition-ref'` schemas (e.g. a serialization schema
+referencing another model) *inside the `__pydantic_core_schema__` object of an already complete class*, which
+therefore can't be considered a finalized leaf schema (see `_Definitions._finalized_leaf_schemas`) in any later
+schema generation either. A stale id (of a schema collected since) can only make an unrelated new schema be
+traversed for nothing. Bounded: past `_MUTABLY_EXPOSED_SCHEMA_IDS_LIMIT` entries, leaf schemas stop being
+registered at all (`_register_leaf_schemas`), which is always correct.
+"""
+
+_register_leaf_schemas: bool = True
+
+
+def _mark_mutably_exposed(schema: CoreSchema) -> None:
+    """Record that `schema` was handed out to arbitrary code that may mutate it (see `_mutably_exposed_schema_ids`)."""
+    global _register_leaf_schemas
+    if _register_leaf_schemas:
+        if len(_mutably_exposed_schema_ids) >= _MUTABLY_EXPOSED_SCHEMA_IDS_LIMIT:
+            _register_leaf_schemas = False
+            _mutably_exposed_schema_ids.clear()
+        else:
+            _mutably_exposed_schema_ids.add(id(schema))
+
+
+def _is_finalized_class_schema(schema: CoreSchema) -> bool:
+    """Whether the schema is the `__pydantic_core_schema__` of a complete Pydantic model or dataclass, that
+    didn't require to be wrapped in a `'definitions'` schema, and was never handed out mutably to arbitrary code.
+
+    Such a schema is the result of a previous `finalize_schema()` call, and can't contain any `'definition-ref'`
+    schema (they were all inlined) or deferred discriminator.
+    """
+    if not _register_leaf_schemas or id(schema) in _mutably_exposed_schema_ids:
+        return False
+    inner = schema
+    # Model validators/serializers wrap the `'model'`/`'dataclass'` schema in function schemas:
+    while inner['type'] in _FUNCTION_SCHEMA_TYPES_WITH_INNER_SCHEMA:
+        if 'schema' not in inner:
+            return False
+        inner = inner['schema']  # pyright: ignore[reportGeneralTypeIssues]
+    cls = inner.get('cls') if inner['type'] in ('model', 'dataclass') else None
+    if cls is None:
+        return False
+    cls_dict = getattr(cls, '__dict__', None)
+    if cls_dict is None:
+        return False
+    return cls_dict.get('__pydantic_core_schema__') is schema and cls_dict.get('__pydantic_complete__', False)
+
+
 def _inlining_behavior(
     def_ref: core_schema.DefinitionReferenceSchema,
 ) -> Literal['inline', 'keep', 'preserve_metadata']:
@@ -2756,9 +2811,22 @@ class _Definitions:
     manager.
     """
 
+    _finalized_leaf_schemas: dict[int, core_schema.CoreSchema]
+    """Schemas (stored as definitions) that are the output of a previous `finalize_schema()` call
+    and did not require any definition to be kept, keyed by their id.
+
+    Such schemas can't contain any `'definition-ref'` schema or deferred discriminator (they would
+    have been inlined/applied, or the schema would have been wrapped in a `'definitions'` schema),
+    so there is nothing to gather from them and they don't need to be traversed again during
+    schema cleaning. This avoids re-traversing the (possibly deeply nested) core schema of every
+    already built model referenced by the model being built. Schemas handed out mutably to arbitrary
+    code (in this schema generation or any previous one, see `_mutably_exposed_schema_ids`) are excluded.
+    """
+
     def __init__(self) -> None:
         self._recursively_seen = set()
         self._definitions = {}
+        self._finalized_leaf_schemas = {}
 
     @contextmanager
     def get_schema_or_ref(self, tp: Any, /) -> Generator[tuple[str, core_schema.DefinitionReferenceSchema | None]]:
@@ -2793,9 +2861,22 @@ class _Definitions:
             finally:
                 self._recursively_seen.discard(ref)
 
-    def get_schema_from_ref(self, ref: str) -> CoreSchema | None:
-        """Resolve the schema from the given reference."""
-        return self._definitions.get(ref)
+    def get_schema_from_ref(self, ref: str, *, will_mutate: bool = False) -> CoreSchema | None:
+        """Resolve the schema from the given reference.
+
+        Args:
+            ref: The reference to resolve.
+            will_mutate: Whether the returned schema may be mutated in a way that could add `'definition-ref'`
+                schemas to it (e.g. when handed out to arbitrary code through the `GetCoreSchemaHandler` API),
+                in which case it can't be considered as a finalized leaf schema anymore.
+        """
+        schema = self._definitions.get(ref)
+        if will_mutate and schema is not None:
+            self._finalized_leaf_schemas.pop(id(schema), None)
+            # This is commonly the `__pydantic_core_schema__` object of a complete class, referenced again in later
+            # schema generations: never to be considered a finalized leaf schema anymore.
+            _mark_mutably_exposed(schema)
+        return schema
 
     def create_definition_reference_schema(self, schema: CoreSchema) -> core_schema.DefinitionReferenceSchema:
         """Store the schema as a definition and return a `'definition-reference'` schema pointing to it.
@@ -2810,7 +2891,60 @@ class _Definitions:
         """Store the definitions of the `'definitions'` core schema and return the inner core schema."""
         for def_schema in schema['definitions']:
             self._definitions[def_schema['ref']] = def_schema  # pyright: ignore
+            # Definitions are commonly the (finalized) core schema of another complete class:
+            if _is_finalized_class_schema(def_schema):
+                self._finalized_leaf_schemas[id(def_schema)] = def_schema
         return schema['schema']
+
+    def unpack_complete_schema(self, schema: CoreSchema, tp: type[Any], /, *, finalized: bool) -> CoreSchema:
+        """Store the definition(s) of the existing core schema of a Pydantic model (or dataclass) and return
+        a `'definition-reference'` schema pointing to it (or the inner schema directly if it has no reference).
+
+        This is equivalent to entering `get_schema_or_ref(tp)` and unpacking the schema if no definition
+        exists yet for the type, but avoids recomputing the type reference which is available from the schema.
+
+        Args:
+            schema: The `__pydantic_core_schema__` of the class.
+            tp: The class.
+            finalized: Whether the class is fully built by Pydantic (`__pydantic_complete__` is set), in which
+                case the schema is known to be the result of a previous `finalize_schema()` call.
+        """
+        definitions_schema: core_schema.DefinitionsSchema | None = None
+        if schema['type'] == 'definitions':
+            definitions_schema = schema
+            schema = schema['schema']
+
+        schema_ref = get_ref(schema)
+        if schema_ref:
+            ref = schema_ref
+        elif schema['type'] == 'definition-ref':
+            # The reference to the class was kept as a definition in its own schema (e.g. recursive model):
+            ref: str = schema['schema_ref']  # pyright: ignore[reportGeneralTypeIssues]
+        else:
+            ref = get_type_ref(tp)
+
+        # return the reference if we're either (1) in a cycle or (2) it the reference was already encountered
+        # (same as in `get_schema_or_ref()`):
+        if ref in self._recursively_seen or ref in self._definitions:
+            return {'type': 'definition-ref', 'schema_ref': ref}
+
+        if definitions_schema is not None:
+            self.unpack_definitions(definitions_schema)
+
+        if schema_ref:
+            self._definitions[schema_ref] = schema
+            if (
+                finalized
+                and definitions_schema is None
+                and _register_leaf_schemas
+                and id(schema) not in _mutably_exposed_schema_ids
+            ):
+                # No `'definitions'` schema was needed: as it is the result of a previous `finalize_schema()` call,
+                # it can't contain any `'definition-ref'` schema (they were all inlined) or deferred discriminator
+                # -- unless it was handed out mutably to arbitrary code since (see `_mutably_exposed_schema_ids`).
+                self._finalized_leaf_schemas[id(schema)] = schema
+            return {'type': 'definition-ref', 'schema_ref': schema_ref}
+        return schema
 
     def finalize_schema(self, schema: CoreSchema) -> CoreSchema:
         """Finalize the core schema.
@@ -2823,9 +2957,23 @@ class _Definitions:
             gather_result = gather_schemas_for_cleaning(
                 schema,
                 definitions=definitions,
+                leaf_schema_ids=self._finalized_leaf_schemas.keys(),
             )
         except MissingDefinitionError as e:
             raise InvalidSchemaError from e
+
+        if _inline_definitions is not None:
+            # Rust implementation of the logic below, for the most common case (no deferred discriminator,
+            # no definition being a `'definition-ref'` schema itself); returns `None` otherwise:
+            remaining_definitions = _inline_definitions(
+                definitions,
+                gather_result['collected_references'],
+                gather_result['deferred_discriminator_schemas'],
+            )
+            if remaining_definitions is not None:
+                if remaining_definitions:
+                    schema = core_schema.definitions_schema(schema=schema, definitions=remaining_definitions)
+                return schema
 
         remaining_defs: dict[str, CoreSchema] = {}
 
