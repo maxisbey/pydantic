@@ -13,7 +13,9 @@ use pyo3::types::{PyDict, PyMapping, PyString};
 
 use crate::PydanticUndefinedType;
 use crate::py_gc::PyGcTraverse;
-use jiter::{StringCacheMode, cached_py_string};
+use jiter::StringCacheMode;
+
+use crate::string_cache::{cached_py_string, new_py_string_uncached};
 
 /// `HashMap` / `HashSet` using aHash with the process-wide (randomly initialised) fixed keys instead of a
 /// freshly seeded `RandomState` per map. Creating one is free (no seeding), which matters because schema
@@ -164,11 +166,10 @@ pub fn truncate_safe_repr(v: &Bound<'_, PyAny>, max_len: Option<usize>) -> Strin
 }
 
 pub(crate) fn new_py_string<'py>(py: Python<'py>, s: &str, cache_str: StringCacheMode) -> Bound<'py, PyString> {
-    // we could use `bytecount::num_chars(s.as_bytes()) == s.len()` as orjson does, but it doesn't appear to be faster
     if matches!(cache_str, StringCacheMode::All) {
         cached_py_string(py, s)
     } else {
-        PyString::new(py, s)
+        new_py_string_uncached(py, s)
     }
 }
 

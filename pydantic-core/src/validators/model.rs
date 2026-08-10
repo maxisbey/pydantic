@@ -206,7 +206,7 @@ impl Validator for ModelValidator {
                     self.validate_construct(py, &inner_input, Some(&fields_set), state)
                 }
             } else {
-                Ok(input.to_object(py)?.unbind())
+                Ok(input.to_object_cached(py, state.cache_str())?.unbind())
             }
         } else {
             // Having to construct a new model is not an exact match

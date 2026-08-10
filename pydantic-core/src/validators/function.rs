@@ -136,9 +136,10 @@ impl FunctionBeforeValidator {
                 .map(Bound::unbind)
                 .or_else(|| self.field_name.clone());
             let info = ValidationInfo::new(py, state, &self.config, field_name);
-            self.func.call1(py, (input.to_object(py)?, info))
+            self.func
+                .call1(py, (input.to_object_cached(py, state.cache_str())?, info))
         } else {
-            self.func.call1(py, (input.to_object(py)?,))
+            self.func.call1(py, (input.to_object_cached(py, state.cache_str())?,))
         };
         let value = r.map_err(|e| convert_err(py, e, input))?;
         call(value.into_bound(py), state)
@@ -304,9 +305,10 @@ impl Validator for FunctionPlainValidator {
                 .map(Bound::unbind)
                 .or_else(|| self.field_name.clone());
             let info = ValidationInfo::new(py, state, &self.config, field_name);
-            self.func.call1(py, (input.to_object(py)?, info))
+            self.func
+                .call1(py, (input.to_object_cached(py, state.cache_str())?, info))
         } else {
-            self.func.call1(py, (input.to_object(py)?,))
+            self.func.call1(py, (input.to_object_cached(py, state.cache_str())?,))
         };
         r.map_err(|e| convert_err(py, e, input))
     }
@@ -396,9 +398,11 @@ impl FunctionWrapValidator {
                 .map(Bound::unbind)
                 .or_else(|| self.field_name.clone());
             let info = ValidationInfo::new(py, state, &self.config, field_name);
-            self.func.call1(py, (input.to_object(py)?, handler, info))
+            self.func
+                .call1(py, (input.to_object_cached(py, state.cache_str())?, handler, info))
         } else {
-            self.func.call1(py, (input.to_object(py)?, handler))
+            self.func
+                .call1(py, (input.to_object_cached(py, state.cache_str())?, handler))
         };
         r.map_err(|e| convert_err(py, e, input))
     }

@@ -1,8 +1,9 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use jiter::{JsonArray, JsonObject, JsonValue};
+use jiter::{JsonArray, JsonObject, JsonValue, StringCacheMode};
 use num_traits::cast::ToPrimitive;
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 use speedate::MicrosecondsPrecisionOverflowBehavior;
@@ -11,6 +12,7 @@ use strum::EnumMessage;
 use crate::errors::{ErrorType, ErrorTypeDefaults, InputValue, ValError, ValResult};
 use crate::input::return_enums::EitherComplex;
 use crate::lookup_key::LookupPath;
+use crate::string_cache::{cached_py_string, new_py_string_uncached};
 use crate::validators::complex::string_to_complex;
 use crate::validators::decimal::create_decimal;
 use crate::validators::fraction::create_fraction;
@@ -36,6 +38,10 @@ impl<'py, 'data> Input<'py> for JsonValue<'data> {
     #[inline]
     fn py_converter(&self) -> impl IntoPyObject<'py> + '_ {
         self
+    }
+
+    fn to_object_cached(&self, py: Python<'py>, cache_str: StringCacheMode) -> PyResult<Bound<'py, PyAny>> {
+        json_value_to_py(py, self, cache_str)
     }
 
     fn as_error_value(&self) -> InputValue {
@@ -703,5 +709,77 @@ impl<'data> KeywordArgs<'_> for JsonObject<'data> {
     }
     fn iter(&self) -> impl Iterator<Item = ValResult<(Self::Key<'_>, Self::Item<'_>)>> {
         self.as_slice().iter().map(|(k, v)| Ok((k.as_ref(), v)))
+    }
+}
+
+/// The Python object for a parsed JSON value - the same object tree that `jiter`'s own conversion of a
+/// `JsonValue` builds, but with the `str` objects (dict keys and string values) taken from the string cache
+/// as the validator's `cache_strings` setting says, exactly as parsing straight to Python (`from_json`,
+/// `Json` fields) does, instead of always creating every one afresh.
+pub(crate) fn json_value_to_py<'py>(
+    py: Python<'py>,
+    value: &JsonValue<'_>,
+    cache_str: StringCacheMode,
+) -> PyResult<Bound<'py, PyAny>> {
+    let (cache_keys, cache_values) = match cache_str {
+        StringCacheMode::All => (true, true),
+        StringCacheMode::Keys => (true, false),
+        StringCacheMode::None => (false, false),
+    };
+    JsonToPy {
+        py,
+        cache_keys,
+        cache_values,
+    }
+    .convert(value)
+}
+
+struct JsonToPy<'py> {
+    py: Python<'py>,
+    cache_keys: bool,
+    cache_values: bool,
+}
+
+impl<'py> JsonToPy<'py> {
+    #[inline]
+    fn string(&self, s: &str, cache: bool) -> Bound<'py, PyString> {
+        if cache {
+            cached_py_string(self.py, s)
+        } else {
+            new_py_string_uncached(self.py, s)
+        }
+    }
+
+    fn convert(&self, value: &JsonValue<'_>) -> PyResult<Bound<'py, PyAny>> {
+        let py = self.py;
+        match value {
+            JsonValue::Null => Ok(py.None().into_bound(py)),
+            JsonValue::Bool(b) => Ok(b.into_pyobject(py)?.to_owned().into_any()),
+            JsonValue::Int(i) => Ok(i.into_pyobject(py)?.into_any()),
+            JsonValue::BigInt(b) => Ok(b.into_pyobject(py)?.into_any()),
+            JsonValue::Float(f) => Ok(f.into_pyobject(py)?.into_any()),
+            JsonValue::Str(s) => Ok(self.string(s, self.cache_values).into_any()),
+            JsonValue::Array(array) => {
+                let items: &[JsonValue<'_>] = array;
+                let len = items.len();
+                // SAFETY: a new list of `len` slots, each filled exactly once below before the list is used;
+                // should a conversion fail part-way the unfilled slots are NULL, which list deallocation allows
+                unsafe {
+                    let list = Bound::from_owned_ptr_or_err(py, ffi::PyList_New(len as ffi::Py_ssize_t))?;
+                    for (i, item) in items.iter().enumerate() {
+                        ffi::PyList_SET_ITEM(list.as_ptr(), i as ffi::Py_ssize_t, self.convert(item)?.into_ptr());
+                    }
+                    Ok(list)
+                }
+            }
+            JsonValue::Object(object) => {
+                let dict = PyDict::new(py);
+                let entries: &[(Cow<'_, str>, JsonValue<'_>)] = object;
+                for (key, value) in entries {
+                    dict.set_item(self.string(key, self.cache_keys), self.convert(value)?)?;
+                }
+                Ok(dict.into_any())
+            }
+        }
     }
 }

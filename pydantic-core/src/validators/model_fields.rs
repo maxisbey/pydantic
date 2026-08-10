@@ -8,6 +8,7 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyDict, PySet, PyString, PyType};
+use smallvec::SmallVec;
 
 use crate::build_tools::ExtraBehavior;
 use crate::build_tools::py_schema_err;
@@ -701,7 +702,8 @@ impl ModelFieldsValidator {
                                         Err(err) => return Err(err),
                                     }
                                 } else {
-                                    model_extra_dict.set_item(&py_key, value.to_object(self.py)?)?;
+                                    model_extra_dict
+                                        .set_item(&py_key, value.to_object_cached(self.py, self.state.cache_str())?)?;
                                     py_key.to_str()?;
                                     self.fields_set.add(py_key)?;
                                 }
@@ -766,9 +768,8 @@ impl ModelFieldsValidator {
         let templated = model_dict.is_templated();
         // the indexes of the fields left out of a templated `model_dict` (see `new_model_dict()`)
         let mut omitted: Vec<usize> = Vec::new();
-        let mut model_extra_dict_op: Option<Bound<PyDict>> = None;
-        let mut field_results: Vec<Option<(LookupFieldInfo, &JsonValue)>> =
-            (0..self.fields.len()).map(|_| None).collect();
+        let mut field_results: SmallVec<[Option<(LookupFieldInfo, &JsonValue)>; 16]> =
+            SmallVec::from_elem(None, self.fields.len());
         let mut errors: Vec<ValLineError> = Vec::new();
         let mut fields_set = FieldsSetBuilder::new();
         let names = |index: usize| self.fields[index].name.as_py_str().bind(py);
@@ -776,7 +777,10 @@ impl ModelFieldsValidator {
         let state = &mut state.scoped_set_data(Some(model_dict.dict().clone()));
         let state = &mut state.scoped_clear_field_error();
 
-        let model_extra_dict = PyDict::new(py);
+        // (only ever asked for with extra='allow')
+        let mut model_extra_dict_op: Option<Bound<PyDict>> = None;
+        let mut model_extra_dict =
+            || -> Bound<'py, PyDict> { model_extra_dict_op.get_or_insert_with(|| PyDict::new(py)).clone() };
         for (key, value) in &**json_object {
             let mut handled = false;
             let key = key.as_ref();
@@ -820,7 +824,7 @@ impl ModelFieldsValidator {
                     if let Some(validator) = &self.extras_validator {
                         match validator.validate(py, value, state) {
                             Ok(value) => {
-                                model_extra_dict.set_item(&py_key, value)?;
+                                model_extra_dict().set_item(&py_key, value)?;
                                 fields_set.add_extra(py, &py_key, names)?;
                             }
                             Err(ValError::LineErrors(line_errors)) => {
@@ -831,7 +835,7 @@ impl ModelFieldsValidator {
                             Err(err) => return Err(err),
                         }
                     } else {
-                        model_extra_dict.set_item(&py_key, value)?;
+                        model_extra_dict().set_item(&py_key, value.to_object_cached(py, state.cache_str())?)?;
                         fields_set.add_extra(py, &py_key, names)?;
                     }
                 }
@@ -921,9 +925,7 @@ impl ModelFieldsValidator {
             model_dict.set(field_index, field.name.as_py_str().bind(py), field_value.into_bound(py))?;
         }
 
-        if matches!(extra_behavior, ExtraBehavior::Allow) {
-            model_extra_dict_op = Some(model_extra_dict);
-        }
+        // (an empty one for extra='allow' without any extra items is added by the caller)
 
         if !errors.is_empty() {
             return Err(ValError::LineErrors(errors));

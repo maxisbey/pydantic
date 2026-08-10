@@ -700,7 +700,7 @@ impl ArgumentsV3Validator {
                                     // Save to the remaining kwargs, we will validate as a single dict:
                                     remaining_kwargs.set_item(
                                         either_str.as_py_string(py, state.cache_str()),
-                                        value.borrow_input().to_object(py)?,
+                                        value.borrow_input().to_object_cached(py, state.cache_str())?,
                                     )?;
                                 }
                                 _ => unreachable!(),

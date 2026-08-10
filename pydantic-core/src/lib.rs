@@ -40,6 +40,7 @@ mod schema_keys;
 mod serializers;
 #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
 mod slots_object;
+mod string_cache;
 mod tools;
 mod url;
 mod validators;

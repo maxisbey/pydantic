@@ -1,5 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
+use jiter::StringCacheMode;
 use pyo3::types::PyDict;
 use pyo3::{IntoPyObjectExt, prelude::*};
 
@@ -161,6 +162,7 @@ impl Validator for ListValidator {
                     actual_length,
                     max_length: self.max_length,
                     field_type: "List",
+                    cache_str: state.cache_str(),
                 })??
             }
         };
@@ -232,6 +234,7 @@ struct ToVec<'a, 'py, I: Input<'py> + ?Sized> {
     actual_length: Option<usize>,
     max_length: Option<usize>,
     field_type: &'static str,
+    cache_str: StringCacheMode,
 }
 
 impl<'py, T, I: Input<'py> + ?Sized> ConsumeIterator<PyResult<T>> for ToVec<'_, 'py, I>
@@ -241,6 +244,6 @@ where
     type Output = ValResult<Vec<Py<PyAny>>>;
     fn consume_iterator(self, iterator: impl Iterator<Item = PyResult<T>>) -> ValResult<Vec<Py<PyAny>>> {
         let max_length_check = MaxLengthCheck::new(self.max_length, self.field_type, self.input, self.actual_length);
-        no_validator_iter_to_vec(self.py, self.input, iterator, max_length_check)
+        no_validator_iter_to_vec(self.py, self.input, iterator, max_length_check, self.cache_str)
     }
 }
