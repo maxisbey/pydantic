@@ -1140,6 +1140,42 @@ def test_serialize_as_any() -> None:
     assert ta.dump_json('https://example.com') == b'"https://example.com"'
 
 
+def test_url_type_metaclass_instancecheck() -> None:
+    """A URL type whose metaclass hooks `isinstance()` has that hook consulted for any input, and honoured."""
+    calls = []
+
+    class Meta(type):
+        accept_str = False
+
+        def __instancecheck__(cls, instance: Any) -> bool:
+            calls.append((cls.__name__, type(instance).__name__))
+            return (cls.accept_str and type(instance) is str) or type.__instancecheck__(cls, instance)
+
+    class MyUrl(AnyUrl, metaclass=Meta):
+        pass
+
+    class MyDsn(PostgresDsn, metaclass=Meta):
+        pass
+
+    class Model(BaseModel):
+        u: MyUrl
+
+    ta, ta_dsn = TypeAdapter(MyUrl), TypeAdapter(MyDsn)
+    assert isinstance(ta.validate_python('https://example.com/x'), MyUrl)
+    assert isinstance(Model(u='https://a.b/').u, MyUrl)
+    assert isinstance(Model.model_validate_json('{"u": "https://a.b/"}').u, MyUrl)
+    assert isinstance(ta_dsn.validate_python('postgres://user:pass@localhost:5432/app'), MyDsn)
+    assert calls == [('MyUrl', 'str')] * 3 + [('MyDsn', 'str')]
+    # (a hook claiming plain strings passes them through, as instances are)
+    Meta.accept_str = True
+    assert ta.validate_python('not a url at all') == 'not a url at all'
+    assert ta_dsn.validate_python('garbage') == 'garbage'
+    # the standard types don't check plain strings at all (there is no hook to tell otherwise)
+    for source in (AnyUrl, HttpUrl, PostgresDsn, MyUrl):
+        function = TypeAdapter(source).core_schema['function']['function']
+        assert ('type' in function.__code__.co_names) is (source is not MyUrl)
+
+
 def test_any_url_hashable() -> None:
     example_url_1a = AnyUrl('https://example1.com')
     example_url_1b = AnyUrl('https://example1.com')

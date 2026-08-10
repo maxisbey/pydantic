@@ -123,6 +123,15 @@ class UrlConstraints:
         return schema
 
 
+def _isinstance_purely_by_class(source: type[Any]) -> bool:
+    """Whether `isinstance()` checks against the URL type `source` go purely by class (its metaclass is plainly `type`:
+    no `__instancecheck__()` hook), like those against `_BaseUrl` / `_BaseMultiHostUrl` themselves -- in which case a
+    plain string, by far the most common input of their `wrap_val()` validator function, can't be an instance of either
+    and that function doesn't even check (the variant to use being decided once here rather than per call).
+    """
+    return type(source) is type
+
+
 class _BaseUrl:
     _constraints: ClassVar[UrlConstraints] = UrlConstraints()
     _url: _CoreUrl
@@ -321,15 +330,30 @@ class _BaseUrl:
     def __get_pydantic_core_schema__(
         cls, source: type[_BaseUrl], handler: GetCoreSchemaHandler
     ) -> core_schema.CoreSchema:
-        def wrap_val(v, h):
-            if isinstance(v, source):
-                return v
-            if isinstance(v, _BaseUrl):
-                v = str(v)
-            core_url = h(v)
-            instance = source.__new__(source)
-            instance._url = core_url
-            return instance
+        if _isinstance_purely_by_class(source):
+
+            def wrap_val(v, h):
+                # (see `_isinstance_purely_by_class()`)
+                if type(v) is not str:
+                    if isinstance(v, source):
+                        return v
+                    if isinstance(v, _BaseUrl):
+                        v = str(v)
+                core_url = h(v)
+                instance = source.__new__(source)
+                instance._url = core_url
+                return instance
+        else:
+
+            def wrap_val(v, h):
+                if isinstance(v, source):
+                    return v
+                if isinstance(v, _BaseUrl):
+                    v = str(v)
+                core_url = h(v)
+                instance = source.__new__(source)
+                instance._url = core_url
+                return instance
 
         return core_schema.no_info_wrap_validator_function(
             wrap_val,
@@ -537,15 +561,30 @@ class _BaseMultiHostUrl:
     def __get_pydantic_core_schema__(
         cls, source: type[_BaseMultiHostUrl], handler: GetCoreSchemaHandler
     ) -> core_schema.CoreSchema:
-        def wrap_val(v, h):
-            if isinstance(v, source):
-                return v
-            if isinstance(v, _BaseMultiHostUrl):
-                v = str(v)
-            core_url = h(v)
-            instance = source.__new__(source)
-            instance._url = core_url
-            return instance
+        if _isinstance_purely_by_class(source):
+
+            def wrap_val(v, h):
+                # (see `_isinstance_purely_by_class()`)
+                if type(v) is not str:
+                    if isinstance(v, source):
+                        return v
+                    if isinstance(v, _BaseMultiHostUrl):
+                        v = str(v)
+                core_url = h(v)
+                instance = source.__new__(source)
+                instance._url = core_url
+                return instance
+        else:
+
+            def wrap_val(v, h):
+                if isinstance(v, source):
+                    return v
+                if isinstance(v, _BaseMultiHostUrl):
+                    v = str(v)
+                core_url = h(v)
+                instance = source.__new__(source)
+                instance._url = core_url
+                return instance
 
         return core_schema.no_info_wrap_validator_function(
             wrap_val,

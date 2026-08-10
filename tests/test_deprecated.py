@@ -336,6 +336,13 @@ def test_fields():
     with pytest.warns(PydanticDeprecatedSince211, match="Accessing the 'model_computed_fields' attribute"):
         assert len(m.model_computed_fields) == 1
 
+    # (the descriptor called by hand as attribute access never does, like `classmethod.__get__()`)
+    descriptor = BaseModel.__dict__['model_fields']
+    with pytest.raises(TypeError, match='invalid'):
+        descriptor.__get__(None, None)
+    with pytest.warns(PydanticDeprecatedSince211):
+        assert len(descriptor.__get__(m, None)) == 2
+
     match = '^The `__fields__` attribute is deprecated, use the `model_fields` class property instead.'
     with pytest.warns(PydanticDeprecatedSince20, match=match):
         assert len(Model.__fields__) == 2
