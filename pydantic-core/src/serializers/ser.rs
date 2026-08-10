@@ -724,21 +724,40 @@ where
     let bytes = value.as_bytes();
 
     let mut start = 0;
+    let mut i = 0;
 
-    for (i, &byte) in bytes.iter().enumerate() {
-        let escape = ESCAPE[byte as usize];
-        if escape == 0 {
-            continue;
+    macro_rules! escape_byte_at {
+        ($i:expr, $escape:expr) => {{
+            if start < $i {
+                tri!(formatter.write_string_fragment(writer, &value[start..$i]));
+            }
+            let char_escape = CharEscape::from_escape_table($escape, bytes[$i]);
+            tri!(formatter.write_char_escape(writer, char_escape));
+            start = $i + 1;
+        }};
+    }
+
+    // 8 bytes at a time: a chunk's bytes to escape are flagged all at once (usually: none)
+    while i + CHUNK <= bytes.len() {
+        let mut flags = chunk_escape_flags(&bytes[i..i + CHUNK]);
+        while flags != 0 {
+            let j = i + flags.trailing_zeros() as usize / 8;
+            // (a flag above the lowest one can be spurious, see there)
+            let escape = ESCAPE[bytes[j] as usize];
+            if escape != 0 {
+                escape_byte_at!(j, escape);
+            }
+            flags &= flags - 1;
         }
-
-        if start < i {
-            tri!(formatter.write_string_fragment(writer, &value[start..i]));
+        i += CHUNK;
+    }
+    // the last few, one by one
+    while i < bytes.len() {
+        let escape = ESCAPE[bytes[i] as usize];
+        if escape != 0 {
+            escape_byte_at!(i, escape);
         }
-
-        let char_escape = CharEscape::from_escape_table(escape, byte);
-        tri!(formatter.write_char_escape(writer, char_escape));
-
-        start = i + 1;
+        i += 1;
     }
 
     if start == bytes.len() {
@@ -746,6 +765,27 @@ where
     }
 
     formatter.write_string_fragment(writer, &value[start..])
+}
+
+const CHUNK: usize = 8;
+
+/// Flags - the high bit of the respective byte of a little-endian u64 - the bytes of the 8 of `chunk` that get
+/// escaped: control characters (< 0x20), `"` and `\\`, i.e. the non-zero entries of `ESCAPE`. Every such byte is
+/// flagged; a byte directly above a run of flagged ones can be flagged spuriously (so the lowest flag is always
+/// genuine, and each flagged byte is to be checked against `ESCAPE`).
+#[inline(always)]
+fn chunk_escape_flags(chunk: &[u8]) -> u64 {
+    const ONES: u64 = u64::MAX / 255; // 0x0101_0101_0101_0101
+    const HIGHS: u64 = ONES * 0x80;
+    let x = u64::from_le_bytes(chunk.try_into().unwrap());
+    // "byte < 0x20" (Hacker's Delight `hasless`, valid for bounds up to 0x80) ...
+    let control = x.wrapping_sub(ONES * 0x20) & !x & HIGHS;
+    // ... and "byte == c" as "byte of x ^ c.. is zero"; borrows only travel upwards, from a genuinely flagged byte
+    let xq = x ^ (ONES * u64::from(b'"'));
+    let quote = xq.wrapping_sub(ONES) & !xq & HIGHS;
+    let xb = x ^ (ONES * u64::from(b'\\'));
+    let backslash = xb.wrapping_sub(ONES) & !xb & HIGHS;
+    control | quote | backslash
 }
 
 const BB: u8 = b'b'; // \x08
@@ -1342,5 +1382,61 @@ impl<W: io::Write, F: Formatter> serde::ser::Serializer for NumberStrEmitter<'_,
         _len: usize,
     ) -> Result<Self::SerializeStructVariant> {
         Err(invalid_number())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CHUNK, ESCAPE, chunk_escape_flags};
+
+    /// what the flags must satisfy: every byte to escape flagged, the lowest flag genuine
+    fn check(chunk: &[u8]) {
+        let flags = chunk_escape_flags(chunk);
+        let mut lowest = true;
+        for (k, byte) in chunk.iter().enumerate() {
+            let flagged = flags & (0x80 << (8 * k)) != 0;
+            let escaped = ESCAPE[*byte as usize] != 0;
+            if escaped {
+                assert!(flagged, "{chunk:?} byte {k} not flagged");
+            }
+            if flagged && lowest {
+                assert!(escaped, "{chunk:?} lowest flag {k} spurious");
+                lowest = false;
+            }
+        }
+        assert_eq!(flags & !(0x8080_8080_8080_8080u64), 0, "{chunk:?} stray flag bits");
+    }
+
+    #[test]
+    fn chunk_scan_agrees_with_escape_table() {
+        // every byte value in every position of an otherwise uniform chunk, combined with a second byte anywhere
+        for fill in [b'a', 0x00, 0x1f, 0x20, 0x22, 0x5c, 0x7f, 0x80, 0xff, b'#', b'[', b']'] {
+            for pos in 0..CHUNK {
+                for byte in 0..=255u8 {
+                    let mut chunk = [fill; CHUNK];
+                    chunk[pos] = byte;
+                    check(&chunk);
+                    for pos2 in 0..CHUNK {
+                        for byte2 in [
+                            0u8, 0x01, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x5b, 0x5c, 0x5d, 0x7f, 0x80, 0xa2, 0xdc, 0xe2,
+                            0xff,
+                        ] {
+                            let mut chunk2 = chunk;
+                            chunk2[pos2] = byte2;
+                            check(&chunk2);
+                        }
+                    }
+                }
+            }
+        }
+        // pseudo-random chunks
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..200_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            check(&x.to_le_bytes());
+            check(&(x & 0x3f3f_3f3f_3f3f_3f3f).to_le_bytes());
+        }
     }
 }

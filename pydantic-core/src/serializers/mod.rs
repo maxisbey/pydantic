@@ -176,18 +176,22 @@ impl SchemaSerializer {
             context,
         );
         let mut state = SerializationState::new(self.config, warnings_mode, include, exclude, extra)?;
+        let expected_json_size = self.expected_json_size.load(Ordering::Relaxed);
         let bytes = to_json_bytes(
             value,
             &self.serializer,
             &mut state,
             indent,
             ensure_ascii,
-            self.expected_json_size.load(Ordering::Relaxed),
+            json_buffer_capacity(expected_json_size),
         )?;
 
         state.warnings.final_check(py)?;
 
-        self.expected_json_size.store(bytes.len(), Ordering::Relaxed);
+        self.expected_json_size.store(
+            next_expected_json_size(expected_json_size, bytes.len()),
+            Ordering::Relaxed,
+        );
         let py_bytes = PyBytes::new(py, &bytes);
         Ok(py_bytes.into())
     }
@@ -616,17 +620,43 @@ pub fn to_json(
         context,
     );
     let mut state = SerializationState::new(config, WarningsMode::None, include, exclude, extra)?;
+    let expected_json_size = TO_JSON_EXPECTED_SIZE.load(Ordering::Relaxed);
     let bytes = to_json_bytes(
         value,
         AnySerializer::get(),
         &mut state,
         indent,
         ensure_ascii.unwrap_or(false),
-        1024,
+        json_buffer_capacity(expected_json_size),
     )?;
     state.final_check(py)?;
+    TO_JSON_EXPECTED_SIZE.store(
+        next_expected_json_size(expected_json_size, bytes.len()),
+        Ordering::Relaxed,
+    );
     let py_bytes = PyBytes::new(py, &bytes);
     Ok(py_bytes.into())
+}
+
+/// The output size `to_json()` goes by for its buffer (see `next_expected_json_size()`).
+static TO_JSON_EXPECTED_SIZE: AtomicUsize = AtomicUsize::new(1024);
+
+/// The capacity to give the output buffer for an expected output size: some headroom, so that a run of similar
+/// but not identical sizes doesn't reallocate (and copy) it while it gets written.
+fn json_buffer_capacity(expected_json_size: usize) -> usize {
+    expected_json_size + expected_json_size / 4 + 32
+}
+
+/// The output size to expect next: following the actual sizes up at once and down slowly (by an eighth of the
+/// way), so that alternating small and large outputs don't reallocate the buffer over and over for the large ones
+/// (an over-sized buffer for a small one costing next to nothing) - capped, not to hold on to an outlier for long.
+fn next_expected_json_size(expected_json_size: usize, actual: usize) -> usize {
+    const CAP: usize = 1 << 20;
+    if actual >= expected_json_size {
+        actual.min(CAP)
+    } else {
+        expected_json_size - (expected_json_size - actual) / 8
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

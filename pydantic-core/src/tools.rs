@@ -344,3 +344,23 @@ pub const ROOT_FIELD: &str = "root";
 pub fn root_field_py_str(py: Python<'_>) -> &'_ Bound<'_, PyString> {
     intern!(py, ROOT_FIELD)
 }
+
+/// The UTF-8 form of an ASCII-only (compact) `str` - which is its very data - straight from the object; `None`
+/// for any other, whose UTF-8 form `to_str()` & co. get (and possibly first make) the usual way (as for every
+/// `str` where the object's state bits aren't ours to read: 3.14+, other implementations).
+#[inline]
+#[cfg_attr(any(Py_3_14, PyPy, GraalPy, Py_LIMITED_API), allow(unused_variables))]
+pub(crate) fn ascii_str_data<'a>(py_str: &'a Bound<'_, PyString>) -> Option<&'a str> {
+    #[cfg(not(any(Py_3_14, PyPy, GraalPy, Py_LIMITED_API)))]
+    // SAFETY: the layout of a compact ASCII `str` object is its header followed by the (ASCII, hence UTF-8)
+    // data, which lives - immutably - as long as the object
+    unsafe {
+        let ptr = py_str.as_ptr();
+        if pyo3::ffi::PyUnicode_IS_COMPACT_ASCII(ptr) != 0 {
+            let data = ptr.cast::<pyo3::ffi::PyASCIIObject>().add(1).cast::<u8>();
+            let len = pyo3::ffi::PyUnicode_GET_LENGTH(ptr) as usize;
+            return Some(std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len)));
+        }
+    }
+    None
+}

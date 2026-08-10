@@ -24,7 +24,7 @@ use crate::serializers::errors::WrappedSerError;
 use crate::serializers::polymorphism_trampoline::PolymorphismTrampoline;
 use crate::serializers::ser::PythonSerializer;
 use crate::serializers::type_serializers::any::AnySerializer;
-use crate::tools::{SchemaDict, py_err};
+use crate::tools::{SchemaDict, ascii_str_data, py_err};
 
 use super::errors::se_err_py_err;
 use super::extra::SerializationState;
@@ -864,7 +864,10 @@ impl<S: Serializer> DoSerialize for SerializeToJson<S> {
     }
 
     fn serialize_str(self, value: &Bound<'_, PyString>) -> Result<S::Ok, WrappedSerError<S::Error>> {
-        let s = value.to_str()?;
+        let s = match ascii_str_data(value) {
+            Some(s) => s,
+            None => value.to_str()?,
+        };
         self.serializer.serialize_str(s).map_err(WrappedSerError)
     }
 

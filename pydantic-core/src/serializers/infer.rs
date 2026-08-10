@@ -24,7 +24,7 @@ use crate::serializers::shared::serialize_to_python;
 use crate::serializers::type_serializers;
 use crate::serializers::type_serializers::any::AnySerializer;
 use crate::serializers::type_serializers::format::serialize_via_str;
-use crate::tools::{py_err, safe_repr};
+use crate::tools::{ascii_str_data, py_err, safe_repr};
 
 use super::SchemaSerializer;
 use super::config::InfNanMode;
@@ -74,13 +74,13 @@ pub(crate) fn infer_to_python<'py>(
 }
 
 /// `infer_to_python()` of a value handed back as it is without looking into it (an exact `str`, `int`,
-/// `bool`, `None`, or a `float` not to be turned into `None`): only the depth limit of the recursion guard
-/// applies to those, and only in JSON mode (in Python mode running into the guard means returning the value
-/// as is anyway).
+/// `bool`, `None`, or a `float` not to be turned into `None`): the recursion guard is skipped for those while
+/// that provably changes nothing (see `guard_scalar()`), else they take the general path for exactly its errors
+/// and bookkeeping.
 #[inline]
 fn infer_native_scalar<'py>(value: &Bound<'py, PyAny>, state: &mut SerializationState<'py>) -> PyResult<Py<PyAny>> {
-    if state.extra.mode.is_json() && state.rec_guard.at_depth_limit() {
-        return Err(SerializationState::depth_error());
+    if guard_scalar(state) {
+        return infer_to_python_known(state.extra.ob_type_lookup.get_type(value), value, state);
     }
     Ok(value.clone().unbind())
 }
@@ -182,39 +182,34 @@ pub(crate) fn infer_to_python_known<'py>(
     let is_json = matches!(state.extra.mode, SerMode::Json);
 
     // Values that are handed back untouched can't take part in a reference cycle (they are never looked
-    // into), so they don't need to go through the recursion guard's id bookkeeping; only its depth
-    // limit is honoured so that the outcome at the maximum nesting depth stays exactly the same.
-    let passthrough = match state.extra.mode {
-        SerMode::Json => matches!(ob_type, ObType::None | ObType::Bool | ObType::Int | ObType::Str),
-        _ => !matches!(
-            ob_type,
-            ObType::Tuple
-                | ObType::List
-                | ObType::Set
-                | ObType::Frozenset
-                | ObType::Dict
-                | ObType::PydanticSerializable
-                | ObType::Dataclass
-                | ObType::Generator
-                | ObType::Complex
-                | ObType::Fraction
-                | ObType::Unknown
-        ),
-    };
+    // into), so going through the recursion guard changes nothing for them -- below its depth limit and as long
+    // as it holds no leftover of an earlier failure (see `guard_scalar()`); otherwise they take it like anything
+    // else, for exactly its errors and bookkeeping.
+    let passthrough = !guard_scalar(state)
+        && match state.extra.mode {
+            SerMode::Json => matches!(ob_type, ObType::None | ObType::Bool | ObType::Int | ObType::Str),
+            _ => !matches!(
+                ob_type,
+                ObType::Tuple
+                    | ObType::List
+                    | ObType::Set
+                    | ObType::Frozenset
+                    | ObType::Dict
+                    | ObType::PydanticSerializable
+                    | ObType::Dataclass
+                    | ObType::Generator
+                    | ObType::Complex
+                    | ObType::Fraction
+                    | ObType::Unknown
+            ),
+        };
     if passthrough {
-        if is_json && state.rec_guard.at_depth_limit() {
-            return Err(SerializationState::depth_error());
-        }
-        // (in python mode hitting the guard meant returning the value as is anyway)
         return Ok(value.clone().unbind());
     }
     // likewise an exact (finite, or not to be turned into None) float in JSON mode, which used to be re-created
-    if is_json && matches!(ob_type, ObType::Float) && value.is_exact_instance_of::<PyFloat>() {
+    if is_json && matches!(ob_type, ObType::Float) && value.is_exact_instance_of::<PyFloat>() && !guard_scalar(state) {
         let v = value.extract::<f64>()?;
         if !((v.is_nan() || v.is_infinite()) && state.config.inf_nan_mode == InfNanMode::Null) {
-            if state.rec_guard.at_depth_limit() {
-                return Err(SerializationState::depth_error());
-            }
             return Ok(value.clone().unbind());
         }
     }
@@ -543,9 +538,10 @@ pub(crate) fn infer_serialize<'py, S: Serializer>(
     infer_serialize_known(lookup.get_type(value), value, serializer, state)
 }
 
-/// Whether a scalar (a value that isn't looked into, so can't be part of a reference cycle) has to go through the
-/// recursion guard like everything in `infer_serialize_known` does, rather than skipping it as having no effect: only
-/// at the depth limit, or once guarding anything has failed before on this state (see `RecursionState::ever_failed`).
+/// Whether a scalar / leaf (a value that isn't looked into, so can't be part of a reference cycle) has to go
+/// through the recursion guard like everything else does, rather than skipping it as having no effect: only at the
+/// depth limit (where guarding it fails), or once guarding anything has failed before on this state (the ids of the
+/// values found too deep stay registered and count as recursive from then on: see `RecursionState::ever_failed`).
 #[inline]
 fn guard_scalar(state: &SerializationState<'_>) -> bool {
     state.rec_guard.at_depth_limit() || state.rec_guard.ever_failed()
@@ -618,6 +614,25 @@ pub(crate) fn infer_serialize_known<'py, S: Serializer>(
     state: &mut SerializationState<'py>,
 ) -> Result<S::Ok, S::Error> {
     let extra_serialize_unknown = state.extra.serialize_unknown;
+    // Leaves written out from the value alone can't take part in a reference cycle (nothing else gets serialized
+    // while they are), so going through the recursion guard changes nothing for them while `guard_scalar()` says
+    // so: skipped then (otherwise they take it like anything else, for exactly its errors and bookkeeping).
+    if matches!(
+        ob_type,
+        ObType::None
+            | ObType::Bool
+            | ObType::Int
+            | ObType::IntSubclass
+            | ObType::Float
+            | ObType::FloatSubclass
+            | ObType::Str
+            | ObType::StrSubclass
+            | ObType::Bytes
+            | ObType::Bytearray
+    ) && !guard_scalar(state)
+    {
+        return infer_serialize_leaf(ob_type, value, serializer, state);
+    }
     let mut guard = match state.recursion_guard(value, INFER_DEF_REF_ID) {
         Ok(v) => v,
         Err(e) => {
@@ -629,15 +644,6 @@ pub(crate) fn infer_serialize_known<'py, S: Serializer>(
         }
     };
     let state = guard.state();
-
-    macro_rules! serialize {
-        ($t:ty) => {
-            match value.extract::<$t>() {
-                Ok(v) => v.serialize(serializer),
-                Err(e) => Err(py_err_se_err(e)),
-            }
-        };
-    }
 
     macro_rules! serialize_seq {
         ($t:ty) => {{
@@ -656,14 +662,22 @@ pub(crate) fn infer_serialize_known<'py, S: Serializer>(
         ($t:ty) => {{
             let py_seq = value.cast::<$t>().map_err(py_err_se_err)?;
             let mut seq = serializer.serialize_seq(Some(py_seq.len()))?;
-            let filter = AnyFilter::new();
+            // (taken up front whether or not it gets looked at, as it always was: `__len__` can tell)
             let len = value.len().ok();
-
-            for (index, element) in py_seq.iter().enumerate() {
-                if let Some(next_include_exclude) = filter.index_filter(index, state, len).map_err(py_err_se_err)? {
-                    let state = &mut state.scoped_include_exclude(next_include_exclude);
+            if unfiltered(state) {
+                // (what the filtering comes down to then)
+                for element in py_seq.iter() {
                     let item_serializer = SerializeInfer::new(&element, state);
                     seq.serialize_element(&item_serializer)?
+                }
+            } else {
+                let filter = AnyFilter::new();
+                for (index, element) in py_seq.iter().enumerate() {
+                    if let Some(next_include_exclude) = filter.index_filter(index, state, len).map_err(py_err_se_err)? {
+                        let state = &mut state.scoped_include_exclude(next_include_exclude);
+                        let item_serializer = SerializeInfer::new(&element, state);
+                        seq.serialize_element(&item_serializer)?
+                    }
                 }
             }
             seq.end()
@@ -671,40 +685,22 @@ pub(crate) fn infer_serialize_known<'py, S: Serializer>(
     }
 
     match ob_type {
-        ObType::None => serializer.serialize_none(),
-        ObType::Int | ObType::IntSubclass => serialize!(Int),
-        ObType::Bool => serialize!(bool),
+        ObType::None
+        | ObType::Bool
+        | ObType::Int
+        | ObType::IntSubclass
+        | ObType::Float
+        | ObType::FloatSubclass
+        | ObType::Str
+        | ObType::StrSubclass
+        | ObType::Bytes
+        | ObType::Bytearray => infer_serialize_leaf(ob_type, value, serializer, state),
         ObType::Complex => {
             let v = value.cast::<PyComplex>().map_err(py_err_se_err)?;
             let complex_str = type_serializers::complex::complex_to_str(v);
             Ok(serializer.collect_str::<String>(&complex_str)?)
         }
-        ObType::Float | ObType::FloatSubclass => {
-            let v = value.extract::<f64>().map_err(py_err_se_err)?;
-            type_serializers::float::serialize_f64(v, serializer, state.config.inf_nan_mode)
-        }
         ObType::Decimal | ObType::Fraction => value.to_string().serialize(serializer),
-        ObType::Str | ObType::StrSubclass => {
-            let py_str = value.cast::<PyString>().map_err(py_err_se_err)?;
-            serialize_to_json(serializer)
-                .serialize_str(py_str)
-                .map_err(unwrap_ser_error)
-        }
-        ObType::Bytes => {
-            let py_bytes = value.cast::<PyBytes>().map_err(py_err_se_err)?;
-            state.config.bytes_mode.serialize_bytes(py_bytes.as_bytes(), serializer)
-        }
-        ObType::Bytearray => {
-            let py_byte_array = value.cast::<PyByteArray>().map_err(py_err_se_err)?;
-            with_critical_section(py_byte_array, || {
-                // SAFETY: `py_byte_array` is protected by a critical section,
-                // which guarantees no mutation, and `serialize_bytes` does not
-                // run any code which could cause the critical section to be
-                // released.
-                let bytes = unsafe { py_byte_array.as_bytes() };
-                state.config.bytes_mode.serialize_bytes(bytes, serializer)
-            })
-        }
         ObType::Dict => {
             let dict = value.cast::<PyDict>().map_err(py_err_se_err)?;
             serialize_pairs(dict.iter().map(Ok), state, serialize_to_json(serializer)).map_err(unwrap_ser_error)
@@ -784,6 +780,55 @@ pub(crate) fn infer_serialize_known<'py, S: Serializer>(
     }
 }
 
+/// The `infer_serialize_known()` of the leaf types that are written out from the value alone.
+#[inline]
+fn infer_serialize_leaf<'py, S: Serializer>(
+    ob_type: ObType,
+    value: &Bound<'py, PyAny>,
+    serializer: S,
+    state: &mut SerializationState<'py>,
+) -> Result<S::Ok, S::Error> {
+    macro_rules! serialize {
+        ($t:ty) => {
+            match value.extract::<$t>() {
+                Ok(v) => v.serialize(serializer),
+                Err(e) => Err(py_err_se_err(e)),
+            }
+        };
+    }
+    match ob_type {
+        ObType::None => serializer.serialize_none(),
+        ObType::Int | ObType::IntSubclass => serialize!(Int),
+        ObType::Bool => serialize!(bool),
+        ObType::Float | ObType::FloatSubclass => {
+            let v = value.extract::<f64>().map_err(py_err_se_err)?;
+            type_serializers::float::serialize_f64(v, serializer, state.config.inf_nan_mode)
+        }
+        ObType::Str | ObType::StrSubclass => {
+            let py_str = value.cast::<PyString>().map_err(py_err_se_err)?;
+            serialize_to_json(serializer)
+                .serialize_str(py_str)
+                .map_err(unwrap_ser_error)
+        }
+        ObType::Bytes => {
+            let py_bytes = value.cast::<PyBytes>().map_err(py_err_se_err)?;
+            state.config.bytes_mode.serialize_bytes(py_bytes.as_bytes(), serializer)
+        }
+        ObType::Bytearray => {
+            let py_byte_array = value.cast::<PyByteArray>().map_err(py_err_se_err)?;
+            with_critical_section(py_byte_array, || {
+                // SAFETY: `py_byte_array` is protected by a critical section,
+                // which guarantees no mutation, and `serialize_bytes` does not
+                // run any code which could cause the critical section to be
+                // released.
+                let bytes = unsafe { py_byte_array.as_bytes() };
+                state.config.bytes_mode.serialize_bytes(bytes, serializer)
+            })
+        }
+        _ => unreachable!("not a leaf type: {ob_type:?}"),
+    }
+}
+
 fn unknown_type_error(value: &Bound<'_, PyAny>) -> PyErr {
     PydanticSerializationError::new_err(format!(
         "Unable to serialize unknown type: {}",
@@ -827,7 +872,13 @@ pub(crate) fn infer_json_key_known<'a, 'py>(
         }
         ObType::Decimal | ObType::Fraction => Ok(Cow::Owned(key.to_string())),
         ObType::Bool => super::type_serializers::simple::bool_json_key(key),
-        ObType::Str | ObType::StrSubclass => key.cast::<PyString>()?.to_cow(),
+        ObType::Str | ObType::StrSubclass => {
+            let py_str = key.cast::<PyString>()?;
+            match ascii_str_data(py_str) {
+                Some(s) => Ok(Cow::Borrowed(s)),
+                None => py_str.to_cow(),
+            }
+        }
         ObType::Bytes => state
             .config
             .bytes_mode
@@ -1034,14 +1085,22 @@ fn serialize_pairs<'py, S: DoSerialize>(
     do_serialize: S,
 ) -> Result<S::Ok, S::Error> {
     let mut map_serializer = do_serialize.serialize_map()?;
-    let filter = AnyFilter::new();
     let any_ser = AnySerializer::get();
 
-    for result in pairs_iter {
-        let (key, value) = result?;
-        if let Some(next_include_exclude) = filter.key_filter(&key, state)? {
-            let state = &mut state.scoped_include_exclude(next_include_exclude);
+    if unfiltered(state) {
+        // (what the filtering comes down to then)
+        for result in pairs_iter {
+            let (key, value) = result?;
             map_serializer.serialize_entry(&key, any_ser, &value, any_ser, state)?;
+        }
+    } else {
+        let filter = AnyFilter::new();
+        for result in pairs_iter {
+            let (key, value) = result?;
+            if let Some(next_include_exclude) = filter.key_filter(&key, state)? {
+                let state = &mut state.scoped_include_exclude(next_include_exclude);
+                map_serializer.serialize_entry(&key, any_ser, &value, any_ser, state)?;
+            }
         }
     }
     map_serializer.end()

@@ -9,6 +9,7 @@ use crate::serializers::SerializationState;
 use crate::serializers::errors::unwrap_ser_error;
 use crate::serializers::ob_type::NativeType;
 use crate::serializers::shared::{DoSerialize, serialize_to_json};
+use crate::tools::ascii_str_data;
 
 use super::{
     BuildSerializer, CombinedSerializer, IsType, ObType, SerMode, TypeSerializer, infer_json_key, infer_serialize,
@@ -67,7 +68,10 @@ impl TypeSerializer for StrSerializer {
     ) -> PyResult<Cow<'a, str>> {
         if let Ok(py_str) = key.cast::<PyString>() {
             // borrows the UTF-8 form of the key unless it can't be encoded (lone surrogates)
-            Ok(py_str.to_string_lossy())
+            Ok(match ascii_str_data(py_str) {
+                Some(s) => Cow::Borrowed(s),
+                None => py_str.to_string_lossy(),
+            })
         } else {
             state.warn_fallback_py(self.get_name(), key)?;
             infer_json_key(key, state)
