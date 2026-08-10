@@ -21,6 +21,8 @@ mod definitions;
 #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
 mod dict_not_none;
 mod errors;
+#[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+mod fast_kwargs;
 mod input;
 mod isinstance;
 mod lookup_key;
@@ -159,6 +161,11 @@ pub mod _pydantic_core {
         }
         #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
         m.add_class::<model_namespace_dict::ModelNamespaceDict>()?;
+        #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+        {
+            validators::install_fast_methods(m.py())?;
+            serializers::install_fast_methods(m.py())?;
+        }
         Ok(())
     }
 }
