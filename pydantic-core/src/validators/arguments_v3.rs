@@ -21,6 +21,7 @@ use crate::lookup_key::LookupPathCollection;
 use crate::lookup_key::LookupType;
 use crate::tools::SchemaDict;
 
+use super::shared::used_keys::UsedKeys;
 use super::validation_state::ValidationState;
 use super::{BuildValidator, CombinedValidator, DefinitionsBuilder, Validator, build_validator};
 
@@ -244,12 +245,11 @@ impl ArgumentsV3Validator {
         let extra_behavior = state.extra_behavior_or(self.extra);
 
         // Keep track of used keys for extra behavior:
-        let mut used_keys: Option<AHashSet<&str>> =
-            if extra_behavior == ExtraBehavior::Ignore || mapping.is_py_get_attr() {
-                None
-            } else {
-                Some(AHashSet::with_capacity(self.parameters.len()))
-            };
+        let mut used_keys: Option<UsedKeys> = if extra_behavior == ExtraBehavior::Ignore || mapping.is_py_get_attr() {
+            None
+        } else {
+            Some(UsedKeys::with_capacity(self.parameters.len()))
+        };
 
         for parameter in &self.parameters {
             // A value is present in the mapping:
@@ -260,7 +260,7 @@ impl ArgumentsV3Validator {
                 if let Some(ref mut used_keys) = used_keys {
                     // key is "used" whether or not validation passes, since we want to skip this key in
                     // extra logic either way
-                    used_keys.insert(lookup_path.first_key());
+                    used_keys.insert(lookup_path.first_item());
                 }
 
                 match parameter.mode {
@@ -436,7 +436,7 @@ impl ArgumentsV3Validator {
 
         if let Some(used_keys) = used_keys {
             struct ValidateExtra<'a> {
-                used_keys: AHashSet<&'a str>,
+                used_keys: UsedKeys<'a>,
                 errors: &'a mut Vec<ValLineError>,
                 extra_behavior: ExtraBehavior,
             }
@@ -518,7 +518,7 @@ impl ArgumentsV3Validator {
         let mut output_args: Vec<Py<PyAny>> = Vec::with_capacity(self.positional_params_count);
         let output_kwargs = PyDict::new(py);
         let mut errors: Vec<ValLineError> = Vec::new();
-        let mut used_kwargs: AHashSet<&str> = AHashSet::with_capacity(self.parameters.len());
+        let mut used_kwargs = UsedKeys::with_capacity(self.parameters.len());
 
         let validate_by_alias = state.validate_by_alias_or(self.validate_by_alias);
         let validate_by_name = state.validate_by_name_or(self.validate_by_name);
@@ -547,7 +547,7 @@ impl ArgumentsV3Validator {
                     .lookup_path_collection
                     .try_lookup(lookup_type, |path| kwargs.get_item(path))?
             {
-                used_kwargs.insert(lookup_path.first_key());
+                used_kwargs.insert(lookup_path.first_item());
                 kw_value = Some((lookup_path, value));
             }
 

@@ -251,6 +251,10 @@ pub(crate) trait ValidatedDict<'py> {
     fn is_py_get_attr(&self) -> bool {
         false
     }
+    /// The underlying Python `dict` (an exact one, never a subclass), if that's what this is
+    fn as_py_dict(&self) -> Option<&Bound<'py, PyDict>> {
+        None
+    }
     fn iterate<'a, R>(
         &'a self,
         consumer: impl ConsumeIterator<ValResult<(Self::Key<'a>, Self::Item<'a>)>, Output = R>,

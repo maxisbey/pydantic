@@ -3,7 +3,7 @@ use std::sync::Arc;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
-use pyo3::types::{PyDict, PyType};
+use pyo3::types::{PyDict, PyString, PyType};
 
 use crate::build_tools::py_schema_err;
 use crate::build_tools::{ExtraBehavior, is_strict, schema_or_config};
@@ -11,14 +11,15 @@ use crate::errors::LocItem;
 use crate::errors::{ErrorTypeDefaults, ValError, ValLineError, ValResult};
 use crate::input::BorrowInput;
 use crate::input::ConsumeIterator;
+use crate::input::EitherString;
 use crate::input::ValidationMatch;
 use crate::input::{Input, ValidatedDict};
 use crate::lookup_key::LookupPathCollection;
 use crate::lookup_key::LookupType;
 use crate::tools::SchemaDict;
-use ahash::AHashSet;
 use jiter::PartialMode;
 
+use super::shared::used_keys::UsedKeys;
 use super::{BuildValidator, CombinedValidator, DefinitionsBuilder, ValidationState, Validator, build_validator};
 
 #[derive(Debug)]
@@ -168,11 +169,10 @@ impl Validator for TypedDictValidator {
 
         // we only care about which keys have been used if we're iterating over the object for extra after
         // the first pass
-        let mut used_keys: Option<AHashSet<&str>> = if extra_behavior == ExtraBehavior::Ignore || dict.is_py_get_attr()
-        {
+        let mut used_keys: Option<UsedKeys> = if extra_behavior == ExtraBehavior::Ignore || dict.is_py_get_attr() {
             None
         } else {
-            Some(AHashSet::with_capacity(self.fields.len()))
+            Some(UsedKeys::with_capacity(self.fields.len()))
         };
 
         {
@@ -182,11 +182,7 @@ impl Validator for TypedDictValidator {
             let mut fields_set_count: usize = 0;
 
             for field in &self.fields {
-                if let Some((lookup_path, lookup_result)) = field
-                    .lookup_path_collection
-                    .lookup_paths(lookup_type)
-                    .find_map(|path| Some((path, dict.get_item(path).transpose()?)))
-                {
+                if let Some((lookup_path, lookup_result)) = field.lookup_path_collection.lookup_in(&dict, lookup_type) {
                     let value = match lookup_result {
                         Ok(v) => v,
                         Err(ValError::LineErrors(line_errors)) => {
@@ -204,7 +200,7 @@ impl Validator for TypedDictValidator {
                     if let Some(ref mut used_keys) = used_keys {
                         // key is "used" whether or not validation passes, since we want to skip this key in
                         // extra logic either way
-                        used_keys.insert(lookup_path.first_key());
+                        used_keys.insert(lookup_path.first_item());
                     }
                     let is_last_partial = if let Some(ref last_key) = partial_last_key {
                         let first_key_loc: LocItem = lookup_path.first_key().into();
@@ -247,10 +243,17 @@ impl Validator for TypedDictValidator {
                     continue;
                 }
 
-                match field.validator.default_value(py, Some(field.name.clone()), state) {
+                if let CombinedValidator::WithDefault(with_default) = field.validator.as_ref()
+                    && let Some(default) = with_default.plain_default()
+                {
+                    // (what `default_value()` comes down to below, for the usual `= None` & co. defaults)
+                    output_dict.set_item(field.name.as_py_str().bind(py), default)?;
+                    continue;
+                }
+                match field.validator.default_value(py, Some(&*field.name), state) {
                     Ok(Some(value)) => {
                         // Default value exists, and passed validation if required
-                        output_dict.set_item(&field.name, value)?;
+                        output_dict.set_item(field.name.as_py_str().bind(py), value)?;
                     }
                     Ok(None) => {
                         // This means there was no default value
@@ -279,10 +282,16 @@ impl Validator for TypedDictValidator {
             state.add_fields_set(fields_set_count);
         }
 
+        // No pass over a plain dict input for extra items if it would find none, every key -- of the dict as it is
+        // now: code run by the validations above may have modified it -- being an exact `str` that some field
+        // consumed (see `UsedKeys::cover()`)
+        let used_keys =
+            used_keys.filter(|used_keys| !dict.as_py_dict().is_some_and(|py_dict| used_keys.cover(py_dict)));
+
         if let Some(used_keys) = used_keys {
             struct ValidateExtras<'a, 's, 'py> {
                 py: Python<'py>,
-                used_keys: AHashSet<&'a str>,
+                used_keys: UsedKeys<'a>,
                 errors: &'a mut Vec<ValLineError>,
                 extras_validator: Option<&'a CombinedValidator>,
                 output_dict: &'a Bound<'py, PyDict>,
@@ -301,11 +310,16 @@ impl Validator for TypedDictValidator {
                 fn consume_iterator(self, iterator: impl Iterator<Item = ValResult<(Key, Value)>>) -> ValResult<()> {
                     for item_result in iterator {
                         let (raw_key, value) = item_result?;
-                        let either_str = match raw_key
-                            .borrow_input()
-                            .validate_str(true, false)
-                            .map(ValidationMatch::into_inner)
+                        let raw_key_input = raw_key.borrow_input();
+                        // (an exact `str` key -- the norm -- is its own strictly validated form)
+                        let validated_key = match raw_key_input
+                            .as_python()
+                            .and_then(|key| key.cast_exact::<PyString>().ok())
                         {
+                            Some(py_str) => Ok(EitherString::Py(py_str.clone())),
+                            None => raw_key_input.validate_str(true, false).map(ValidationMatch::into_inner),
+                        };
+                        let either_str = match validated_key {
                             Ok(k) => k,
                             Err(ValError::LineErrors(line_errors)) => {
                                 for err in line_errors {

@@ -307,10 +307,7 @@ impl ModelValidator {
                 .set(self_instance, InstanceAttribute::FieldsSet, fields_set.as_any())?;
             force_setattr(py, self_instance, root_field, &output)?;
         } else {
-            let output = self.validator.validate(py, input, state)?;
-
-            let (model_dict, model_extra, fields_set): (Bound<PyAny>, Bound<PyAny>, Bound<PyAny>) =
-                output.extract(py)?;
+            let (model_dict, model_extra, fields_set) = self.validate_model_fields(py, input, state)?;
             self.set_instance_attributes(self_instance, &model_dict, &model_extra, &fields_set)?;
         }
         self.call_post_init(py, self_instance.clone(), input, state.extra())
@@ -354,11 +351,8 @@ impl ModelValidator {
                 .set(&instance, InstanceAttribute::FieldsSet, fields_set.as_any())?;
             force_setattr(py, &instance, root_field, output)?;
         } else {
-            let output = self.validator.validate(py, input, state)?;
+            let (model_dict, model_extra, val_fields_set) = self.validate_model_fields(py, input, state)?;
             instance = create_class(self.class.bind(py))?;
-
-            let (model_dict, model_extra, val_fields_set): (Bound<PyAny>, Bound<PyAny>, Bound<PyAny>) =
-                output.extract(py)?;
             let fields_set = existing_fields_set.unwrap_or(&val_fields_set);
             self.set_instance_attributes(&instance, &model_dict, &model_extra, fields_set)?;
         }
@@ -384,6 +378,28 @@ impl ModelValidator {
         )?;
         attributes.set(instance, InstanceAttribute::FieldsSet, fields_set)?;
         Ok(())
+    }
+
+    /// Runs the inner validator, which produces the `(model_dict, model_extra, fields_set)` triple: taken directly
+    /// from a `ModelFieldsValidator` (by far the most common case), or unpacked from the Python tuple any other
+    /// validator (function wrapping the fields validator, etc.) returns.
+    fn validate_model_fields<'py>(
+        &self,
+        py: Python<'py>,
+        input: &(impl Input<'py> + ?Sized),
+        state: &mut ValidationState<'_, 'py>,
+    ) -> ValResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        if let CombinedValidator::ModelFields(fields_validator) = self.validator.as_ref() {
+            let (model_dict, model_extra, fields_set) = fields_validator.validate_fields(py, input, state)?;
+            let model_extra = match model_extra {
+                Some(extra) => extra.into_any(),
+                None => py.None().into_bound(py),
+            };
+            Ok((model_dict.into_any(), model_extra, fields_set.into_any()))
+        } else {
+            let output = self.validator.validate(py, input, state)?.into_bound(py);
+            Ok(output.extract()?)
+        }
     }
 
     fn call_post_init<'py>(

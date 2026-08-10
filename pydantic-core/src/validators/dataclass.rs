@@ -6,7 +6,6 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple, PyType};
 
-use ahash::AHashSet;
 use pyo3::IntoPyObjectExt;
 
 use crate::build_tools::py_schema_err;
@@ -21,6 +20,7 @@ use crate::tools::SchemaDict;
 use crate::validators::function::convert_err;
 
 use super::model::{Revalidate, create_class, force_setattr};
+use super::shared::used_keys::UsedKeys;
 use super::validation_state::Exactness;
 use super::{BuildValidator, CombinedValidator, DefinitionsBuilder, ValidationState, Validator, build_validator};
 
@@ -154,7 +154,7 @@ impl Validator for DataclassArgsValidator {
         let mut init_only_args = self.init_only_count.map(Vec::with_capacity);
 
         let mut errors: Vec<ValLineError> = Vec::new();
-        let mut used_keys: AHashSet<&str> = AHashSet::with_capacity(self.fields.len());
+        let mut used_keys = UsedKeys::with_capacity(self.fields.len());
 
         let state = &mut state.scoped_set_data(Some(output_dict.clone()));
         let state = &mut state.scoped_clear_field_error();
@@ -212,7 +212,7 @@ impl Validator for DataclassArgsValidator {
                     .lookup_path_collection
                     .try_lookup(lookup_type, |path| kwargs.get_item(path))?
             {
-                used_keys.insert(lookup_path.first_key());
+                used_keys.insert(lookup_path.first_item());
                 kw_value = Some((lookup_path, value));
             }
             let kw_value = kw_value.as_ref().map(|(path, value)| (path, value.borrow_input()));

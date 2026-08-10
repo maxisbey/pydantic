@@ -1893,3 +1893,84 @@ def test_by_alias_and_name_config_interaction(
         assert s.validate_python({'my_alias': 1}, by_alias=runtime_by_alias, by_name=runtime_by_name).my_field == 1
     if name_allowed:
         assert s.validate_python({'my_field': 1}, by_alias=runtime_by_alias, by_name=runtime_by_name).my_field == 1
+
+
+def test_input_modified_during_fields_validation_extra_keys():
+    """The extra keys are those of the input as it is once the fields are validated -- code run meanwhile (validator
+    functions, default factories) may have modified it -- whatever the number of keys consumed before."""
+
+    def swap(v):
+        # same size, an unknown key for a consumed one
+        del data['a']
+        data['zzz'] = 99
+        return v
+
+    def factory():
+        data['yyy'] = data.pop('b', None)
+        return 0
+
+    for trigger in ('validator', 'factory'):
+        fields = {
+            'a': core_schema.model_field(
+                core_schema.no_info_after_validator_function(swap, core_schema.int_schema()) if trigger == 'validator' else core_schema.int_schema()
+            ),
+            'b': core_schema.model_field(core_schema.with_default_schema(core_schema.int_schema(), default=0)),
+            'c': core_schema.model_field(
+                core_schema.with_default_schema(core_schema.int_schema(), **({'default_factory': factory} if trigger == 'factory' else {'default': 1}))
+            ),
+        }
+        extra_key = 'zzz' if trigger == 'validator' else 'yyy'
+        v = SchemaValidator(core_schema.model_fields_schema(fields, extra_behavior='forbid'))
+        data = {'a': 1, 'b': 2}
+        with pytest.raises(ValidationError) as exc_info:
+            v.validate_python(data)
+        assert exc_info.value.errors(include_url=False, include_context=False) == [
+            {'type': 'extra_forbidden', 'loc': (extra_key,), 'msg': 'Extra inputs are not permitted', 'input': 99 if trigger == 'validator' else 2}
+        ]
+        v = SchemaValidator(core_schema.model_fields_schema(fields, extra_behavior='allow'))
+        data = {'a': 1, 'b': 2}
+        model_dict, model_extra, fields_set = v.validate_python(data)
+        assert model_dict['a'] == 1 and model_dict['b'] == 2
+        assert model_extra == {extra_key: 99 if trigger == 'validator' else 2}
+        assert fields_set == {'a', 'b', extra_key}
+    # (controls: keys only removed, or only added)
+    v = SchemaValidator(
+        core_schema.model_fields_schema(
+            {'a': core_schema.model_field(core_schema.no_info_after_validator_function(lambda v: data.pop('a'), core_schema.int_schema()))},
+            extra_behavior='forbid',
+        )
+    )
+    data = {'a': 1}
+    assert v.validate_python(data)[0] == {'a': 1}
+    v = SchemaValidator(
+        core_schema.model_fields_schema(
+            {'a': core_schema.model_field(core_schema.no_info_after_validator_function(lambda v: data.setdefault('n', 3), core_schema.int_schema()))},
+            extra_behavior='allow',
+        )
+    )
+    data = {'a': 1}
+    assert v.validate_python(data)[1] == {'n': 3}
+
+
+def test_extra_keys_by_contents():
+    """Consumed keys are recognized whether or not they are the very strings of the schema."""
+    v = SchemaValidator(
+        core_schema.model_fields_schema(
+            {'name': core_schema.model_field(core_schema.str_schema()), 'näme': core_schema.model_field(core_schema.int_schema())},
+            extra_behavior='forbid',
+        )
+    )
+    fresh = {''.join(['na', 'me']): 'x', 'nä' + 'me': 1}
+    assert v.validate_python(fresh)[0] == {'name': 'x', 'näme': 1}
+    with pytest.raises(ValidationError) as exc_info:
+        v.validate_python({'name': 'x', 'näme': 1, 'nàme': 2})
+    assert exc_info.value.errors()[0]['loc'] == ('nàme',)
+
+    class MyStr(str):
+        pass
+
+    with pytest.raises(ValidationError) as exc_info:
+        v.validate_python({'name': 'x', 'näme': 1, MyStr('other'): 2})
+    assert exc_info.value.errors()[0]['type'] == 'extra_forbidden'
+    # a str subclass key equal to a field name is consumed (and no extra)
+    assert v.validate_python({MyStr('name'): 'x', 'näme': 1})[0] == {'name': 'x', 'näme': 1}

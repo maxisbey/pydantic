@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use ahash::AHashSet;
 use jiter::JsonObject;
 use jiter::JsonValue;
 use pyo3::IntoPyObjectExt;
@@ -15,6 +14,7 @@ use crate::build_tools::py_schema_err;
 use crate::errors::LocItem;
 use crate::errors::{ErrorType, ErrorTypeDefaults, ValError, ValLineError, ValResult};
 use crate::input::ConsumeIterator;
+use crate::input::EitherString;
 use crate::input::{BorrowInput, Input, ValidatedDict, ValidationMatch};
 use crate::lookup_key::LookupPathCollection;
 use crate::lookup_key::LookupType;
@@ -23,6 +23,7 @@ use crate::tools::SchemaDict;
 use crate::tools::new_py_string;
 use crate::validators::shared::lookup_tree::LookupFieldInfo;
 use crate::validators::shared::lookup_tree::LookupTree;
+use crate::validators::shared::used_keys::UsedKeys;
 
 use super::{BuildValidator, CombinedValidator, DefinitionsBuilder, ValidationState, Validator, build_validator};
 
@@ -151,57 +152,7 @@ impl Validator for ModelFieldsValidator {
         input: &(impl Input<'py> + ?Sized),
         state: &mut ValidationState<'_, 'py>,
     ) -> ValResult<Py<PyAny>> {
-        // this validator does not yet support partial validation, disable it to avoid incorrect results
-        state.allow_partial = false.into();
-
-        let strict = state.strict_or(self.strict);
-        let extra_behavior = state.extra_behavior_or(self.extra_behavior);
-        let from_attributes = state.extra().from_attributes.unwrap_or(self.from_attributes);
-
-        let (model_dict, mut model_extra_dict_op, fields_set) = if let Some(json_input) = input.as_json() {
-            let JsonValue::Object(json_object) = json_input else {
-                return Err(ValError::new(
-                    ErrorType::ModelType {
-                        context: None,
-                        class_name: self.model_name.clone(),
-                    },
-                    input,
-                ));
-            };
-            self.validate_json_by_iteration(py, json_input, json_object, state)?
-        } else {
-            // we convert the DictType error to a ModelType error
-            let dict = match input.validate_model_fields(strict, from_attributes) {
-                Ok(d) => d,
-                Err(ValError::LineErrors(errors)) => {
-                    let errors: Vec<ValLineError> = errors
-                        .into_iter()
-                        .map(|e| match e.error_type {
-                            ErrorType::DictType { .. } => {
-                                let mut e = e;
-                                e.error_type = ErrorType::ModelType {
-                                    class_name: self.model_name.clone(),
-                                    context: None,
-                                };
-                                e
-                            }
-                            _ => e,
-                        })
-                        .collect();
-                    return Err(ValError::LineErrors(errors));
-                }
-                Err(err) => return Err(err),
-            };
-            self.validate_by_get_item(py, input, dict, state)?
-        };
-        state.add_fields_set(fields_set.len());
-
-        // if we have extra=allow, but we didn't create a dict because we were validating
-        // from attributes, set it now so __pydantic_extra__ is always a dict if extra=allow
-        if matches!(extra_behavior, ExtraBehavior::Allow) && model_extra_dict_op.is_none() {
-            model_extra_dict_op = Some(PyDict::new(py));
-        }
-
+        let (model_dict, model_extra_dict_op, fields_set) = self.validate_fields(py, input, state)?;
         Ok((model_dict, model_extra_dict_op, fields_set).into_py_any(py)?)
     }
 
@@ -312,9 +263,71 @@ impl Validator for ModelFieldsValidator {
     }
 }
 
-type ValidatedModelFields<'py> = (Bound<'py, PyDict>, Option<Bound<'py, PyDict>>, Bound<'py, PySet>);
+pub(super) type ValidatedModelFields<'py> = (Bound<'py, PyDict>, Option<Bound<'py, PyDict>>, Bound<'py, PySet>);
 
 impl ModelFieldsValidator {
+    /// The validation itself, returning the `(model_dict, model_extra, fields_set)` triple directly (`validate()`
+    /// wraps it in a Python tuple, `ModelValidator` uses it as is).
+    pub(super) fn validate_fields<'py>(
+        &self,
+        py: Python<'py>,
+        input: &(impl Input<'py> + ?Sized),
+        state: &mut ValidationState<'_, 'py>,
+    ) -> ValResult<ValidatedModelFields<'py>> {
+        // this validator does not yet support partial validation, disable it to avoid incorrect results
+        state.allow_partial = false.into();
+
+        let strict = state.strict_or(self.strict);
+        let extra_behavior = state.extra_behavior_or(self.extra_behavior);
+        let from_attributes = state.extra().from_attributes.unwrap_or(self.from_attributes);
+
+        let (model_dict, mut model_extra_dict_op, fields_set) = if let Some(json_input) = input.as_json() {
+            let JsonValue::Object(json_object) = json_input else {
+                return Err(ValError::new(
+                    ErrorType::ModelType {
+                        context: None,
+                        class_name: self.model_name.clone(),
+                    },
+                    input,
+                ));
+            };
+            self.validate_json_by_iteration(py, json_input, json_object, state)?
+        } else {
+            // we convert the DictType error to a ModelType error
+            let dict = match input.validate_model_fields(strict, from_attributes) {
+                Ok(d) => d,
+                Err(ValError::LineErrors(errors)) => {
+                    let errors: Vec<ValLineError> = errors
+                        .into_iter()
+                        .map(|e| match e.error_type {
+                            ErrorType::DictType { .. } => {
+                                let mut e = e;
+                                e.error_type = ErrorType::ModelType {
+                                    class_name: self.model_name.clone(),
+                                    context: None,
+                                };
+                                e
+                            }
+                            _ => e,
+                        })
+                        .collect();
+                    return Err(ValError::LineErrors(errors));
+                }
+                Err(err) => return Err(err),
+            };
+            self.validate_by_get_item(py, input, dict, state)?
+        };
+        state.add_fields_set(fields_set.len());
+
+        // if we have extra=allow, but we didn't create a dict because we were validating
+        // from attributes, set it now so __pydantic_extra__ is always a dict if extra=allow
+        if matches!(extra_behavior, ExtraBehavior::Allow) && model_extra_dict_op.is_none() {
+            model_extra_dict_op = Some(PyDict::new(py));
+        }
+
+        Ok((model_dict, model_extra_dict_op, fields_set))
+    }
+
     fn validate_by_get_item<'py>(
         &self,
         py: Python<'py>,
@@ -325,8 +338,9 @@ impl ModelFieldsValidator {
         let extra_behavior = state.extra_behavior_or(self.extra_behavior);
         let model_dict = PyDict::new(py);
         let mut model_extra_dict_op: Option<Bound<PyDict>> = None;
-        let mut errors: Vec<ValLineError> = Vec::with_capacity(self.fields.len());
-        let mut fields_set_vec = Vec::with_capacity(self.fields.len());
+        let mut errors: Vec<ValLineError> = Vec::new();
+        // the fields set, in validation order (only returned if there are no errors)
+        let fields_set = PySet::empty(py)?;
         let mut fields_set_count: usize = 0;
 
         let validate_by_alias = state.validate_by_alias_or(self.validate_by_alias);
@@ -335,11 +349,10 @@ impl ModelFieldsValidator {
 
         // we only care about which keys have been used if we're iterating over the object for extra after
         // the first pass
-        let mut used_keys: Option<AHashSet<&str>> = if extra_behavior == ExtraBehavior::Ignore || dict.is_py_get_attr()
-        {
+        let mut used_keys: Option<UsedKeys> = if extra_behavior == ExtraBehavior::Ignore || dict.is_py_get_attr() {
             None
         } else {
-            Some(AHashSet::with_capacity(self.fields.len()))
+            Some(UsedKeys::with_capacity(self.fields.len()))
         };
 
         {
@@ -349,11 +362,7 @@ impl ModelFieldsValidator {
             for field in &self.fields {
                 let state = &mut state.scoped_set_field_name(Some(field.name.as_py_str().bind(py).clone()));
 
-                if let Some((lookup_path, lookup_result)) = field
-                    .lookup_path_collection
-                    .lookup_paths(lookup_type)
-                    .find_map(|path| Some((path, dict.get_item(path).transpose()?)))
-                {
+                if let Some((lookup_path, lookup_result)) = field.lookup_path_collection.lookup_in(&dict, lookup_type) {
                     let value = match lookup_result {
                         Ok(value) => value,
                         Err(ValError::LineErrors(line_errors)) => {
@@ -370,13 +379,14 @@ impl ModelFieldsValidator {
                     if let Some(ref mut used_keys) = used_keys {
                         // key is "used" whether or not validation passes, since we want to skip this key in
                         // extra logic either way
-                        used_keys.insert(lookup_path.first_key());
+                        used_keys.insert(lookup_path.first_item());
                     }
 
                     match field.validator.validate(py, value.borrow_input(), state) {
                         Ok(value) => {
-                            model_dict.set_item(&field.name, value)?;
-                            fields_set_vec.push(field.name.clone());
+                            let name = field.name.as_py_str().bind(py);
+                            model_dict.set_item(name, value)?;
+                            fields_set.add(name)?;
                             fields_set_count += 1;
                         }
                         Err(e) => {
@@ -395,10 +405,17 @@ impl ModelFieldsValidator {
                     continue;
                 }
 
-                match field.validator.default_value(py, Some(field.name.clone()), state) {
+                if let CombinedValidator::WithDefault(with_default) = field.validator.as_ref()
+                    && let Some(default) = with_default.plain_default()
+                {
+                    // (what `default_value()` comes down to below, for the usual `= None` & co. defaults)
+                    model_dict.set_item(field.name.as_py_str().bind(py), default)?;
+                    continue;
+                }
+                match field.validator.default_value(py, Some(&*field.name), state) {
                     Ok(Some(value)) => {
                         // Default value exists, and passed validation if required
-                        model_dict.set_item(&field.name, value)?;
+                        model_dict.set_item(field.name.as_py_str().bind(py), value)?;
                     }
                     Ok(None) => {
                         // There was no default value
@@ -423,12 +440,25 @@ impl ModelFieldsValidator {
             }
         }
 
+        // No pass over a plain dict input for extra items if it would find none, every key -- of the dict as it is
+        // now: code run by the validations above may have modified it -- being an exact `str` that some field
+        // consumed (see `UsedKeys::cover()`; what the pass gives then: a new empty extra dict)
+        let used_keys = match used_keys {
+            Some(used_keys) if dict.as_py_dict().is_some_and(|py_dict| used_keys.cover(py_dict)) => {
+                if matches!(extra_behavior, ExtraBehavior::Allow) {
+                    model_extra_dict_op = Some(PyDict::new(py));
+                }
+                None
+            }
+            used_keys => used_keys,
+        };
+
         if let Some(used_keys) = used_keys {
             struct ValidateToModelExtra<'a, 's, 'py> {
                 py: Python<'py>,
-                used_keys: AHashSet<&'a str>,
+                used_keys: UsedKeys<'a>,
                 errors: &'a mut Vec<ValLineError>,
-                fields_set_vec: &'a mut Vec<PyBackedStr>,
+                fields_set: &'a Bound<'py, PySet>,
                 extra_behavior: ExtraBehavior,
                 extras_validator: Option<&'a CombinedValidator>,
                 extras_keys_validator: Option<&'a CombinedValidator>,
@@ -448,11 +478,16 @@ impl ModelFieldsValidator {
                     let model_extra_dict = PyDict::new(self.py);
                     for item_result in iterator {
                         let (raw_key, value) = item_result?;
-                        let either_str = match raw_key
-                            .borrow_input()
-                            .validate_str(true, false)
-                            .map(ValidationMatch::into_inner)
+                        let raw_key_input = raw_key.borrow_input();
+                        // (an exact `str` key -- the norm -- is its own strictly validated form)
+                        let validated_key = match raw_key_input
+                            .as_python()
+                            .and_then(|key| key.cast_exact::<PyString>().ok())
                         {
+                            Some(py_str) => Ok(EitherString::Py(py_str.clone())),
+                            None => raw_key_input.validate_str(true, false).map(ValidationMatch::into_inner),
+                        };
+                        let either_str = match validated_key {
                             Ok(k) => k,
                             Err(ValError::LineErrors(line_errors)) => {
                                 for err in line_errors {
@@ -502,7 +537,11 @@ impl ModelFieldsValidator {
                                     match validator.validate(self.py, value, self.state) {
                                         Ok(value) => {
                                             model_extra_dict.set_item(&py_key, value)?;
-                                            self.fields_set_vec.push(py_key.try_into()?);
+                                            // (a key produced by `extras_keys_validator` hasn't necessarily been
+                                            // through a UTF-8 check yet: one that fails it is an error here, as it
+                                            // was when the names were collected as Rust strings first)
+                                            py_key.to_str()?;
+                                            self.fields_set.add(py_key)?;
                                         }
                                         Err(ValError::LineErrors(line_errors)) => {
                                             for err in line_errors {
@@ -513,7 +552,8 @@ impl ModelFieldsValidator {
                                     }
                                 } else {
                                     model_extra_dict.set_item(&py_key, value.to_object(self.py)?)?;
-                                    self.fields_set_vec.push(py_key.try_into()?);
+                                    py_key.to_str()?;
+                                    self.fields_set.add(py_key)?;
                                 }
                             }
                         }
@@ -526,7 +566,7 @@ impl ModelFieldsValidator {
                 py,
                 used_keys,
                 errors: &mut errors,
-                fields_set_vec: &mut fields_set_vec,
+                fields_set: &fields_set,
                 extra_behavior,
                 extras_validator: self.extras_validator.as_deref(),
                 extras_keys_validator: self.extras_keys_validator.as_deref(),
@@ -541,7 +581,6 @@ impl ModelFieldsValidator {
         if !errors.is_empty() {
             Err(ValError::LineErrors(errors))
         } else {
-            let fields_set = PySet::new(py, &fields_set_vec)?;
             state.add_fields_set(fields_set_count);
 
             // if we have extra=allow, but we didn't create a dict because we were validating

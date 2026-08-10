@@ -8,16 +8,16 @@ use crate::build_tools::composed_name;
 use crate::errors::{LocItem, ValError, ValLineError, ValResult};
 use crate::input::BorrowInput;
 use crate::input::ConsumeIterator;
-use crate::input::{Input, ValidatedDict};
+use crate::input::{Input, ValidatedDict, dict_keys_all_exact_str};
 use crate::schema_keys::{BuildConfig, SchemaKeys};
 
 use crate::tools::SchemaDict;
 
 use super::any::AnyValidator;
 use super::list::length_check;
+use super::validation_state::Exactness;
 use super::{BuildValidator, CombinedValidator, DefinitionsBuilder, ValidationState, Validator, build_validator};
 
-#[derive(Debug)]
 pub struct DictValidator {
     strict: bool,
     key_validator: Arc<CombinedValidator>,
@@ -26,6 +26,47 @@ pub struct DictValidator {
     max_length: Option<usize>,
     fail_fast: bool,
     name: String,
+    /// Whether validating a Python dict comes down to copying it (derived from the validators, not part of the
+    /// `Debug` representation)
+    copy_mode: Option<CopyMode>,
+}
+
+// (the derived internal state is deliberately left out)
+#[allow(clippy::missing_fields_in_debug)]
+impl std::fmt::Debug for DictValidator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DictValidator")
+            .field("strict", &self.strict)
+            .field("key_validator", &self.key_validator)
+            .field("value_validator", &self.value_validator)
+            .field("min_length", &self.min_length)
+            .field("max_length", &self.max_length)
+            .field("fail_fast", &self.fail_fast)
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
+/// The item validators for which validating an (exact) Python dict is a shallow copy of it: `dict[Any, Any]`,
+/// and `dict[str, Any]` when every key is an exact `str` (a plain / `coerce_numbers_to_str` str validator returns
+/// such a key as is in either mode; a `str` subclass key would be re-created as an exact `str`, so those go the
+/// long way).
+#[derive(Debug, Clone, Copy)]
+enum CopyMode {
+    /// key and value validators are `any`
+    AnyItems,
+    /// key validator is an unconstrained `str`, value validator is `any`
+    StrKeys,
+}
+
+impl CopyMode {
+    fn for_validators(key_validator: &CombinedValidator, value_validator: &CombinedValidator) -> Option<Self> {
+        match (key_validator, value_validator) {
+            (CombinedValidator::Any(_), CombinedValidator::Any(_)) => Some(Self::AnyItems),
+            (CombinedValidator::Str(_), CombinedValidator::Any(_)) => Some(Self::StrKeys),
+            _ => None,
+        }
+    }
 }
 
 impl BuildValidator for DictValidator {
@@ -52,6 +93,7 @@ impl BuildValidator for DictValidator {
             ",",
         );
         let config = BuildConfig::new(config, definitions);
+        let copy_mode = CopyMode::for_validators(&key_validator, &value_validator);
         Ok(CombinedValidator::Dict(Self {
             strict: keys.is_strict(config)?,
             key_validator,
@@ -60,6 +102,7 @@ impl BuildValidator for DictValidator {
             max_length: keys.get_as(intern!(py, "max_length"))?,
             fail_fast: keys.get_as(intern!(py, "fail_fast"))?.unwrap_or(false),
             name,
+            copy_mode,
         })
         .into())
     }
@@ -79,6 +122,17 @@ impl Validator for DictValidator {
     ) -> ValResult<Py<PyAny>> {
         let strict = state.strict_or(self.strict);
         let dict = input.validate_dict(strict)?;
+        if let Some(copy_mode) = self.copy_mode
+            && let Some(py_dict) = dict.as_py_dict()
+            && let Some(output) = copy_dict(py_dict, copy_mode)?
+        {
+            // what the `any` validator does for each key / value it is given (`str` keys are exact matches)
+            if !output.is_empty() {
+                state.floor_exactness(Exactness::Strict);
+            }
+            length_check!(input, "Dictionary", self.min_length, self.max_length, output);
+            return Ok(output.into_any().unbind());
+        }
         dict.iterate(ValidateToDict {
             py,
             input,
@@ -94,6 +148,15 @@ impl Validator for DictValidator {
     fn get_name(&self) -> &str {
         &self.name
     }
+}
+
+/// A shallow copy of `dict` if that is what its validation per `copy_mode` amounts to (see `CopyMode`), `None` if
+/// it has to go through the item validators after all.
+fn copy_dict<'py>(dict: &Bound<'py, PyDict>, copy_mode: CopyMode) -> PyResult<Option<Bound<'py, PyDict>>> {
+    if matches!(copy_mode, CopyMode::StrKeys) && !dict_keys_all_exact_str(dict) {
+        return Ok(None);
+    }
+    dict.copy().map(Some)
 }
 
 struct ValidateToDict<'a, 's, 'py, I: Input<'py> + ?Sized> {

@@ -9,7 +9,7 @@ use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyString};
 use pyo3::{PyTraverseError, PyVisit, intern};
 
 use crate::build_tools::{py_schema_err, py_schema_error_type};
-use crate::errors::{ErrorType, ValError, ValResult};
+use crate::errors::{ErrorType, SharedString, ValError, ValResult};
 use crate::input::{Input, ValidationMatch};
 use crate::py_gc::PyGcTraverse;
 use crate::tools::{BuildHashMap, SchemaDict};
@@ -242,7 +242,7 @@ impl<T: PyGcTraverse + Debug> PyGcTraverse for LiteralLookup<T> {
 #[derive(Debug, Clone)]
 pub struct LiteralValidator {
     lookup: Box<LiteralLookup<Py<PyAny>>>,
-    expected_repr: String,
+    expected_repr: SharedString,
     name: String,
 }
 
@@ -268,7 +268,7 @@ impl BuildValidator for LiteralValidator {
         )?);
         Ok(CombinedValidator::Literal(Self {
             lookup,
-            expected_repr,
+            expected_repr: expected_repr.into(),
             name,
         })
         .into())
@@ -285,7 +285,7 @@ impl Validator for LiteralValidator {
         _state: &mut ValidationState<'_, 'py>,
     ) -> ValResult<Py<PyAny>> {
         match self.lookup.validate(py, input)? {
-            Some((_, v)) => Ok(v.clone()),
+            Some((_, v)) => Ok(v.clone_ref(py)),
             None => Err(ValError::new(
                 ErrorType::LiteralError {
                     expected: self.expected_repr.clone(),

@@ -237,6 +237,18 @@ impl Validator for WithDefaultValidator {
 }
 
 impl WithDefaultValidator {
+    /// The default value itself when getting the default comes down to just that: a plain `default` (no factory)
+    /// that is neither copied (hashable, i.e. immutable as far as this goes) nor validated -- what
+    /// `default_value()` returns a new reference to then, minus the dispatch (see the model fields / typed dict
+    /// field loops, most optional fields being absent `= None` ones).
+    #[inline]
+    pub(super) fn plain_default(&self) -> Option<&Py<PyAny>> {
+        match &self.default {
+            DefaultType::Default(default) if !self.copy_default && !self.validate_default => Some(default),
+            _ => None,
+        }
+    }
+
     pub fn has_default(&self) -> bool {
         !matches!(self.default, DefaultType::None)
     }

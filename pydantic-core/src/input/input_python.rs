@@ -54,6 +54,23 @@ pub(crate) fn downcast_python_input<'py, T: PyTypeCheck>(input: &(impl Input<'py
     input.as_python().and_then(|any| any.cast::<T>().ok())
 }
 
+/// Whether every key of `dict` is an exact `str` (a `PyDict_Next` scan of the key types, no user code involved).
+pub(crate) fn dict_keys_all_exact_str(dict: &Bound<'_, PyDict>) -> bool {
+    // SAFETY: `PyDict_Next` over a dict that isn't mutated meanwhile (no user code runs; locked under
+    // free-threading), only looking at the type of the borrowed keys
+    pyo3::sync::critical_section::with_critical_section(dict.as_any(), || unsafe {
+        let mut pos: pyo3::ffi::Py_ssize_t = 0;
+        let mut key: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+        let mut value: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+        while pyo3::ffi::PyDict_Next(dict.as_ptr(), &raw mut pos, &raw mut key, &raw mut value) != 0 {
+            if pyo3::ffi::PyUnicode_CheckExact(key) == 0 {
+                return false;
+            }
+        }
+        true
+    })
+}
+
 pub(crate) fn input_as_python_instance<'a, 'py>(
     input: &'a (impl Input<'py> + ?Sized),
     class: &Bound<'py, PyType>,
@@ -883,6 +900,14 @@ impl<'py> ValidatedDict<'py> for GenericPyMapping<'_, 'py> {
 
     fn is_py_get_attr(&self) -> bool {
         matches!(self, Self::GetAttr(..))
+    }
+
+    fn as_py_dict(&self) -> Option<&Bound<'py, PyDict>> {
+        match self {
+            // (only ever an exact dict, see `lax_dict()` / `strict_dict()`)
+            Self::Dict(dict) => Some(dict),
+            _ => None,
+        }
     }
 
     fn iterate<'a, R>(
