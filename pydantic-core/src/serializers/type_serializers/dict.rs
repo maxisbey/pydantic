@@ -5,7 +5,6 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use pyo3::IntoPyObjectExt;
 use serde::ser::SerializeMap;
 
 use crate::build_tools::composed_name;
@@ -19,6 +18,7 @@ use super::{
     BuildSerializer, CombinedSerializer, PydanticSerializer, SchemaFilter, SerMode, TypeSerializer, infer_serialize,
     infer_to_python, py_err_se_err,
 };
+use crate::serializers::infer::{transform_dict, unfiltered};
 
 #[derive(Debug)]
 pub struct DictSerializer {
@@ -81,6 +81,26 @@ impl TypeSerializer for DictSerializer {
             Ok(py_dict) => {
                 let value_serializer = self.value_serializer.as_ref();
 
+                if self.filter.is_empty() && unfiltered(state) {
+                    // (what follows, in the by far most common case of there being nothing to filter)
+                    let key_serializer = self.key_serializer.as_ref();
+                    let new_dict = match state.extra.mode {
+                        SerMode::Json => transform_dict(
+                            py_dict,
+                            state,
+                            |key, state| Ok(key_serializer.json_key_py(key, state)?.into_any()),
+                            |value, state| value_serializer.to_python(value, state),
+                        )?,
+                        _ => transform_dict(
+                            py_dict,
+                            state,
+                            |key, state| Ok(key_serializer.to_python(key, state)?.into_bound(py)),
+                            |value, state| value_serializer.to_python(value, state),
+                        )?,
+                    };
+                    return Ok(new_dict.into());
+                }
+
                 let new_dict = PyDict::new(py);
                 for (key, value) in py_dict.iter() {
                     if let Some(next_include_exclude) = self.filter.key_filter(&key, state)? {
@@ -88,7 +108,7 @@ impl TypeSerializer for DictSerializer {
                             // disable include/exclude for keys
                             let state = &mut state.scoped_include_exclude(IncludeExclude::empty());
                             match state.extra.mode {
-                                SerMode::Json => self.key_serializer.json_key(&key, state)?.into_py_any(py)?,
+                                SerMode::Json => self.key_serializer.json_key_py(&key, state)?.into_any().unbind(),
                                 _ => self.key_serializer.to_python(&key, state)?,
                             }
                         };

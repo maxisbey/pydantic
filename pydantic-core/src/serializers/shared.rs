@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use pyo3::exceptions::PyTypeError;
 use pyo3::pybacked::PyBackedStr;
-use pyo3::types::{PyDict, PyString};
+use pyo3::types::{PyDict, PyString, PyType};
 use pyo3::{IntoPyObjectExt, prelude::*};
 use pyo3::{PyTraverseError, PyVisit, intern};
 
@@ -261,6 +261,20 @@ impl CombinedSerializer {
         }
     }
 
+    /// If, under strict checking (the first pass over union choices), this serializer accepts nothing but
+    /// direct instances of one class - failing up front for any other value, before having done anything -
+    /// that class.
+    pub(crate) fn strict_class_gate(&self) -> Option<&Py<PyType>> {
+        match self {
+            CombinedSerializer::Model(serializer) => Some(serializer.class()),
+            CombinedSerializer::Dataclass(serializer) => Some(serializer.class()),
+            // (does nothing of its own under strict checking)
+            CombinedSerializer::PolymorphismTrampoline(trampoline) => trampoline.serializer.strict_class_gate(),
+            CombinedSerializer::Prebuilt(prebuilt) => prebuilt.inner_serializer().strict_class_gate(),
+            _ => None,
+        }
+    }
+
     /// Main recursive way to call serializers, supports possible recursive type inference by
     /// switching to type inference mode eagerly.
     pub fn to_python<'py>(
@@ -304,6 +318,48 @@ impl CombinedSerializer {
         state: &mut SerializationState<'py>,
     ) -> PyResult<Cow<'a, str>> {
         TypeSerializer::json_key(self, key, state)
+    }
+
+    /// `self.json_key(key)` as a Python `str`, for building JSON-mode Python dicts.
+    pub fn json_key_py<'py>(
+        &self,
+        key: &Bound<'py, PyAny>,
+        state: &mut SerializationState<'py>,
+    ) -> PyResult<Bound<'py, PyString>> {
+        if let Some(py_str) = self.json_key_passthrough(key, state.extra.serialize_as_any) {
+            return Ok(py_str);
+        }
+        Ok(PyString::new(key.py(), &self.json_key(key, state)?))
+    }
+
+    /// `self.json_key_no_infer(key)` as a Python `str`, for building JSON-mode Python dicts.
+    pub fn json_key_py_no_infer<'py>(
+        &self,
+        key: &Bound<'py, PyAny>,
+        state: &mut SerializationState<'py>,
+    ) -> PyResult<Bound<'py, PyString>> {
+        if let Some(py_str) = self.json_key_passthrough(key, false) {
+            return Ok(py_str);
+        }
+        Ok(PyString::new(key.py(), &self.json_key_no_infer(key, state)?))
+    }
+
+    /// An exact `str` key which `json_key` would decode to a `Cow<str>` only for the caller to build an
+    /// equal new `str` from it again: hand the key itself back instead (by far the most common kind of
+    /// key of JSON-mode dicts). Only for the key serializers whose `json_key` is the identity on such
+    /// strings - `str` and `any` (type inference), which is also what everything uses under
+    /// `serialize_as_any` - and only if the string is valid UTF-8 (no lone surrogates), otherwise the
+    /// lossy / raising paths of those implementations apply.
+    #[inline]
+    fn json_key_passthrough<'py>(&self, key: &Bound<'py, PyAny>, infer: bool) -> Option<Bound<'py, PyString>> {
+        if (infer || matches!(self, CombinedSerializer::Str(_) | CombinedSerializer::Any(_)))
+            && let Ok(py_str) = key.cast_exact::<PyString>()
+            && py_str.to_str().is_ok()
+        {
+            Some(py_str.clone())
+        } else {
+            None
+        }
     }
 
     pub fn serde_serialize<'py, S: serde::ser::Serializer>(
@@ -739,7 +795,7 @@ impl SerializeMap for Bound<'_, PyDict> {
         state: &mut SerializationState<'py>,
     ) -> Result<(), Self::Error> {
         if matches!(state.extra.mode, SerMode::Json) {
-            let key = key_serializer.json_key_no_infer(key, state)?;
+            let key = key_serializer.json_key_py_no_infer(key, state)?;
             let py_value = value_serializer.to_python_no_infer(value, state)?;
             self.set_item(key, py_value)?;
         } else {
@@ -758,7 +814,8 @@ impl SerializeMap for Bound<'_, PyDict> {
         state: &mut SerializationState<'py>,
     ) -> Result<(), Self::Error> {
         let py_value = value_serializer.to_python_no_infer(value, state)?;
-        self.set_item(key, py_value)?;
+        // (the key's str object as is: borrowed, not another counted reference to it)
+        self.set_item(key.as_py_str().bind(self.py()), py_value)?;
         Ok(())
     }
 

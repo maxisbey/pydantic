@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyString};
 
 use smallvec::SmallVec;
 
@@ -16,7 +16,7 @@ use crate::serializers::extra::{IncludeExclude, SerCheck};
 use crate::serializers::shared::{DoSerialize, SerializeMap, serialize_to_json, serialize_to_python};
 use crate::serializers::type_serializers::any::AnySerializer;
 use crate::serializers::type_serializers::function::{FunctionPlainSerializer, FunctionWrapSerializer};
-use crate::tools::BuildHashMap;
+use crate::tools::{BuildHashMap, build_map_with_capacity};
 
 use super::computed_fields::ComputedFields;
 use super::extra::Extra;
@@ -30,6 +30,9 @@ pub(super) struct SerField {
     pub alias: Option<PyBackedStr>,
     // None serializer means exclude
     pub serializer: Option<Arc<CombinedSerializer>>,
+    /// `serializer` with a `default` wrapper (which only matters for finding out the default) peeled off, for
+    /// producing the value without going through it
+    pub value_serializer: Option<Arc<CombinedSerializer>>,
     pub required: bool,
     pub serialize_by_alias: Option<bool>,
     pub serialization_exclude_if: Option<Py<PyAny>>,
@@ -46,10 +49,15 @@ impl SerField {
         serialize_by_alias: Option<bool>,
         serialization_exclude_if: Option<Py<PyAny>>,
     ) -> Self {
+        let value_serializer = serializer.as_ref().map(|serializer| match serializer.as_ref() {
+            CombinedSerializer::WithDefault(with_default) => with_default.inner().clone(),
+            _ => serializer.clone(),
+        });
         Self {
             key,
             alias,
             serializer,
+            value_serializer,
             required,
             serialize_by_alias,
             serialization_exclude_if,
@@ -105,7 +113,10 @@ pub(super) enum FieldsMode {
 /// General purpose serializer for fields - used by dataclasses, models and typed_dicts
 #[derive(Debug)]
 pub struct GeneralFieldsSerializer {
-    fields: BuildHashMap<PyBackedStr, SerField>,
+    /// the fields in schema order, which is normally also the order they come in when serializing
+    fields: Vec<SerField>,
+    /// field name -> index into `fields`, for keys that don't turn up in that order
+    by_name: BuildHashMap<PyBackedStr, usize>,
     computed_fields: Option<ComputedFields>,
     mode: FieldsMode,
     extra_serializer: Option<Arc<CombinedSerializer>>,
@@ -115,20 +126,78 @@ pub struct GeneralFieldsSerializer {
 }
 
 impl GeneralFieldsSerializer {
+    /// `fields` are given in schema order; should a name repeat, the last definition wins.
     pub(super) fn new(
-        fields: BuildHashMap<PyBackedStr, SerField>,
+        fields: Vec<SerField>,
         mode: FieldsMode,
         extra_serializer: Option<Arc<CombinedSerializer>>,
         computed_fields: Option<ComputedFields>,
     ) -> Self {
-        let required_fields = fields.values().filter(|f| f.required).count();
+        let mut unique_fields: Vec<SerField> = Vec::with_capacity(fields.len());
+        let mut by_name: BuildHashMap<PyBackedStr, usize> = build_map_with_capacity(fields.len());
+        for field in fields {
+            match by_name.get(&*field.key) {
+                Some(&index) => unique_fields[index] = field,
+                None => {
+                    by_name.insert(field.key.clone(), unique_fields.len());
+                    unique_fields.push(field);
+                }
+            }
+        }
+        let required_fields = unique_fields.iter().filter(|f| f.required).count();
         Self {
-            fields,
+            fields: unique_fields,
+            by_name,
             mode,
             extra_serializer,
             filter: SchemaFilter::default(),
             computed_fields,
             required_fields,
+        }
+    }
+
+    /// Whether the value this takes is an `(attrs, extra)` pair (or else just the dict of attributes)
+    pub(super) fn takes_model_extra(&self) -> bool {
+        self.mode == FieldsMode::ModelExtra
+    }
+
+    /// Find the field for a key of the value being serialized.
+    ///
+    /// Keys nearly always come in schema order and are the very same (interned) `str` objects as the
+    /// schema's field names, so first try the field following the previous match by identity, and only
+    /// otherwise fall back to extracting the string and looking it up by name.
+    ///
+    /// Returns the field (if the key names one) and the key as a Python string.
+    #[inline]
+    fn find_field<'py>(
+        &self,
+        key: &Bound<'py, PyAny>,
+        next_index: &mut usize,
+    ) -> PyResult<(Option<&SerField>, Bound<'py, PyString>)> {
+        if let Some(field) = self.fields.get(*next_index)
+            && field.key.as_py_str().as_ptr() == key.as_ptr()
+        {
+            *next_index += 1;
+            // SAFETY: the key is the field name object itself, which is known to be a `str`
+            let key_str = unsafe { key.cast_unchecked::<PyString>() }.clone();
+            return Ok((Some(field), key_str));
+        }
+        self.find_field_by_name(key, next_index)
+    }
+
+    #[inline(never)]
+    fn find_field_by_name<'py>(
+        &self,
+        key: &Bound<'py, PyAny>,
+        next_index: &mut usize,
+    ) -> PyResult<(Option<&SerField>, Bound<'py, PyString>)> {
+        let key_str = key.cast::<PyString>()?;
+        match self.by_name.get(key_str.to_str()?) {
+            Some(&index) => {
+                *next_index = index + 1;
+                Ok((Some(&self.fields[index]), key_str.clone()))
+            }
+            None => Ok((None, key_str.clone())),
         }
     }
 
@@ -155,9 +224,10 @@ impl GeneralFieldsSerializer {
             return do_serialize.serialize_fallback(self.get_name(), value, state);
         };
 
+        let mut items = DictItems::new();
         self.serialize_iterators(
             &get_model(state)?,
-            dict_items(&main_dict),
+            dict_items(&main_dict, &mut items),
             extra_dict.into_iter().flatten().map(Ok),
             state,
             do_serialize,
@@ -187,17 +257,17 @@ impl GeneralFieldsSerializer {
             .filter(|_| !state.extra.serialize_as_any)
             .unwrap_or_else(|| AnySerializer::get());
 
+        let mut next_index = 0;
         for result in main_iter {
             let (key, value) = result?;
-            let key_str: PyBackedStr = key.extract()?;
+            let (op_field, key_str) = self.find_field(&key, &mut next_index)?;
 
-            let state = &mut state.scoped_set_field_name(Some(key_str.as_py_str().bind(py).clone()));
-
-            if let Some(field) = self.fields.get(&*key_str) {
+            if let Some(field) = op_field {
                 if field.required {
                     used_req_fields += 1;
                 }
 
+                // (nothing in there looks at the current field name, which is thus only set once it serializes)
                 let Some((serializer, next_include_exclude)) =
                     self.prepare_value(&key, &value, field, state, missing_sentinel)?
                 else {
@@ -205,12 +275,15 @@ impl GeneralFieldsSerializer {
                     continue;
                 };
 
+                let state = &mut state.scoped_set_field_name(Some(key_str));
                 let state = &mut state.scoped_include_exclude(next_include_exclude);
                 map.serialize_entry_string_key(field.get_key(&state.extra), &value, serializer, state)?;
             } else if self.mode == FieldsMode::TypedDictAllow {
+                let state = &mut state.scoped_set_field_name(Some(key_str));
+                let key_str = backed_str(&key)?;
                 self.serialize_extra(&key_str, &value, state, missing_sentinel, extras_serializer, &mut map)?;
             } else if state.check == SerCheck::Strict {
-                return Err(unexpected_field(&key_str, model).into());
+                return Err(unexpected_field(&backed_str(&key)?, model).into());
             }
         }
 
@@ -248,7 +321,8 @@ impl GeneralFieldsSerializer {
         missing_sentinel: &Bound<'py, PyAny>,
     ) -> PyResult<Option<(&'s Arc<CombinedSerializer>, IncludeExclude<'py>)>> {
         // if field excluded at schema level, this is the cheapest exclusion
-        let Some(serializer) = field.serializer.as_ref() else {
+        let (Some(serializer), Some(value_serializer)) = (field.serializer.as_ref(), field.value_serializer.as_ref())
+        else {
             return Ok(None);
         };
 
@@ -280,7 +354,8 @@ impl GeneralFieldsSerializer {
             ) {
             AnySerializer::get()
         } else {
-            serializer
+            // (what `serializer` would delegate to right away, `serialize_as_any` not being set)
+            value_serializer
         };
 
         Ok(Some((serializer, next_include_exclude)))
@@ -368,13 +443,24 @@ impl TypeSerializer for GeneralFieldsSerializer {
     }
 }
 
-fn dict_items<'py>(
-    main_dict: &'_ Bound<'py, PyDict>,
-) -> impl Iterator<Item = PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> {
-    // Collect items before iterating to prevent panic on dict mutation.
-    // Use a SmallVec to avoid heap allocation for models with a reasonable number of fields.
-    let main_items: SmallVec<[_; 16]> = main_dict.iter().collect();
-    main_items.into_iter().map(Ok)
+/// (for keys `find_field` has already vetted as strings)
+fn backed_str(key: &Bound<'_, PyAny>) -> PyResult<PyBackedStr> {
+    PyBackedStr::try_from(key.cast::<PyString>()?.clone())
+}
+
+/// Room for the items of a dict being serialized as fields, see `dict_items`: a SmallVec avoids a heap allocation
+/// for models with a reasonable number of fields - and it stays where the caller put it (only a small draining
+/// iterator gets handed around, not the whole buffer).
+pub(super) type DictItems<'py> = SmallVec<[(Bound<'py, PyAny>, Bound<'py, PyAny>); 16]>;
+
+/// The items of `main_dict`, collected into `buffer` up front to prevent a panic on dict mutation while iterating.
+pub(super) fn dict_items<'a, 'py>(
+    main_dict: &Bound<'py, PyDict>,
+    buffer: &'a mut DictItems<'py>,
+) -> impl Iterator<Item = PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> + use<'a, 'py> {
+    buffer.clear();
+    buffer.extend(main_dict.iter());
+    buffer.drain(..).map(Ok)
 }
 
 fn get_model<'py>(state: &mut SerializationState<'py>) -> PyResult<Bound<'py, PyAny>> {

@@ -90,9 +90,14 @@ impl SerializationState<'_> {
         def_ref_id: usize,
     ) -> PyResult<RecursionGuard<'_, Self>> {
         RecursionGuard::new(self, value.as_ptr() as usize, def_ref_id).map_err(|e| match e {
-            RecursionError::Depth => PyValueError::new_err("Circular reference detected (depth exceeded)"),
+            RecursionError::Depth => Self::depth_error(),
             RecursionError::Cyclic => PyValueError::new_err("Circular reference detected (id repeated)"),
         })
+    }
+
+    /// The error `recursion_guard` reports when the depth limit is exceeded
+    pub fn depth_error() -> PyErr {
+        PyValueError::new_err("Circular reference detected (depth exceeded)")
     }
 
     pub fn warn_fallback_py(&mut self, field_type: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {

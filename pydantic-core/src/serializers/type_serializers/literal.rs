@@ -24,6 +24,9 @@ pub struct LiteralSerializer {
     expected_str: Box<BuildHashSet<String>>,
     expected_py: Option<Py<PyList>>,
     name: String,
+    /// the exact `str` objects among the expected values (whose strings are all in `expected_str`): the value
+    /// mostly *is* one of these, which is quicker to see than to look its string up
+    expected_str_objects: Box<[Py<PyString>]>,
 }
 
 impl BuildSerializer for LiteralSerializer {
@@ -41,6 +44,7 @@ impl BuildSerializer for LiteralSerializer {
         }
         let mut expected_int = BuildHashSet::default();
         let mut expected_str = BuildHashSet::default();
+        let mut expected_str_objects = Vec::new();
         let py = expected.py();
         // only created if needed (bools and non int/str values)
         let mut expected_py: Option<Bound<'_, PyList>> = None;
@@ -53,6 +57,9 @@ impl BuildSerializer for LiteralSerializer {
                 expected_int.insert(int);
             } else if let Ok(py_str) = item.cast::<PyString>() {
                 expected_str.insert(py_str.to_str()?.to_string());
+                if let Ok(exact_str) = item.cast_exact::<PyString>() {
+                    expected_str_objects.push(exact_str.clone().unbind());
+                }
             } else {
                 expected_py.get_or_insert_with(|| PyList::empty(py)).append(item)?;
             }
@@ -68,6 +75,7 @@ impl BuildSerializer for LiteralSerializer {
                     &repr_args.iter().map(String::as_str).collect::<Vec<_>>(),
                     ",",
                 ),
+                expected_str_objects: expected_str_objects.into_boxed_slice(),
             }
             .into(),
         ))
@@ -95,9 +103,15 @@ enum OutputValue<'py> {
 impl LiteralSerializer {
     fn check<'py>(&self, value: &Bound<'py, PyAny>, state: &SerializationState<'py>) -> PyResult<OutputValue<'py>> {
         if state.check.enabled() {
+            // (what the checks below come to for one of the expected `str` objects themselves)
+            if self.expected_str_objects.iter().any(|s| s.as_ptr() == value.as_ptr()) {
+                // SAFETY: the value is that exact `str` object
+                let exact_str = unsafe { value.cast_unchecked::<PyString>() }.clone();
+                return Ok(OutputValue::OkStr(exact_str));
+            }
             if !self.expected_int.is_empty()
                 && !value.is_instance_of::<PyBool>()
-                && let Ok(int) = value.extract()
+                && let Some(int) = extract_int(value)
                 && self.expected_int.contains(&int)
             {
                 return Ok(OutputValue::OkInt(int));
@@ -107,7 +121,12 @@ impl LiteralSerializer {
             {
                 let s = py_str.to_str()?;
                 if self.expected_str.contains(s) {
-                    return Ok(OutputValue::OkStr(PyString::new(value.py(), s)));
+                    // the value as an exact `str` - which it mostly is already
+                    let exact_str = match py_str.is_exact_instance_of::<PyString>() {
+                        true => py_str.clone(),
+                        false => PyString::new(value.py(), s),
+                    };
+                    return Ok(OutputValue::OkStr(exact_str));
                 }
             }
 

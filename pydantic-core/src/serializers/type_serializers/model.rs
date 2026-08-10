@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use pyo3::exceptions::PyAttributeError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
@@ -17,14 +18,15 @@ use crate::build_tools::{ExtraBehavior, py_schema_error_type};
 use crate::common::missing_sentinel::get_missing_sentinel_object;
 use crate::definitions::DefinitionsBuilder;
 use crate::serializers::SerializationState;
+use crate::serializers::fields::{DictItems, dict_items};
 use crate::serializers::shared::DoSerialize;
 use crate::serializers::shared::serialize_to_json;
 use crate::serializers::shared::serialize_to_python;
 use crate::serializers::type_serializers::any::AnySerializer;
 use crate::serializers::type_serializers::function::FunctionPlainSerializer;
 use crate::serializers::type_serializers::function::FunctionWrapSerializer;
+use crate::tools::SchemaDict;
 use crate::tools::root_field_py_str;
-use crate::tools::{SchemaDict, build_map_with_capacity};
 
 pub struct ModelFieldsBuilder;
 
@@ -44,7 +46,7 @@ impl BuildSerializer for ModelFieldsBuilder {
         };
 
         let fields_dict: Bound<'_, PyDict> = schema.get_as_req(intern!(py, "fields"))?;
-        let mut fields = build_map_with_capacity(fields_dict.len());
+        let mut fields = Vec::with_capacity(fields_dict.len());
 
         let extra_serializer = match (schema.get_item(intern!(py, "extras_schema"))?, &fields_mode) {
             (Some(v), FieldsMode::ModelExtra) => Some(CombinedSerializer::build(&v.extract()?, config, definitions)?),
@@ -59,10 +61,7 @@ impl BuildSerializer for ModelFieldsBuilder {
             let field_info = value.cast()?;
 
             if field_info.get_as(intern!(py, "serialization_exclude"))? == Some(true) {
-                fields.insert(
-                    key.clone_ref(py),
-                    SerField::new(key, None, None, true, serialize_by_alias, None),
-                );
+                fields.push(SerField::new(key, None, None, true, serialize_by_alias, None));
             } else {
                 let alias = field_info.get_as(intern!(py, "serialization_alias"))?;
                 let serialization_exclude_if: Option<Py<PyAny>> =
@@ -71,17 +70,14 @@ impl BuildSerializer for ModelFieldsBuilder {
                 let serializer = CombinedSerializer::build(&schema, config, definitions)
                     .map_err(|e| py_schema_error_type!("Field `{key}`:\n  {e}"))?;
 
-                fields.insert(
-                    key.clone_ref(py),
-                    SerField::new(
-                        key,
-                        alias,
-                        Some(serializer),
-                        true,
-                        serialize_by_alias,
-                        serialization_exclude_if,
-                    ),
-                );
+                fields.push(SerField::new(
+                    key,
+                    alias,
+                    Some(serializer),
+                    true,
+                    serialize_by_alias,
+                    serialization_exclude_if,
+                ));
             }
         }
 
@@ -139,6 +135,11 @@ fn has_extra(schema: &Bound<'_, PyDict>, config: Option<&Bound<'_, PyDict>>) -> 
 }
 
 impl ModelSerializer {
+    /// The model class
+    pub(crate) fn class(&self) -> &Py<PyType> {
+        &self.class
+    }
+
     fn allow_value(&self, value: &Bound<'_, PyAny>, check: SerCheck) -> PyResult<bool> {
         match check {
             SerCheck::Strict => Ok(value.get_type().is(&self.class)),
@@ -168,13 +169,60 @@ impl ModelSerializer {
             return self.serialize_root_model(value, state, do_serialize);
         }
 
-        if !self.allow_value(value, state.check)? {
+        // Outside of unions the value only has to have a `__dict__`, which is then what gets serialized:
+        // look it up once for both.
+        let py = value.py();
+        let dict = if state.check == SerCheck::None {
+            match value.getattr(intern!(py, "__dict__")) {
+                Ok(dict) => dict,
+                Err(err) if err.is_instance_of::<PyAttributeError>(py) => {
+                    return do_serialize.serialize_fallback(self.get_name(), value, state);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        } else if self.allow_value(value, state.check)? {
+            value.getattr(intern!(py, "__dict__"))?
+        } else {
             return do_serialize.serialize_fallback(self.get_name(), value, state);
-        }
-
-        let inner_value = self.get_inner_value(value, &state.extra)?;
+        };
+        let attrs = self.get_attrs(value, dict.cast_into::<PyDict>().map_err(PyErr::from)?, &state.extra)?;
+        let model_extra = match self.has_extra {
+            true => Some(value.getattr(intern!(py, "__pydantic_extra__"))?),
+            false => None,
+        };
 
         let state = &mut state.scoped_set(|s| &mut s.model, Some(value.clone()));
+
+        // The fields serializer would just take the `(attrs, extra)` tuple / the dict built below apart again,
+        // so as long as it would accept it, hand it the parts directly.
+        if let CombinedSerializer::Fields(fields_serializer) = self.serializer.as_ref()
+            && fields_serializer.takes_model_extra() == self.has_extra
+        {
+            let extra_dict = match &model_extra {
+                Some(model_extra) => match model_extra.cast::<PyDict>() {
+                    Ok(extra_dict) => Some(Some(extra_dict)),
+                    Err(_) if model_extra.is_none() => Some(None),
+                    // (left to the fields serializer's fallback)
+                    Err(_) => None,
+                },
+                None => Some(None),
+            };
+            if let Some(extra_dict) = extra_dict {
+                let mut items = DictItems::new();
+                return fields_serializer.serialize_iterators(
+                    value,
+                    dict_items(&attrs, &mut items),
+                    extra_dict.into_iter().flatten().map(Ok),
+                    state,
+                    do_serialize,
+                );
+            }
+        }
+
+        let inner_value = match model_extra {
+            Some(model_extra) => (attrs, model_extra).into_bound_py_any(py)?,
+            None => attrs.into_any(),
+        };
         do_serialize.serialize_no_infer(&self.serializer, &inner_value, state)
     }
 
@@ -213,9 +261,14 @@ impl ModelSerializer {
         do_serialize.serialize_no_infer(serializer, &root, state)
     }
 
-    fn get_inner_value<'py>(&self, model: &Bound<'py, PyAny>, extra: &Extra) -> PyResult<Bound<'py, PyAny>> {
+    /// The field values to serialize, given the model's `__dict__`
+    fn get_attrs<'py>(
+        &self,
+        model: &Bound<'py, PyAny>,
+        mut attrs: Bound<'py, PyDict>,
+        extra: &Extra,
+    ) -> PyResult<Bound<'py, PyDict>> {
         let py: Python<'_> = model.py();
-        let mut attrs = model.getattr(intern!(py, "__dict__"))?.cast_into::<PyDict>()?;
 
         // If excluding unset fields, mask any fields not in `__pydantic_fields_set__` with the
         // missing sentinel so that the fields serializer will exclude them from the output.
@@ -244,12 +297,7 @@ impl ModelSerializer {
             attrs = new_attrs.unwrap_or(attrs);
         }
 
-        if self.has_extra {
-            let model_extra = model.getattr(intern!(py, "__pydantic_extra__"))?;
-            (attrs, model_extra).into_bound_py_any(py)
-        } else {
-            Ok(attrs.into_any())
-        }
+        Ok(attrs)
     }
 }
 

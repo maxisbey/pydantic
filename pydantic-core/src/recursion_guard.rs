@@ -129,6 +129,11 @@ impl RecursionState {
         }
     }
 
+    /// Whether guarding one more level (`incr_depth`) would report the depth limit as exceeded.
+    pub fn at_depth_limit(&self) -> bool {
+        self.depth >= RECURSION_GUARD_LIMIT
+    }
+
     pub fn decr_depth(&mut self) {
         // for the same reason as incr_depth, use saturating_sub
         self.depth = self.depth.saturating_sub(1);

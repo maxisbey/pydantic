@@ -61,8 +61,14 @@ impl TypeSerializer for ListSerializer {
                 let item_serializer = self.item_serializer.as_ref();
 
                 let mut items = Vec::with_capacity(py_list.len());
+                // (the length only matters for mapping negative include / exclude indices)
+                let filtering = state.include().is_some() || state.exclude().is_some();
                 for (index, element) in py_list.iter().enumerate() {
-                    let op_next = self.filter.index_filter(index, state, value.len().ok())?;
+                    let len = match filtering {
+                        true => value.len().ok(),
+                        false => None,
+                    };
+                    let op_next = self.filter.index_filter(index, state, len)?;
                     if let Some(next_include_exclude) = op_next {
                         let state = &mut state.scoped_include_exclude(next_include_exclude);
                         items.push(item_serializer.to_python(&element, state)?);

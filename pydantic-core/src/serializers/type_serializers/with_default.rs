@@ -36,6 +36,13 @@ impl BuildSerializer for WithDefaultSerializer {
     }
 }
 
+impl WithDefaultSerializer {
+    /// The serializer of the value proper
+    pub(crate) fn inner(&self) -> &Arc<CombinedSerializer> {
+        &self.serializer
+    }
+}
+
 impl_py_gc_traverse!(WithDefaultSerializer { default, serializer });
 
 impl TypeSerializer for WithDefaultSerializer {

@@ -12,7 +12,7 @@ use crate::serializers::errors::unwrap_ser_error;
 use crate::serializers::shared::DoSerialize;
 use crate::serializers::shared::serialize_to_json;
 use crate::serializers::shared::serialize_to_python;
-use crate::tools::{SchemaDict, build_map_with_capacity};
+use crate::tools::SchemaDict;
 
 use super::{
     BuildSerializer, CombinedSerializer, ComputedFields, FieldsMode, GeneralFieldsSerializer, ObType, SerCheck,
@@ -32,7 +32,7 @@ impl BuildSerializer for DataclassArgsBuilder {
         let py = schema.py();
 
         let fields_list: Bound<'_, PyList> = schema.get_as_req(intern!(py, "fields"))?;
-        let mut fields = build_map_with_capacity(fields_list.len());
+        let mut fields = Vec::with_capacity(fields_list.len());
 
         let fields_mode = match ExtraBehavior::from_schema_or_config(py, schema, config, ExtraBehavior::Ignore)? {
             ExtraBehavior::Allow => FieldsMode::TypedDictAllow,
@@ -47,10 +47,7 @@ impl BuildSerializer for DataclassArgsBuilder {
 
             if !field_info.get_as(intern!(py, "init_only"))?.unwrap_or(false) {
                 if field_info.get_as(intern!(py, "serialization_exclude"))? == Some(true) {
-                    fields.insert(
-                        key.clone_ref(py),
-                        SerField::new(key, None, None, true, serialize_by_alias, None),
-                    );
+                    fields.push(SerField::new(key, None, None, true, serialize_by_alias, None));
                 } else {
                     let schema = field_info.get_as_req(intern!(py, "schema"))?;
                     let serializer = CombinedSerializer::build(&schema, config, definitions)
@@ -59,17 +56,14 @@ impl BuildSerializer for DataclassArgsBuilder {
                     let alias = field_info.get_as(intern!(py, "serialization_alias"))?;
                     let serialization_exclude_if: Option<Py<PyAny>> =
                         field_info.get_as(intern!(py, "serialization_exclude_if"))?;
-                    fields.insert(
-                        key.clone_ref(py),
-                        SerField::new(
-                            key,
-                            alias,
-                            Some(serializer),
-                            true,
-                            serialize_by_alias,
-                            serialization_exclude_if,
-                        ),
-                    );
+                    fields.push(SerField::new(
+                        key,
+                        alias,
+                        Some(serializer),
+                        true,
+                        serialize_by_alias,
+                        serialization_exclude_if,
+                    ));
                 }
             }
         }
@@ -121,6 +115,11 @@ impl BuildSerializer for DataclassSerializer {
 }
 
 impl DataclassSerializer {
+    /// The dataclass type
+    pub(crate) fn class(&self) -> &Py<PyType> {
+        &self.class
+    }
+
     fn allow_value(&self, value: &Bound<'_, PyAny>, state: &SerializationState<'_>) -> PyResult<bool> {
         match state.check {
             SerCheck::Strict => Ok(value.get_type().is(self.class.bind(value.py()))),

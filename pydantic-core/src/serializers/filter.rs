@@ -61,6 +61,13 @@ fn map_negative_indices<'py>(
 
 type NextFilters<'py> = Option<IncludeExclude<'py>>;
 
+impl<T> SchemaFilter<T> {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.include.is_none() && self.exclude.is_none()
+    }
+}
+
 impl SchemaFilter<usize> {
     pub fn from_schema(schema: &Bound<'_, PyDict>) -> PyResult<Self> {
         let py = schema.py();
@@ -99,6 +106,10 @@ impl SchemaFilter<usize> {
         state: &SerializationState<'py>,
         len: Option<usize>,
     ) -> PyResult<NextFilters<'py>> {
+        if self.is_empty() && state.include().is_none() && state.exclude().is_none() {
+            // what `filter` works out to when there is nothing to filter by
+            return Ok(Some(IncludeExclude::empty()));
+        }
         let include = state.include().map(|v| map_negative_indices(v, len)).transpose()?;
         let exclude = state.exclude().map(|v| map_negative_indices(v, len)).transpose()?;
         self.filter(index, index, include.as_ref(), exclude.as_ref())
@@ -131,7 +142,20 @@ impl SchemaFilter<isize> {
         }
     }
 
+    #[inline]
     pub fn key_filter<'py>(
+        &self,
+        key: &Bound<'py, PyAny>,
+        state: &SerializationState<'py>,
+    ) -> PyResult<NextFilters<'py>> {
+        if self.is_empty() && state.include().is_none() && state.exclude().is_none() {
+            // what `filter` works out to when there is nothing to filter by, minus hashing the key
+            return Ok(Some(IncludeExclude::empty()));
+        }
+        self.key_filter_hashed(key, state)
+    }
+
+    fn key_filter_hashed<'py>(
         &self,
         key: &Bound<'py, PyAny>,
         state: &SerializationState<'py>,
@@ -269,6 +293,9 @@ impl AnyFilter {
         key: &Bound<'py, PyAny>,
         state: &SerializationState<'py>,
     ) -> PyResult<NextFilters<'py>> {
+        if state.include().is_none() && state.exclude().is_none() {
+            return Ok(Some(IncludeExclude::empty()));
+        }
         // just use 0 for the int_key, it's always ignored in the implementation here
         self.filter(key, 0, state.include(), state.exclude())
     }
@@ -279,6 +306,10 @@ impl AnyFilter {
         state: &SerializationState<'py>,
         len: Option<usize>,
     ) -> PyResult<NextFilters<'py>> {
+        if state.include().is_none() && state.exclude().is_none() {
+            // what `filter` works out to when there is nothing to filter by
+            return Ok(Some(IncludeExclude::empty()));
+        }
         let include = state.include().map(|v| map_negative_indices(v, len)).transpose()?;
         let exclude = state.exclude().map(|v| map_negative_indices(v, len)).transpose()?;
         self.filter(index, index, include.as_ref(), exclude.as_ref())

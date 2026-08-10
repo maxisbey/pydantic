@@ -6,11 +6,12 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::sync::critical_section::with_critical_section;
-use pyo3::types::PyComplex;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyFrozenSet, PyIterator, PyList, PySet, PyString, PyTuple};
+use pyo3::types::{PyComplex, PyFloat};
 
 use pyo3::IntoPyObjectExt;
 use serde::ser::{Error, Serialize, SerializeSeq, Serializer};
+use smallvec::SmallVec;
 
 use crate::input::{EitherTimedelta, Int};
 use crate::serializers::SerializationState;
@@ -44,6 +45,10 @@ pub(crate) fn infer_to_python<'py>(
 // We just need them to be different from definition ref slot ids, which start at 0
 const INFER_DEF_REF_ID: usize = usize::MAX;
 
+/// The serialized items of a sequence, collected before the output container is built from them (its length isn't
+/// known up front with filtering); short sequences don't need a heap buffer for that.
+type Items = SmallVec<[Py<PyAny>; 16]>;
+
 pub(crate) fn infer_to_python_known<'py>(
     ob_type: ObType,
     value: &Bound<'py, PyAny>,
@@ -52,6 +57,45 @@ pub(crate) fn infer_to_python_known<'py>(
     let py = value.py();
 
     let is_json = matches!(state.extra.mode, SerMode::Json);
+
+    // Values that are handed back untouched can't take part in a reference cycle (they are never looked
+    // into), so they don't need to go through the recursion guard's id bookkeeping; only its depth
+    // limit is honoured so that the outcome at the maximum nesting depth stays exactly the same.
+    let passthrough = match state.extra.mode {
+        SerMode::Json => matches!(ob_type, ObType::None | ObType::Bool | ObType::Int | ObType::Str),
+        _ => !matches!(
+            ob_type,
+            ObType::Tuple
+                | ObType::List
+                | ObType::Set
+                | ObType::Frozenset
+                | ObType::Dict
+                | ObType::PydanticSerializable
+                | ObType::Dataclass
+                | ObType::Generator
+                | ObType::Complex
+                | ObType::Fraction
+                | ObType::Unknown
+        ),
+    };
+    if passthrough {
+        if is_json && state.rec_guard.at_depth_limit() {
+            return Err(SerializationState::depth_error());
+        }
+        // (in python mode hitting the guard meant returning the value as is anyway)
+        return Ok(value.clone().unbind());
+    }
+    // likewise an exact (finite, or not to be turned into None) float in JSON mode, which used to be re-created
+    if is_json && matches!(ob_type, ObType::Float) && value.is_exact_instance_of::<PyFloat>() {
+        let v = value.extract::<f64>()?;
+        if !((v.is_nan() || v.is_infinite()) && state.config.inf_nan_mode == InfNanMode::Null) {
+            if state.rec_guard.at_depth_limit() {
+                return Err(SerializationState::depth_error());
+            }
+            return Ok(value.clone().unbind());
+        }
+    }
+
     let mut guard = match state.recursion_guard(value, INFER_DEF_REF_ID) {
         Ok(v) => v,
         Err(e) => {
@@ -72,14 +116,14 @@ pub(crate) fn infer_to_python_known<'py>(
                 .cast::<$t>()?
                 .iter()
                 .map(|v| infer_to_python(&v, state))
-                .collect::<PyResult<Vec<Py<PyAny>>>>()?
+                .collect::<PyResult<Items>>()?
         }};
     }
 
     macro_rules! serialize_seq_filter {
         ($t:ty) => {{
             let py_seq = value.cast::<$t>()?;
-            let mut items = Vec::with_capacity(py_seq.len());
+            let mut items = Items::with_capacity(py_seq.len());
             let filter = AnyFilter::new();
             let len = value.len().ok();
 
@@ -148,7 +192,19 @@ pub(crate) fn infer_to_python_known<'py>(
             }
             ObType::Dict => {
                 let dict = value.cast::<PyDict>()?;
-                serialize_pairs(dict.iter().map(Ok), state, serialize_to_python(py))?
+                if unfiltered(state) {
+                    let any_ser = AnySerializer::get();
+                    transform_dict(
+                        dict,
+                        state,
+                        |key, state| Ok(any_ser.json_key_py_no_infer(key, state)?.into_any()),
+                        |value, state| infer_to_python(value, state),
+                    )?
+                    .into_any()
+                    .unbind()
+                } else {
+                    serialize_pairs(dict.iter().map(Ok), state, serialize_to_python(py))?
+                }
             }
             ObType::Datetime => {
                 let datetime = state.config.temporal_mode.datetime_to_json(value.py(), value.cast()?)?;
@@ -234,7 +290,18 @@ pub(crate) fn infer_to_python_known<'py>(
             }
             ObType::Dict => {
                 let dict = value.cast::<PyDict>()?;
-                serialize_pairs(dict.iter().map(Ok), state, serialize_to_python(py))?
+                if unfiltered(state) {
+                    transform_dict(
+                        dict,
+                        state,
+                        |key, state| Ok(infer_to_python(key, state)?.into_bound(py)),
+                        |value, state| infer_to_python(value, state),
+                    )?
+                    .into_any()
+                    .unbind()
+                } else {
+                    serialize_pairs(dict.iter().map(Ok), state, serialize_to_python(py))?
+                }
             }
             ObType::PydanticSerializable => serialize_pydantic_serializable(value, state, serialize_to_python(py))?,
             ObType::Dataclass => infer_serialize_dataclass(value, state, serialize_to_python(py))?,
@@ -682,4 +749,87 @@ fn serialize_pairs<'py, S: DoSerialize>(
         }
     }
     map_serializer.end()
+}
+
+/// Whether no include / exclude applies at this point (in which case none applies below it either)
+#[inline]
+pub(crate) fn unfiltered(state: &SerializationState<'_>) -> bool {
+    state.include().is_none() && state.exclude().is_none()
+}
+
+/// The Python dict `{key_fn(k): value_fn(v) for k, v in dict.items()}` (in that order of evaluation, entries in
+/// iteration order), for key and value functions that mostly hand back their argument itself - the typical
+/// outcome for JSON-like data.
+///
+/// Rather than inserting the entries one by one into a new dict, for an exact dict this starts from a copy of it
+/// (a single allocation, no hashing) and only swaps in the values that came out as other objects. Should a key
+/// come out as another object (from the first one on, which is looked at before copying), the rest of the dict
+/// is built up entry by entry after all - what was done so far being carried over as is - since replacing a key
+/// of the copy would move it to the end. The same goes for a key that swapping the value in doesn't find in the
+/// copy (an object whose hash changed since it was put in the dict, in breach of the protocol - the copy holds it
+/// under the old hash, setting it adds it a second time under the new one): the entry can't be patched.
+pub(crate) fn transform_dict<'py>(
+    dict: &Bound<'py, PyDict>,
+    state: &mut SerializationState<'py>,
+    mut key_fn: impl FnMut(&Bound<'py, PyAny>, &mut SerializationState<'py>) -> PyResult<Bound<'py, PyAny>>,
+    mut value_fn: impl FnMut(&Bound<'py, PyAny>, &mut SerializationState<'py>) -> PyResult<Py<PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let py = dict.py();
+    let mut iter = dict.iter();
+    let Some((first_key, first_value)) = iter.next() else {
+        return Ok(PyDict::new(py));
+    };
+    let new_first_key = key_fn(&first_key, state)?;
+    // (as `Bound`s: those that turn out to be the originals are dropped again right here)
+    let new_first_value = value_fn(&first_value, state)?.into_bound(py);
+
+    // (only an exact dict is sure to copy as its raw entries - which is what gets iterated - and quickly so)
+    let out = if new_first_key.is(&first_key) && dict.is_exact_instance_of::<PyDict>() {
+        let out = dict.copy()?;
+        let len = out.len();
+        // whether the entry could be patched in the copy: the key is the same object, and the value too or setting
+        // it did replace the value of the entry (didn't add one)
+        let patch = |key: &Bound<'py, PyAny>,
+                     new_key: &Bound<'py, PyAny>,
+                     value: &Bound<'py, PyAny>,
+                     new_value: &Bound<'py, PyAny>|
+         -> PyResult<bool> {
+            Ok(new_key.is(key)
+                && (new_value.is(value) || {
+                    out.set_item(key, new_value)?;
+                    out.len() == len
+                }))
+        };
+        let mut done: usize = 0;
+        let (mut key, mut value, mut new_key, mut new_value) = (first_key, first_value, new_first_key, new_first_value);
+        loop {
+            if !patch(&key, &new_key, &value, &new_value)? {
+                // switch to building the dict up: the entries dealt with so far, then this one
+                let built = PyDict::new(py);
+                for (done_key, done_value) in out.iter().take(done) {
+                    built.set_item(done_key, done_value)?;
+                }
+                built.set_item(new_key, new_value)?;
+                break built;
+            }
+            done += 1;
+            let Some((next_key, next_value)) = iter.next() else {
+                return Ok(out);
+            };
+            new_key = key_fn(&next_key, state)?;
+            new_value = value_fn(&next_value, state)?.into_bound(py);
+            (key, value) = (next_key, next_value);
+        }
+    } else {
+        let built = PyDict::new(py);
+        built.set_item(new_first_key, new_first_value)?;
+        built
+    };
+    // ... and the remaining ones
+    for (key, value) in iter {
+        let new_key = key_fn(&key, state)?;
+        let new_value = value_fn(&value, state)?;
+        out.set_item(new_key, new_value)?;
+    }
+    Ok(out)
 }
