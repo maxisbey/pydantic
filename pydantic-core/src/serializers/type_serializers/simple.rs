@@ -16,6 +16,7 @@ use super::{
     BuildSerializer, CombinedSerializer, IsType, ObType, SerCheck, SerMode, TypeSerializer, infer_json_key,
     infer_serialize, infer_to_python,
 };
+use crate::serializers::ob_type::NativeType;
 
 #[derive(Debug)]
 pub struct NoneSerializer;
@@ -88,7 +89,7 @@ impl TypeSerializer for NoneSerializer {
 }
 
 macro_rules! build_simple_serializer {
-    ($struct_name:ident, $expected_type:literal, $rust_type:ty, $ob_type:expr, $key_method:ident, $subtypes_allowed:expr) => {
+    ($struct_name:ident, $expected_type:literal, $rust_type:ty, $ob_type:expr, $native_type:expr, $key_method:ident, $subtypes_allowed:expr) => {
         #[derive(Debug)]
         pub struct $struct_name;
 
@@ -121,6 +122,10 @@ macro_rules! build_simple_serializer {
                 state: &mut SerializationState<'py>,
             ) -> PyResult<Py<PyAny>> {
                 let py = value.py();
+                // (what the `Exact` arm below comes to for a direct instance, seen by its type pointer alone)
+                if state.extra.ob_type_lookup.is_native(value, $native_type) {
+                    return Ok(value.clone().unbind());
+                }
                 match state.extra.ob_type_lookup.is_type(value, $ob_type) {
                     IsType::Exact => Ok(value.clone().unbind()),
                     IsType::Subclass => match state.check {
@@ -181,7 +186,15 @@ pub(crate) fn to_str_json_key<'a>(key: &'a Bound<'_, PyAny>) -> PyResult<Cow<'a,
     Ok(Cow::Owned(key.str()?.to_string_lossy().into_owned()))
 }
 
-build_simple_serializer!(IntSerializer, "int", Int, ObType::Int, to_str_json_key, true);
+build_simple_serializer!(
+    IntSerializer,
+    "int",
+    Int,
+    ObType::Int,
+    NativeType::Int,
+    to_str_json_key,
+    true
+);
 
 pub(crate) fn bool_json_key<'a>(key: &'a Bound<'_, PyAny>) -> PyResult<Cow<'a, str>> {
     let v = if key.is_truthy().unwrap_or(false) {
@@ -192,4 +205,12 @@ pub(crate) fn bool_json_key<'a>(key: &'a Bound<'_, PyAny>) -> PyResult<Cow<'a, s
     Ok(Cow::Borrowed(v))
 }
 
-build_simple_serializer!(BoolSerializer, "bool", bool, ObType::Bool, bool_json_key, false);
+build_simple_serializer!(
+    BoolSerializer,
+    "bool",
+    bool,
+    ObType::Bool,
+    NativeType::Bool,
+    bool_json_key,
+    false
+);

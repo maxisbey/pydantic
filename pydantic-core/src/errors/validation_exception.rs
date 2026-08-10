@@ -13,8 +13,6 @@ use pyo3::types::{PyDict, PyList, PyString, PyTuple, PyType};
 use serde::ser::{Error, SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
 
-use serde_json::ser::PrettyFormatter;
-
 use crate::build_tools::py_schema_error_type;
 use crate::errors::LocItem;
 use crate::get_pydantic_version;
@@ -372,7 +370,8 @@ impl ValidationError {
         let bytes = match indent {
             Some(indent) => {
                 let indent = vec![b' '; indent];
-                let formatter = PrettyFormatter::with_indent(&indent);
+                // (the formatter type the serializers use for indenting, sharing its instantiations)
+                let formatter = crate::serializers::HumanFormatter::new(Some(&indent), false);
                 let mut ser = crate::serializers::ser::PythonSerializer::with_formatter(writer, formatter);
                 serializer.serialize(&mut ser).map_err(json_py_err)?;
                 ser.into_inner()

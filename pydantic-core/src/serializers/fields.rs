@@ -12,7 +12,7 @@ use crate::PydanticSerializationUnexpectedValue;
 use crate::common::missing_sentinel::get_missing_sentinel_object;
 use crate::serializers::SerializationState;
 use crate::serializers::errors::unwrap_ser_error;
-use crate::serializers::extra::{IncludeExclude, SerCheck};
+use crate::serializers::extra::SerCheck;
 use crate::serializers::shared::{DoSerialize, SerializeMap, serialize_to_json, serialize_to_python};
 use crate::serializers::type_serializers::any::AnySerializer;
 use crate::serializers::type_serializers::function::{FunctionPlainSerializer, FunctionWrapSerializer};
@@ -270,32 +270,59 @@ impl GeneralFieldsSerializer {
             .unwrap_or_else(|| AnySerializer::get());
 
         let mut next_index = 0;
-        for result in main_iter {
-            let (key, value) = result?;
-            let (op_field, key_str) = self.find_field(&key, &mut next_index)?;
+        {
+            // (the field name and include / exclude are set field by field in here, and back to what they were
+            // from here on)
+            let state = &mut state.scoped_fields();
+            for result in main_iter {
+                let (key, value) = result?;
+                let (op_field, key_str) = self.find_field(&key, &mut next_index)?;
 
-            if let Some(field) = op_field {
-                if field.required {
-                    used_req_fields += 1;
+                if let Some(field) = op_field {
+                    if field.required {
+                        used_req_fields += 1;
+                    }
+                    // if field excluded at schema level, this is the cheapest exclusion
+                    let (Some(serializer), Some(value_serializer)) =
+                        (field.serializer.as_ref(), field.value_serializer.as_ref())
+                    else {
+                        continue;
+                    };
+                    // filtering on the keys (by the include / exclude the fields got, not the previous field's)
+                    let Some(next_include_exclude) = self.filter.key_filter_in(&key, state.fields_include_exclude())?
+                    else {
+                        continue;
+                    };
+                    // filtering on the value (nothing in there looks at the current field name, which is thus
+                    // only set once it serializes)
+                    if (state.extra.exclude_none && value.is_none()) || value.is(missing_sentinel) {
+                        continue;
+                    }
+                    let serializer = if field.serialization_exclude_if.is_none()
+                        && !state.extra.exclude_defaults
+                        && !state.extra.serialize_as_any
+                    {
+                        // (by far the most common case of what follows)
+                        value_serializer
+                    } else if let Some(serializer) =
+                        self.prepare_value_slow(&value, field, serializer, value_serializer, state)?
+                    {
+                        serializer
+                    } else {
+                        continue;
+                    };
+
+                    state.enter_field(key_str, next_include_exclude);
+                    map.serialize_entry_string_key(field.get_key(&state.extra), &value, serializer, state)?;
+                } else if self.mode == FieldsMode::TypedDictAllow {
+                    // (an extra item in between: filtered like the fields as a whole, under its own name)
+                    let fields_include_exclude = state.fields_include_exclude().clone();
+                    state.enter_field(key_str, fields_include_exclude);
+                    let key_str = backed_str(&key)?;
+                    self.serialize_extra(&key_str, &value, state, missing_sentinel, extras_serializer, &mut map)?;
+                } else if state.check == SerCheck::Strict {
+                    return Err(unexpected_field(&backed_str(&key)?, model).into());
                 }
-
-                // (nothing in there looks at the current field name, which is thus only set once it serializes)
-                let Some((serializer, next_include_exclude)) =
-                    self.prepare_value(&key, &value, field, state, missing_sentinel)?
-                else {
-                    // field was excluded
-                    continue;
-                };
-
-                let state = &mut state.scoped_set_field_name(Some(key_str));
-                let state = &mut state.scoped_include_exclude(next_include_exclude);
-                map.serialize_entry_string_key(field.get_key(&state.extra), &value, serializer, state)?;
-            } else if self.mode == FieldsMode::TypedDictAllow {
-                let state = &mut state.scoped_set_field_name(Some(key_str));
-                let key_str = backed_str(&key)?;
-                self.serialize_extra(&key_str, &value, state, missing_sentinel, extras_serializer, &mut map)?;
-            } else if state.check == SerCheck::Strict {
-                return Err(unexpected_field(&backed_str(&key)?, model).into());
             }
         }
 
@@ -322,29 +349,19 @@ impl GeneralFieldsSerializer {
         map.end()
     }
 
-    /// Gets the serializer to use for a field, applying `serialize_as_any` logic and applying any
-    /// field-level exclusions
-    fn prepare_value<'s, 'py>(
+    /// The rest of choosing the serializer to use for a field once the common exclusions (schema level, key
+    /// filter, `exclude_none`, unset) are through: the `exclude_if` and `exclude_defaults` exclusions (`None` if
+    /// excluded) and the `serialize_as_any` logic.
+    #[inline(never)]
+    fn prepare_value_slow<'s, 'py>(
         &self,
-        key: &Bound<'py, PyAny>,
         value: &Bound<'py, PyAny>,
         field: &'s SerField,
+        serializer: &'s Arc<CombinedSerializer>,
+        value_serializer: &'s Arc<CombinedSerializer>,
         state: &SerializationState<'py>,
-        missing_sentinel: &Bound<'py, PyAny>,
-    ) -> PyResult<Option<(&'s Arc<CombinedSerializer>, IncludeExclude<'py>)>> {
-        // if field excluded at schema level, this is the cheapest exclusion
-        let (Some(serializer), Some(value_serializer)) = (field.serializer.as_ref(), field.value_serializer.as_ref())
-        else {
-            return Ok(None);
-        };
-
-        // filtering on the keys
-        let Some(next_include_exclude) = self.filter.key_filter(key, state)? else {
-            return Ok(None);
-        };
-
-        // filtering on the value
-        if exclude_field_by_value(value, state, missing_sentinel, field.serialization_exclude_if.as_ref())?
+    ) -> PyResult<Option<&'s Arc<CombinedSerializer>>> {
+        if serialization_exclude_if(field.serialization_exclude_if.as_ref(), value)?
             || exclude_default(value, &state.extra, serializer)?
         {
             return Ok(None);
@@ -370,7 +387,7 @@ impl GeneralFieldsSerializer {
             value_serializer
         };
 
-        Ok(Some((serializer, next_include_exclude)))
+        Ok(Some(serializer))
     }
 
     fn serialize_extra<'py, Map: SerializeMap>(
@@ -428,10 +445,11 @@ impl_py_gc_traverse!(GeneralFieldsSerializer {
 });
 
 impl TypeSerializer for GeneralFieldsSerializer {
+    // (kept out of the `CombinedSerializer` dispatch, which stays a thin switch that way)
+    #[inline(never)]
     fn to_python<'py>(&self, value: &Bound<'py, PyAny>, state: &mut SerializationState<'py>) -> PyResult<Py<PyAny>> {
         self.serialize(value, state, serialize_to_python(value.py()))
     }
-
     fn json_key<'a, 'py>(
         &self,
         key: &'a Bound<'py, PyAny>,
@@ -439,7 +457,6 @@ impl TypeSerializer for GeneralFieldsSerializer {
     ) -> PyResult<Cow<'a, str>> {
         self.invalid_as_json_key(key, state, "fields")
     }
-
     fn serde_serialize<'py, S: serde::ser::Serializer>(
         &self,
         value: &Bound<'py, PyAny>,
@@ -488,7 +505,20 @@ pub(super) fn dict_items<'a, 'py>(
     buffer: &'a mut DictItems<'py>,
 ) -> impl Iterator<Item = PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)>> + use<'a, 'py> {
     buffer.clear();
+    #[cfg(Py_GIL_DISABLED)]
     buffer.extend(main_dict.iter());
+    #[cfg(not(Py_GIL_DISABLED))]
+    // SAFETY: the GIL is held and nothing that could release it (or touch the dict) runs while collecting; the
+    // borrowed entries are turned into owned ones right away
+    unsafe {
+        let py = main_dict.py();
+        let mut pos: pyo3::ffi::Py_ssize_t = 0;
+        let mut key: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+        let mut value: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+        while pyo3::ffi::PyDict_Next(main_dict.as_ptr(), &raw mut pos, &raw mut key, &raw mut value) != 0 {
+            buffer.push((Bound::from_borrowed_ptr(py, key), Bound::from_borrowed_ptr(py, value)));
+        }
+    }
     buffer.drain(..).map(Ok)
 }
 

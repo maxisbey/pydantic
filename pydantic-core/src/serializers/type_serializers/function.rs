@@ -211,6 +211,8 @@ fn on_error(py: Python, err: PyErr, function_name: &str, state: &mut Serializati
 macro_rules! function_type_serializer {
     ($name:ident) => {
         impl TypeSerializer for $name {
+            // (kept out of the `CombinedSerializer` dispatch, which stays a thin switch that way)
+            #[inline(never)]
             fn to_python<'py>(
                 &self,
                 value: &Bound<'py, PyAny>,
@@ -229,7 +231,6 @@ macro_rules! function_type_serializer {
                 let state = &mut state.scoped_include_exclude(IncludeExclude::empty());
                 ret_serializer.to_python(v.bind(py), state)
             }
-
             fn json_key<'a, 'py>(
                 &self,
                 key: &'a Bound<'py, PyAny>,
@@ -250,7 +251,6 @@ macro_rules! function_type_serializer {
                     .json_key(v.bind(py), state)
                     .map(|cow| Cow::Owned(cow.into_owned()))
             }
-
             fn serde_serialize<'py, S: serde::ser::Serializer>(
                 &self,
                 value: &Bound<'py, PyAny>,

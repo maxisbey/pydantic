@@ -32,9 +32,12 @@ impl<S: ContainsRecursionState> RecursionGuard<'_, S> {
     pub fn new(state: &'_ mut S, obj_id: usize, node_id: usize) -> Result<RecursionGuard<'_, S>, RecursionError> {
         state.access_recursion_state(|state| {
             if !state.insert(obj_id, node_id) {
+                state.failed = true;
                 return Err(RecursionError::Cyclic);
             }
             if state.incr_depth() {
+                // (note that the id stays registered)
+                state.failed = true;
                 return Err(RecursionError::Depth);
             }
             Ok(())
@@ -69,6 +72,8 @@ pub struct RecursionState {
     // depth could be a hashmap {validator_id => depth} but for simplicity and performance it's easier to just
     // use one number for all validators
     depth: u8,
+    /// Whether guarding some value has failed (as recursive or too deep) since this state began, see `ever_failed`.
+    failed: bool,
 }
 
 // with debug_assertions enabled, function stacks are a bit bigger so need to be a bit more restricted
@@ -132,6 +137,14 @@ impl RecursionState {
     /// Whether guarding one more level (`incr_depth`) would report the depth limit as exceeded.
     pub fn at_depth_limit(&self) -> bool {
         self.depth >= RECURSION_GUARD_LIMIT
+    }
+
+    /// Whether creating a `RecursionGuard` on this state has failed at some point. Until then (i.e. normally),
+    /// guarding a value that can't be part of a reference cycle - one that isn't looked into - below the depth limit
+    /// is known to succeed and to leave nothing behind, and may as well be skipped; not any more afterwards, since
+    /// the id of a value found too deep stays registered, making that value count as recursive from then on.
+    pub fn ever_failed(&self) -> bool {
+        self.failed
     }
 
     pub fn decr_depth(&mut self) {

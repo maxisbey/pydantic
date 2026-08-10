@@ -76,6 +76,8 @@ impl BuildSerializer for DefinitionRefSerializer {
 impl_py_gc_traverse!(DefinitionRefSerializer {});
 
 impl TypeSerializer for DefinitionRefSerializer {
+    // (kept out of the `CombinedSerializer` dispatch, which stays a thin switch that way)
+    #[inline(never)]
     fn to_python<'py>(&self, value: &Bound<'py, PyAny>, state: &mut SerializationState<'py>) -> PyResult<Py<PyAny>> {
         self.definition.read(|comb_serializer| {
             let comb_serializer = comb_serializer.unwrap();
@@ -83,7 +85,6 @@ impl TypeSerializer for DefinitionRefSerializer {
             comb_serializer.to_python_no_infer(value, guard.state())
         })
     }
-
     fn json_key<'a, 'py>(
         &self,
         key: &'a Bound<'py, PyAny>,
@@ -91,7 +92,6 @@ impl TypeSerializer for DefinitionRefSerializer {
     ) -> PyResult<Cow<'a, str>> {
         self.definition.read(|s| s.unwrap().json_key_no_infer(key, state))
     }
-
     fn serde_serialize<'py, S: serde::ser::Serializer>(
         &self,
         value: &Bound<'py, PyAny>,

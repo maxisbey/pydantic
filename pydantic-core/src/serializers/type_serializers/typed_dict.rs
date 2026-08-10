@@ -93,11 +93,12 @@ impl BuildSerializer for TypedDictSerializer {
 }
 
 impl TypeSerializer for TypedDictSerializer {
+    // (kept out of the `CombinedSerializer` dispatch, which stays a thin switch that way)
+    #[inline(never)]
     fn to_python<'py>(&self, value: &Bound<'py, PyAny>, state: &mut SerializationState<'py>) -> PyResult<Py<PyAny>> {
         self.serializer
             .to_python(value, &mut state.scoped_set(|s| &mut s.model, Some(value.clone())))
     }
-
     fn json_key<'a, 'py>(
         &self,
         key: &'a Bound<'py, PyAny>,
@@ -105,7 +106,6 @@ impl TypeSerializer for TypedDictSerializer {
     ) -> PyResult<Cow<'a, str>> {
         self.invalid_as_json_key(key, state, "typed-dict")
     }
-
     fn serde_serialize<'py, S: serde::ser::Serializer>(
         &self,
         value: &Bound<'py, PyAny>,

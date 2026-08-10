@@ -75,6 +75,8 @@ impl_py_gc_traverse!(DictSerializer {
 });
 
 impl TypeSerializer for DictSerializer {
+    // (kept out of the `CombinedSerializer` dispatch, which stays a thin switch that way)
+    #[inline(never)]
     fn to_python<'py>(&self, value: &Bound<'py, PyAny>, state: &mut SerializationState<'py>) -> PyResult<Py<PyAny>> {
         let py = value.py();
         match value.cast::<PyDict>() {
@@ -125,7 +127,6 @@ impl TypeSerializer for DictSerializer {
             }
         }
     }
-
     fn json_key<'a, 'py>(
         &self,
         key: &'a Bound<'py, PyAny>,
@@ -133,7 +134,6 @@ impl TypeSerializer for DictSerializer {
     ) -> PyResult<Cow<'a, str>> {
         self.invalid_as_json_key(key, state, Self::EXPECTED_TYPE)
     }
-
     fn serde_serialize<'py, S: serde::ser::Serializer>(
         &self,
         value: &Bound<'py, PyAny>,

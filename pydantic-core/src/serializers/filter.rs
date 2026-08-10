@@ -148,20 +148,35 @@ impl SchemaFilter<isize> {
         key: &Bound<'py, PyAny>,
         state: &SerializationState<'py>,
     ) -> PyResult<NextFilters<'py>> {
-        if self.is_empty() && state.include().is_none() && state.exclude().is_none() {
+        self.key_filter_in(key, &state.include_exclude)
+    }
+
+    /// `key_filter` given the include / exclude that apply rather than the state holding them.
+    #[inline]
+    pub fn key_filter_in<'py>(
+        &self,
+        key: &Bound<'py, PyAny>,
+        include_exclude: &IncludeExclude<'py>,
+    ) -> PyResult<NextFilters<'py>> {
+        if self.is_empty() && include_exclude.include.is_none() && include_exclude.exclude.is_none() {
             // what `filter` works out to when there is nothing to filter by, minus hashing the key
             return Ok(Some(IncludeExclude::empty()));
         }
-        self.key_filter_hashed(key, state)
+        self.key_filter_hashed(key, include_exclude)
     }
 
     fn key_filter_hashed<'py>(
         &self,
         key: &Bound<'py, PyAny>,
-        state: &SerializationState<'py>,
+        include_exclude: &IncludeExclude<'py>,
     ) -> PyResult<NextFilters<'py>> {
         let hash = key.hash()?;
-        self.filter(key, hash, state.include(), state.exclude())
+        self.filter(
+            key,
+            hash,
+            include_exclude.include.as_ref(),
+            include_exclude.exclude.as_ref(),
+        )
     }
 }
 

@@ -76,8 +76,10 @@ pub fn generic_setattr(obj: &Bound<'_, PyAny>, name: &Bound<'_, PyString>, value
 #[cfg(all(Py_3_11, not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
 mod implementation {
     use std::ffi::{c_int, c_void};
-    use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, Ordering};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, Ordering};
 
+    use pyo3::prelude::*;
     use pyo3::{Python, intern};
 
     use super::{Bound, InstanceAttribute, Py, PyAny, PyErr, PyResult, PyType, ffi};
@@ -102,11 +104,25 @@ mod implementation {
     /// The descriptors of the four attributes (indexed by `InstanceAttribute`) for some class.
     type Descriptors = [*mut ffi::PyObject; 4];
 
-    /// What `resolve()` establishes for a class: the access, the descriptors, and whether setting `__dict__` to a
-    /// dict through its descriptor amounts to swapping the instance's dict pointer (see `plain_dict_setter()`).
-    type Resolved = (Access, Descriptors, bool);
+    /// What `resolve()` establishes about the `__dict__` descriptor of a class (see the two functions).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct DictDescriptor {
+        /// `plain_dict_setter()`: setting `__dict__` to a dict through it amounts to swapping the instance's dict
+        /// pointer
+        plain_setter: bool,
+        /// `generic_dict()`: calling it for an instance amounts to `PyObject_GenericGetDict()`
+        generic_getter: bool,
+    }
 
-    const GENERIC: Resolved = (Access::Generic, [std::ptr::null_mut(); 4], false);
+    const NO_DICT_SHORTCUTS: DictDescriptor = DictDescriptor {
+        plain_setter: false,
+        generic_getter: false,
+    };
+
+    /// What `resolve()` establishes for a class: the access, the descriptors, and the `__dict__` descriptor traits.
+    type Resolved = (Access, Descriptors, DictDescriptor);
+
+    const GENERIC: Resolved = (Access::Generic, [std::ptr::null_mut(); 4], NO_DICT_SHORTCUTS);
 
     /// What is remembered for one class: under which version tag of which class which access was established,
     /// with the descriptors for the direct accesses (borrowed pointers: the descriptors are owned by the namespace
@@ -120,9 +136,11 @@ mod implementation {
         tag: AtomicU32,
         /// An `Access` value.
         access: AtomicU8,
-        /// See `Resolved`.
+        /// `DictDescriptor::plain_setter`
         plain_dict: AtomicU8,
         descriptors: [AtomicPtr<ffi::PyObject>; 4],
+        /// `DictDescriptor::generic_getter`
+        dict_generic: AtomicBool,
     }
 
     /// Establish how instances of (exactly) `tp` can be accessed right now: the access, the descriptors, and the
@@ -192,10 +210,92 @@ mod implementation {
                     access = Access::Direct;
                 }
             }
-            // (`plain_dict_setter()` only reads the descriptor and type flags: nothing runs)
-            let plain_dict =
-                access != Access::Generic && plain_dict_setter(tp, descriptors[InstanceAttribute::Dict as usize]);
-            ((access, descriptors, plain_dict), tag)
+            let dict = if access == Access::Generic {
+                NO_DICT_SHORTCUTS
+            } else {
+                let descriptor = descriptors[InstanceAttribute::Dict as usize];
+                DictDescriptor {
+                    // (only reads the descriptor and type flags: nothing runs)
+                    plain_setter: plain_dict_setter(tp, descriptor),
+                    // (may create a class the first time -- nothing touching this one, but code does run: hence the
+                    // version tag checked once more below)
+                    generic_getter: generic_dict(py, tp, descriptor).unwrap_or(false),
+                }
+            };
+            if version_tag(tp) != tag {
+                return (GENERIC, 0);
+            }
+            ((access, descriptors, dict), tag)
+        }
+    }
+
+    /// Whether the getter of the `__dict__` getset `descriptor` found for `tp` is the one CPython gives the
+    /// classes declaring `__dict__` in `__slots__` (or getting one implicitly), for a class without a built-in
+    /// base class having a `__dict__` of its own: calling the descriptor for an instance then comes to
+    /// `PyObject_GenericGetDict()` -- what that getter ends in for such classes.
+    unsafe fn generic_dict(
+        py: Python<'_>,
+        tp: *mut ffi::PyTypeObject,
+        descriptor: *mut ffi::PyObject,
+    ) -> PyResult<bool> {
+        /// The address of that getter, taken from a class created for the purpose.
+        static SLOTS_DICT_GETTER: OnceLock<usize> = OnceLock::new();
+        let expected = match SLOTS_DICT_GETTER.get() {
+            Some(&getter) => getter,
+            None => {
+                let namespace = pyo3::types::PyDict::new(py);
+                namespace.set_item("__slots__", ("__dict__",))?;
+                let probe = py.get_type::<pyo3::types::PyType>().call1((
+                    "_DictProbe",
+                    pyo3::types::PyTuple::empty(py),
+                    namespace,
+                ))?;
+                // SAFETY: a valid (type) object and an interned name
+                let getter = unsafe { slots_dict_getter(probe.as_ptr().cast(), py) }.unwrap_or(0);
+                *SLOTS_DICT_GETTER.get_or_init(|| getter)
+            }
+        };
+        // SAFETY: caller contract (`tp` valid, GIL held); `descriptor` is a getset descriptor of its MRO
+        unsafe {
+            Ok(expected != 0
+                && slots_dict_getter_of(descriptor) == Some(expected)
+                && builtin_base_with_dict(tp).is_null())
+        }
+    }
+
+    /// The address of the getter of the `__dict__` getset descriptor of `tp`, if it has such a descriptor.
+    unsafe fn slots_dict_getter(tp: *mut ffi::PyTypeObject, py: Python<'_>) -> Option<usize> {
+        unsafe {
+            let descriptor = type_lookup(tp, InstanceAttribute::Dict.name(py).as_ptr());
+            if descriptor.is_null() || ffi::Py_TYPE(descriptor) != std::ptr::addr_of_mut!(ffi::PyGetSetDescr_Type) {
+                return None;
+            }
+            slots_dict_getter_of(descriptor)
+        }
+    }
+
+    /// The address of the getter of a getset descriptor.
+    unsafe fn slots_dict_getter_of(descriptor: *mut ffi::PyObject) -> Option<usize> {
+        unsafe {
+            let getset = (*descriptor.cast::<ffi::PyGetSetDescrObject>()).d_getset;
+            if getset.is_null() {
+                return None;
+            }
+            (*getset).get.map(|get| get as usize)
+        }
+    }
+
+    /// CPython's `get_builtin_base_with_dict()`: the first built-in (non-heap) base class of `tp` other than the
+    /// root of its base chain that has a `__dict__` offset, or null.
+    unsafe fn builtin_base_with_dict(mut tp: *mut ffi::PyTypeObject) -> *mut ffi::PyTypeObject {
+        unsafe {
+            while !(*tp).tp_base.is_null() {
+                if (*tp).tp_dictoffset != 0 && (*tp).tp_flags & ffi::Py_TPFLAGS_HEAPTYPE == 0 {
+                    return tp;
+                }
+                tp = (*tp).tp_base;
+            }
+            std::ptr::null_mut()
         }
     }
 
@@ -276,6 +376,7 @@ mod implementation {
                     AtomicPtr::new(std::ptr::null_mut()),
                     AtomicPtr::new(std::ptr::null_mut()),
                 ],
+                dict_generic: AtomicBool::new(false),
             }
         }
 
@@ -294,7 +395,10 @@ mod implementation {
                     return (
                         access,
                         std::array::from_fn(|i| self.descriptors[i].load(Ordering::Relaxed)),
-                        self.plain_dict.load(Ordering::Relaxed) != 0,
+                        DictDescriptor {
+                            plain_setter: self.plain_dict.load(Ordering::Relaxed) != 0,
+                            generic_getter: self.dict_generic.load(Ordering::Relaxed),
+                        },
                     );
                 }
                 self.miss(py, tp)
@@ -304,7 +408,7 @@ mod implementation {
         #[cold]
         unsafe fn miss(&self, py: Python<'_>, tp: *mut ffi::PyTypeObject) -> Resolved {
             unsafe {
-                let ((access, descriptors, plain_dict), tag) = resolve(py, tp);
+                let ((access, descriptors, dict), tag) = resolve(py, tp);
                 if tag != 0 {
                     self.tag.store(0, Ordering::Relaxed);
                     self.class.store(tp, Ordering::Relaxed);
@@ -312,10 +416,11 @@ mod implementation {
                         self.descriptors[i].store(*descriptor, Ordering::Relaxed);
                     }
                     self.access.store(access as u8, Ordering::Relaxed);
-                    self.plain_dict.store(u8::from(plain_dict), Ordering::Relaxed);
+                    self.plain_dict.store(u8::from(dict.plain_setter), Ordering::Relaxed);
+                    self.dict_generic.store(dict.generic_getter, Ordering::Relaxed);
                     self.tag.store(tag, Ordering::Release);
                 }
-                (access, descriptors, plain_dict)
+                (access, descriptors, dict)
             }
         }
     }
@@ -348,7 +453,11 @@ mod implementation {
         // SAFETY (of the callers): the GIL is held; `obj` is a valid object, and see `Entry` for the descriptors.
         unsafe {
             let tp = ffi::Py_TYPE(obj);
-            if let (Access::Direct, descriptors, _) = source.access(py, tp) {
+            if let (Access::Direct, descriptors, dict) = source.access(py, tp) {
+                if matches!(attribute, InstanceAttribute::Dict) && dict.generic_getter {
+                    // (what calling the descriptor comes to, see `generic_dict()`)
+                    return ffi::PyObject_GenericGetDict(obj, std::ptr::null_mut());
+                }
                 let descriptor = descriptors[attribute as usize];
                 // (what `object.__getattribute__()` does with the data descriptor it finds)
                 ffi::Py_INCREF(descriptor);
@@ -383,11 +492,11 @@ mod implementation {
         // SAFETY (of the callers): as for `get_raw()`.
         unsafe {
             let tp = ffi::Py_TYPE(obj);
-            if let (Access::Direct | Access::DirectSet, descriptors, plain_dict) = source.access(py, tp) {
+            if let (Access::Direct | Access::DirectSet, descriptors, dict) = source.access(py, tp) {
                 return store(
                     descriptors[attribute as usize],
                     attribute as usize,
-                    plain_dict,
+                    dict.plain_setter,
                     obj,
                     value,
                 );
@@ -482,11 +591,13 @@ mod implementation {
         unsafe {
             let raw = obj.as_ptr();
             let tp = ffi::Py_TYPE(raw);
-            let (access, descriptors, plain_dict) = source.access(py, tp);
+            let (access, descriptors, dict) = source.access(py, tp);
             for (index, value) in values.into_iter().enumerate() {
                 let value = value.as_ptr();
                 let result = match access {
-                    Access::Direct | Access::DirectSet => store(descriptors[index], index, plain_dict, raw, value),
+                    Access::Direct | Access::DirectSet => {
+                        store(descriptors[index], index, dict.plain_setter, raw, value)
+                    }
                     Access::Generic => ffi::PyObject_GenericSetAttr(raw, ATTRIBUTES[index].name(py).as_ptr(), value),
                 };
                 if result != 0 {
@@ -538,11 +649,13 @@ mod implementation {
         }
 
         /// `getattr(obj, name)`.
+        #[inline]
         pub fn get<'py>(&self, obj: &Bound<'py, PyAny>, attribute: InstanceAttribute) -> PyResult<Bound<'py, PyAny>> {
             get(self, obj, attribute)
         }
 
         /// `getattr(obj, name, None)` for `hasattr()`-like purposes: `None` if an `AttributeError` is raised.
+        #[inline]
         pub fn get_if_set<'py>(
             &self,
             obj: &Bound<'py, PyAny>,

@@ -175,8 +175,18 @@ impl LiteralSerializer {
 impl_py_gc_traverse!(LiteralSerializer { expected_py });
 
 impl TypeSerializer for LiteralSerializer {
+    // (kept out of the `CombinedSerializer` dispatch, which stays a thin switch that way)
+    #[inline(never)]
     fn to_python<'py>(&self, value: &Bound<'py, PyAny>, state: &mut SerializationState<'py>) -> PyResult<Py<PyAny>> {
         let py = value.py();
+        // The value mostly *is* one of the expected `str` objects, and the outcome for that is the value itself
+        // whatever the mode and check level: `OkStr` of it below with checks enabled, else `Ok` and inference
+        // handing an exact `str` back as is - short of the depth limit in JSON mode, which is left to that path.
+        if self.expected_str_objects.iter().any(|s| s.as_ptr() == value.as_ptr())
+            && (state.check.enabled() || !(state.extra.mode.is_json() && state.rec_guard.at_depth_limit()))
+        {
+            return Ok(value.clone().unbind());
+        }
         match self.check(value, state)? {
             OutputValue::OkInt(int) => match state.extra.mode {
                 SerMode::Json => int.into_py_any(py),
@@ -193,7 +203,6 @@ impl TypeSerializer for LiteralSerializer {
             }
         }
     }
-
     fn json_key<'a, 'py>(
         &self,
         key: &'a Bound<'py, PyAny>,
@@ -209,7 +218,6 @@ impl TypeSerializer for LiteralSerializer {
             }
         }
     }
-
     fn serde_serialize<'py, S: serde::ser::Serializer>(
         &self,
         value: &Bound<'py, PyAny>,

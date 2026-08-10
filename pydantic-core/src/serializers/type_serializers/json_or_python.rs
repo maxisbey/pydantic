@@ -45,10 +45,11 @@ impl BuildSerializer for JsonOrPythonSerializer {
 impl_py_gc_traverse!(JsonOrPythonSerializer { json, python });
 
 impl TypeSerializer for JsonOrPythonSerializer {
+    // (kept out of the `CombinedSerializer` dispatch, which stays a thin switch that way)
+    #[inline(never)]
     fn to_python<'py>(&self, value: &Bound<'py, PyAny>, state: &mut SerializationState<'py>) -> PyResult<Py<PyAny>> {
         self.python.to_python(value, state)
     }
-
     fn json_key<'a, 'py>(
         &self,
         key: &'a Bound<'py, PyAny>,
@@ -56,7 +57,6 @@ impl TypeSerializer for JsonOrPythonSerializer {
     ) -> PyResult<Cow<'a, str>> {
         self.json.json_key(key, state)
     }
-
     fn serde_serialize<'py, S: serde::ser::Serializer>(
         &self,
         value: &Bound<'py, PyAny>,

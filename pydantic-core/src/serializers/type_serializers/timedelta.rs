@@ -43,6 +43,8 @@ impl BuildSerializer for TimeDeltaSerializer {
 impl_py_gc_traverse!(TimeDeltaSerializer {});
 
 impl TypeSerializer for TimeDeltaSerializer {
+    // (kept out of the `CombinedSerializer` dispatch, which stays a thin switch that way)
+    #[inline(never)]
     fn to_python<'py>(&self, value: &Bound<'py, PyAny>, state: &mut SerializationState<'py>) -> PyResult<Py<PyAny>> {
         match EitherTimedelta::try_from(value) {
             Ok(either_timedelta) => match state.extra.mode {
@@ -55,7 +57,6 @@ impl TypeSerializer for TimeDeltaSerializer {
             }
         }
     }
-
     fn json_key<'a, 'py>(
         &self,
         key: &'a Bound<'py, PyAny>,
@@ -69,7 +70,6 @@ impl TypeSerializer for TimeDeltaSerializer {
             }
         }
     }
-
     fn serde_serialize<'py, S: serde::ser::Serializer>(
         &self,
         value: &Bound<'py, PyAny>,

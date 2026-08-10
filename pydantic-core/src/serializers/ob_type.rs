@@ -61,6 +61,20 @@ pub struct ObTypeLookup {
 
 static TYPE_LOOKUP: PyOnceLock<ObTypeLookup> = PyOnceLock::new();
 
+/// The exact JSON-native Python types, see `ObTypeLookup::native_type()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeType {
+    Str,
+    Int,
+    Bool,
+    None,
+    Float,
+    List,
+    Dict,
+    /// anything else, subclasses of those included
+    Other,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IsType {
     Exact,
@@ -106,6 +120,60 @@ impl ObTypeLookup {
 
     pub fn cached(py: Python<'_>) -> &'static Self {
         TYPE_LOOKUP.get_or_init(py, || Self::new(py))
+    }
+
+    /// Which of the JSON-native Python types `value` is a direct instance of, if any - what `get_type()`
+    /// reports as `Str` / `Int` / `Bool` / `None` / `Float` / `List` / `Dict` for such a value (subclass
+    /// instances, which it tells apart by more than the type pointer, are `Other` here).
+    #[inline]
+    pub fn native_type(&self, value: &Bound<'_, PyAny>) -> NativeType {
+        // SAFETY: `value` is a valid object
+        unsafe { self.native_type_ptr(value.as_ptr()) }
+    }
+
+    /// Whether `value` is a direct instance of the given JSON-native type (never for `Other`).
+    #[inline]
+    pub fn is_native(&self, value: &Bound<'_, PyAny>, native_type: NativeType) -> bool {
+        let expected = match native_type {
+            NativeType::Str => self.string,
+            NativeType::Int => self.int,
+            NativeType::Bool => self.bool,
+            NativeType::None => self.none,
+            NativeType::Float => self.float,
+            NativeType::List => self.list,
+            NativeType::Dict => self.dict,
+            NativeType::Other => return false,
+        };
+        // SAFETY: `value` is a valid object; only the address of its type is looked at
+        unsafe { pyo3::ffi::Py_TYPE(value.as_ptr()) as usize == expected }
+    }
+
+    /// `native_type()` of a raw object pointer.
+    ///
+    /// # Safety
+    ///
+    /// `value` must point to a valid object (only the address of its type is looked at).
+    #[inline]
+    pub unsafe fn native_type_ptr(&self, value: *mut pyo3::ffi::PyObject) -> NativeType {
+        // SAFETY: caller contract
+        let ob_type = unsafe { pyo3::ffi::Py_TYPE(value) } as usize;
+        if ob_type == self.string {
+            NativeType::Str
+        } else if ob_type == self.int {
+            NativeType::Int
+        } else if ob_type == self.none {
+            NativeType::None
+        } else if ob_type == self.bool {
+            NativeType::Bool
+        } else if ob_type == self.dict {
+            NativeType::Dict
+        } else if ob_type == self.list {
+            NativeType::List
+        } else if ob_type == self.float {
+            NativeType::Float
+        } else {
+            NativeType::Other
+        }
     }
 
     pub fn is_type(&self, value: &Bound<'_, PyAny>, expected_ob_type: ObType) -> IsType {

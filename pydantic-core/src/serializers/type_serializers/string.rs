@@ -7,6 +7,7 @@ use pyo3::{IntoPyObjectExt, prelude::*};
 use crate::definitions::DefinitionsBuilder;
 use crate::serializers::SerializationState;
 use crate::serializers::errors::unwrap_ser_error;
+use crate::serializers::ob_type::NativeType;
 use crate::serializers::shared::{DoSerialize, serialize_to_json};
 
 use super::{
@@ -42,6 +43,10 @@ impl_py_gc_traverse!(StrSerializer {});
 impl TypeSerializer for StrSerializer {
     fn to_python<'py>(&self, value: &Bound<'py, PyAny>, state: &mut SerializationState<'py>) -> PyResult<Py<PyAny>> {
         let py = value.py();
+        // (what the `Exact` arm below comes to for a direct instance, seen by its type pointer alone)
+        if state.extra.ob_type_lookup.is_native(value, NativeType::Str) {
+            return Ok(value.clone().unbind());
+        }
         match state.extra.ob_type_lookup.is_type(value, ObType::Str) {
             IsType::Exact => Ok(value.clone().unbind()),
             IsType::Subclass => match state.extra.mode {

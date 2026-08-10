@@ -69,6 +69,8 @@ impl BuildSerializer for UnionSerializer {
 impl_py_gc_traverse!(UnionSerializer { choices });
 
 impl TypeSerializer for UnionSerializer {
+    // (kept out of the `CombinedSerializer` dispatch, which stays a thin switch that way)
+    #[inline(never)]
     fn to_python<'py>(&self, value: &Bound<'py, PyAny>, state: &mut SerializationState<'py>) -> PyResult<Py<PyAny>> {
         self.choices
             .serialize(
@@ -78,7 +80,6 @@ impl TypeSerializer for UnionSerializer {
             )?
             .map_or_else(|| infer_to_python(value, state), Ok)
     }
-
     fn json_key<'a, 'py>(
         &self,
         key: &'a Bound<'py, PyAny>,
@@ -92,7 +93,6 @@ impl TypeSerializer for UnionSerializer {
             )?
             .map_or_else(|| infer_json_key(key, state), Ok)
     }
-
     fn serde_serialize<'py, S: serde::ser::Serializer>(
         &self,
         value: &Bound<'py, PyAny>,
@@ -177,6 +177,8 @@ impl_py_gc_traverse!(TaggedUnionSerializer {
 });
 
 impl TypeSerializer for TaggedUnionSerializer {
+    // (kept out of the `CombinedSerializer` dispatch, which stays a thin switch that way)
+    #[inline(never)]
     fn to_python<'py>(&self, value: &Bound<'py, PyAny>, state: &mut SerializationState<'py>) -> PyResult<Py<PyAny>> {
         self.tagged_union_serialize(
             value,
@@ -185,7 +187,6 @@ impl TypeSerializer for TaggedUnionSerializer {
         )?
         .map_or_else(|| infer_to_python(value, state), Ok)
     }
-
     fn json_key<'a, 'py>(
         &self,
         key: &'a Bound<'py, PyAny>,
@@ -198,7 +199,6 @@ impl TypeSerializer for TaggedUnionSerializer {
         )?
         .map_or_else(|| infer_json_key(key, state), Ok)
     }
-
     fn serde_serialize<'py, S: serde::ser::Serializer>(
         &self,
         value: &Bound<'py, PyAny>,
@@ -354,7 +354,9 @@ enum FromChoicesOutput {
     Multiple(UnionChoices),
 }
 
-type FirstPassErrors = SmallVec<[Option<PyErr>; SMALL_UNION_THRESHOLD]>;
+/// The errors of the first pass over the choices: `(choice index, error)` in index order, nothing for the choices
+/// that pass skipped (see `UnionChoices::serialize`).
+type FirstPassErrors = SmallVec<[(usize, PyErr); SMALL_UNION_THRESHOLD]>;
 
 impl UnionChoices {
     fn from_choices(choices: Vec<Arc<CombinedSerializer>>) -> PyResult<FromChoicesOutput> {
@@ -401,21 +403,19 @@ impl UnionChoices {
         };
         {
             let state = &mut scoped_check_level(state, first_pass_check);
-            for (comb_serializer, &gate) in self.choices.iter().zip(&self.strict_gates) {
+            for (index, (comb_serializer, &gate)) in self.choices.iter().zip(&self.strict_gates).enumerate() {
                 if gated_type != 0 && gate != 0 && gate != gated_type {
-                    errors.push(None);
                     continue;
                 }
                 match selector(comb_serializer, state) {
                     Ok(v) => return Ok(Some(v)),
-                    Err(err) => errors.push(Some(err)),
+                    Err(err) => errors.push((index, err)),
                 }
             }
         }
 
         // in a nested union, we immediately bail out with the collected errors
         if !in_top_level_union(state) {
-            debug_assert_eq!(errors.len(), self.choices.len());
             let errors = match self.complete_errors(errors, &mut selector, state, first_pass_check) {
                 Ok(errors) => errors,
                 Err(accepted) => return Ok(Some(accepted)),
@@ -456,10 +456,11 @@ impl UnionChoices {
         first_pass_check: SerCheck,
     ) -> Result<SmallVec<[PyErr; SMALL_UNION_THRESHOLD]>, S> {
         let state = &mut scoped_check_level(state, first_pass_check);
-        let mut errors = SmallVec::with_capacity(first_pass_errors.len());
-        for (comb_serializer, op_error) in self.choices.iter().zip(first_pass_errors) {
-            match op_error {
-                Some(err) => errors.push(err),
+        let mut errors = SmallVec::with_capacity(self.choices.len());
+        let mut first_pass_errors = first_pass_errors.into_iter().peekable();
+        for (index, comb_serializer) in self.choices.iter().enumerate() {
+            match first_pass_errors.next_if(|(error_index, _)| *error_index == index) {
+                Some((_, err)) => errors.push(err),
                 None => match selector(comb_serializer, state) {
                     Err(err) => errors.push(err),
                     Ok(accepted) => return Err(accepted),

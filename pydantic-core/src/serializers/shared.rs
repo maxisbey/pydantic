@@ -251,14 +251,19 @@ impl CombinedSerializer {
                 .and_then(|cfg| cfg.get_as(intern!(py, "polymorphic_serialization")).transpose())
                 .unwrap_or(Ok(false))?;
 
+            let class: Py<PyType> = schema.get_as_req(intern!(py, "cls"))?;
+            // A prebuilt serializer (that of the class itself, reused) normally is such a trampoline for the
+            // same class and setting already: another one around it would decide exactly what the inner one
+            // decides right after, so leave it at that one.
+            if let CombinedSerializer::Prebuilt(prebuilt) = serializer.as_ref()
+                && let CombinedSerializer::PolymorphismTrampoline(inner) = prebuilt.inner_serializer()
+                && inner.is_equivalent(&class, polymorphic_serialization)
+            {
+                return Ok(serializer);
+            }
             // Unconditionally wrap in PolymorphismTrampoline, because runtime flag might still enable it
             Ok(Arc::new(
-                PolymorphismTrampoline::new(
-                    schema.get_as_req(intern!(py, "cls"))?,
-                    serializer,
-                    polymorphic_serialization,
-                )
-                .into(),
+                PolymorphismTrampoline::new(class, serializer, polymorphic_serialization).into(),
             ))
         } else {
             Ok(serializer)
@@ -564,85 +569,98 @@ impl Serialize for PydanticSerializer<'_, '_> {
     }
 }
 
-struct EscapeNonAsciiFormatter;
+/// `write_string_fragment` with the non-ASCII characters escaped (`ensure_ascii`).
+fn write_string_fragment_ascii<W: ?Sized + Write>(writer: &mut W, fragment: &str) -> io::Result<()> {
+    let mut input = fragment;
 
-impl Formatter for EscapeNonAsciiFormatter {
-    fn write_string_fragment<W: ?Sized + Write>(&mut self, writer: &mut W, fragment: &str) -> io::Result<()> {
-        let mut input = fragment;
-
-        while let Some((idx, non_ascii_char)) = input.chars().enumerate().find(|(_, c)| !c.is_ascii()) {
-            if idx > 0 {
-                // write all ascii characters before the non-ascii one
-                let ascii_run = &input[..idx];
-                writer.write_all(ascii_run.as_bytes()).unwrap();
-            }
-
-            let codepoint = non_ascii_char as u32;
-            if codepoint < 0xFFFF {
-                // write basic codepoint as single escape
-                write!(writer, "\\u{codepoint:04x}").unwrap();
-            } else {
-                // encode extended plane character as utf16 pair
-                for escape in non_ascii_char.encode_utf16(&mut [0; 2]) {
-                    write!(writer, "\\u{escape:04x}").unwrap();
-                }
-            }
-
-            input = &input[(idx + non_ascii_char.len_utf8())..];
+    while let Some((idx, non_ascii_char)) = input.chars().enumerate().find(|(_, c)| !c.is_ascii()) {
+        if idx > 0 {
+            // write all ascii characters before the non-ascii one
+            let ascii_run = &input[..idx];
+            writer.write_all(ascii_run.as_bytes()).unwrap();
         }
 
-        // write any ascii trailer
-        writer.write_all(input.as_bytes())?;
-        Ok(())
+        let codepoint = non_ascii_char as u32;
+        if codepoint < 0xFFFF {
+            // write basic codepoint as single escape
+            write!(writer, "\\u{codepoint:04x}").unwrap();
+        } else {
+            // encode extended plane character as utf16 pair
+            for escape in non_ascii_char.encode_utf16(&mut [0; 2]) {
+                write!(writer, "\\u{escape:04x}").unwrap();
+            }
+        }
+
+        input = &input[(idx + non_ascii_char.len_utf8())..];
     }
+
+    // write any ascii trailer
+    writer.write_all(input.as_bytes())?;
+    Ok(())
 }
 
-struct EscapeNonAsciiPrettyFormatter<'a> {
-    pretty: PrettyFormatter<'a>,
-    escape_non_ascii: EscapeNonAsciiFormatter,
+/// The formatter for the less common output variants - indented and / or `ensure_ascii` - in one type, so that
+/// the serialization code gets instantiated for two formatters (this and the compact one) rather than four.
+pub(crate) struct HumanFormatter<'a> {
+    /// Set for indented output (or else the compact layout of the default methods applies)
+    pretty: Option<PrettyFormatter<'a>>,
+    escape_non_ascii: bool,
 }
 
-impl<'a> EscapeNonAsciiPrettyFormatter<'a> {
-    pub fn with_indent(indent: &'a [u8]) -> Self {
+impl<'a> HumanFormatter<'a> {
+    pub(crate) fn new(indent: Option<&'a [u8]>, escape_non_ascii: bool) -> Self {
         Self {
-            pretty: PrettyFormatter::with_indent(indent),
-            escape_non_ascii: EscapeNonAsciiFormatter,
+            pretty: indent.map(PrettyFormatter::with_indent),
+            escape_non_ascii,
         }
     }
 }
 
-macro_rules! defer {
-    ($formatter:ident, $fun:ident) => {
+/// A `Formatter` method of `HumanFormatter` deferring to its `PrettyFormatter` if indenting, or else to the
+/// default (compact) implementation.
+macro_rules! pretty_or_compact {
+    ($fun:ident) => {
         fn $fun<W>(&mut self, writer: &mut W) -> io::Result<()>
         where
             W: ?Sized + io::Write,
         {
-            self.$formatter.$fun(writer)
+            match &mut self.pretty {
+                Some(pretty) => pretty.$fun(writer),
+                None => serde_json::ser::CompactFormatter.$fun(writer),
+            }
         }
     };
-    ($formatter:ident, $fun:ident, $val:ty) => {
+    ($fun:ident, $val:ty) => {
         fn $fun<W>(&mut self, writer: &mut W, val: $val) -> io::Result<()>
         where
             W: ?Sized + io::Write,
         {
-            self.$formatter.$fun(writer, val)
+            match &mut self.pretty {
+                Some(pretty) => pretty.$fun(writer, val),
+                None => serde_json::ser::CompactFormatter.$fun(writer, val),
+            }
         }
     };
 }
 
-#[allow(clippy::needless_lifetimes)]
-impl Formatter for EscapeNonAsciiPrettyFormatter<'_> {
-    defer!(escape_non_ascii, write_string_fragment, &str);
-    defer!(pretty, begin_array);
-    defer!(pretty, end_array);
-    defer!(pretty, begin_array_value, bool);
-    defer!(pretty, end_array_value);
-    defer!(pretty, begin_object);
-    defer!(pretty, end_object);
-    defer!(pretty, begin_object_key, bool);
-    defer!(pretty, end_object_key);
-    defer!(pretty, begin_object_value);
-    defer!(pretty, end_object_value);
+impl Formatter for HumanFormatter<'_> {
+    fn write_string_fragment<W: ?Sized + Write>(&mut self, writer: &mut W, fragment: &str) -> io::Result<()> {
+        if self.escape_non_ascii {
+            write_string_fragment_ascii(writer, fragment)
+        } else {
+            writer.write_all(fragment.as_bytes())
+        }
+    }
+    pretty_or_compact!(begin_array);
+    pretty_or_compact!(end_array);
+    pretty_or_compact!(begin_array_value, bool);
+    pretty_or_compact!(end_array_value);
+    pretty_or_compact!(begin_object);
+    pretty_or_compact!(end_object);
+    pretty_or_compact!(begin_object_key, bool);
+    pretty_or_compact!(end_object_key);
+    pretty_or_compact!(begin_object_value);
+    pretty_or_compact!(end_object_value);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -659,27 +677,15 @@ pub(crate) fn to_json_bytes<'py>(
     let writer: Vec<u8> = Vec::with_capacity(expected_json_size);
 
     let bytes = match (indent, ensure_ascii) {
-        (Some(indent), true) => {
-            let indent = vec![b' '; indent];
-            let formatter = EscapeNonAsciiPrettyFormatter::with_indent(&indent);
-            let mut ser = PythonSerializer::with_formatter(writer, formatter);
-            serializer.serialize(&mut ser).map_err(se_err_py_err)?;
-            ser.into_inner()
-        }
-        (Some(indent), false) => {
-            let indent = vec![b' '; indent];
-            let formatter = PrettyFormatter::with_indent(&indent);
-            let mut ser = PythonSerializer::with_formatter(writer, formatter);
-            serializer.serialize(&mut ser).map_err(se_err_py_err)?;
-            ser.into_inner()
-        }
-        (None, true) => {
-            let mut ser = PythonSerializer::with_formatter(writer, EscapeNonAsciiFormatter);
-            serializer.serialize(&mut ser).map_err(se_err_py_err)?;
-            ser.into_inner()
-        }
         (None, false) => {
             let mut ser = PythonSerializer::new(writer);
+            serializer.serialize(&mut ser).map_err(se_err_py_err)?;
+            ser.into_inner()
+        }
+        (indent, ensure_ascii) => {
+            let indent = indent.map(|indent| vec![b' '; indent]);
+            let formatter = HumanFormatter::new(indent.as_deref(), ensure_ascii);
+            let mut ser = PythonSerializer::with_formatter(writer, formatter);
             serializer.serialize(&mut ser).map_err(se_err_py_err)?;
             ser.into_inner()
         }

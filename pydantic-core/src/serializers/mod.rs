@@ -14,6 +14,7 @@ pub(crate) use config::{BytesMode, SerializationConfig};
 pub use errors::{PydanticSerializationError, PydanticSerializationUnexpectedValue};
 pub(crate) use extra::{Extra, SerMode, SerializationState, WarningsMode};
 pub use shared::CombinedSerializer;
+pub(crate) use shared::HumanFormatter;
 use shared::{BuildSerializer, to_json_bytes};
 
 mod computed_fields;
