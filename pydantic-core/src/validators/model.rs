@@ -106,6 +106,8 @@ impl BuildValidator for ModelValidator {
         let sub_schema = SchemaKeys::required(sub_schema, intern!(py, "schema"))?;
         let validator = build_validator(&sub_schema, config_dict.as_ref(), definitions)?;
         let name = class.getattr(intern!(py, "__name__"))?.extract()?;
+        #[cfg(all(Py_3_12, not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
+        crate::model_class_call::install(&class);
 
         Ok(CombinedValidator::Model(Self {
             revalidate: Revalidate::from_str(

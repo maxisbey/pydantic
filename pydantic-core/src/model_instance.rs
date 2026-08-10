@@ -81,7 +81,9 @@ mod implementation {
     use pyo3::{Python, intern};
 
     use super::{Bound, InstanceAttribute, Py, PyAny, PyErr, PyResult, PyType, ffi};
-    use crate::model_class_lookup::{generic_getattr_hook, object_getattribute_descriptor, type_lookup};
+    use crate::model_class_lookup::{
+        consistent_lookups, generic_getattr_hook, object_getattribute_descriptor, type_lookup, version_tag,
+    };
 
     /// How the attributes of the instances of (exactly) a class can be accessed, as established by `resolve()`
     /// under a version tag of the class.
@@ -117,31 +119,24 @@ mod implementation {
         descriptors: [AtomicPtr<ffi::PyObject>; 4],
     }
 
-    /// The current version tag of a type: 0 if none is assigned (CPython assigns them lazily, on MRO lookups, and
-    /// resets them on modifications; from Python 3.11 on, a given value is never assigned twice in a process).
-    #[inline]
-    unsafe fn version_tag(tp: *mut ffi::PyTypeObject) -> u32 {
-        unsafe {
-            #[cfg(not(Py_3_12))]
-            if (*tp).tp_flags & ffi::Py_TPFLAGS_VALID_VERSION_TAG == 0 {
-                return 0;
-            }
-            (*tp).tp_version_tag
-        }
-    }
-
     /// Establish how instances of (exactly) `tp` can be accessed right now: the access, the descriptors, and the
     /// version tag of `tp` this holds under (0 if it can't be remembered).
     #[cold]
     unsafe fn resolve(py: Python<'_>, tp: *mut ffi::PyTypeObject) -> (Access, Descriptors, u32) {
         unsafe {
-            // A lookup first, so that a version tag gets assigned if there is none (and if one can be).
-            let getattribute = type_lookup(tp, intern!(py, "__getattribute__").as_ptr());
-            let tag = version_tag(tp);
-            if tag == 0 {
-                // (a class modified more times than CPython is willing to version: nothing can be remembered)
+            // (all five lookups as one consistent view of the class, or nothing to remember -- see the function)
+            let Some(([getattribute, found @ ..], tag)) = consistent_lookups(
+                tp,
+                [
+                    intern!(py, "__getattribute__").as_ptr(),
+                    InstanceAttribute::Dict.name(py).as_ptr(),
+                    InstanceAttribute::Extra.name(py).as_ptr(),
+                    InstanceAttribute::Private.name(py).as_ptr(),
+                    InstanceAttribute::FieldsSet.name(py).as_ptr(),
+                ],
+            ) else {
                 return (GENERIC.0, GENERIC.1, 0);
-            }
+            };
             let mut descriptors = [std::ptr::null_mut(); 4];
             let mut access = Access::DirectSet;
             for attribute in [
@@ -154,7 +149,7 @@ mod implementation {
                     InstanceAttribute::Dict => std::ptr::addr_of_mut!(ffi::PyGetSetDescr_Type),
                     _ => std::ptr::addr_of_mut!(ffi::PyMemberDescr_Type),
                 };
-                let descriptor = type_lookup(tp, attribute.name(py).as_ptr());
+                let descriptor = found[attribute as usize];
                 // The kind of data descriptor `__slots__` creates for that name (whose `__get__()`, for what
                 // matters below, has no side effect and raises `AttributeError` only for an unset slot):
                 if descriptor.is_null()
@@ -190,11 +185,6 @@ mod implementation {
                 {
                     access = Access::Direct;
                 }
-            }
-            // The lookups above are dictionary lookups in the namespaces of the MRO, which in theory (keys that
-            // aren't exact strings) could run code modifying the class: only remember a consistent state.
-            if version_tag(tp) != tag {
-                return (GENERIC.0, GENERIC.1, 0);
             }
             (access, descriptors, tag)
         }

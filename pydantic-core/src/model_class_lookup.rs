@@ -28,6 +28,10 @@ unsafe extern "C" {
     // (through the type attribute cache), without invoking descriptors and without setting an exception.
     // Returns a borrowed reference, or null if the name isn't present.
     fn _PyType_Lookup(tp: *mut ffi::PyTypeObject, name: *mut ffi::PyObject) -> *mut ffi::PyObject;
+    // Declared in `Include/cpython/object.h` (3.12+; not exposed by `pyo3-ffi`): assigns a version tag to the type if
+    // it has none, without looking anything up nor running anything; 1 if it then has a valid one.
+    #[cfg(Py_3_12)]
+    fn PyUnstable_Type_AssignVersionTag(tp: *mut ffi::PyTypeObject) -> std::ffi::c_int;
 }
 
 /// The interned `'__private_attributes__'` string (set when the objects are created, lives forever).
@@ -283,6 +287,123 @@ pub(crate) unsafe fn has_standard_type_dict(cls: *mut ffi::PyObject) -> bool {
 #[inline]
 pub(crate) unsafe fn type_lookup(tp: *mut ffi::PyTypeObject, name: *mut ffi::PyObject) -> *mut ffi::PyObject {
     unsafe { _PyType_Lookup(tp, name) }
+}
+
+/// The current version tag of a type: 0 if none is assigned (CPython assigns them lazily, on MRO lookups, and
+/// resets them on modifications; from Python 3.11 on, a given value is never assigned twice in a process).
+#[inline]
+pub(crate) unsafe fn version_tag(tp: *mut ffi::PyTypeObject) -> u32 {
+    unsafe {
+        #[cfg(not(Py_3_12))]
+        if (*tp).tp_flags & ffi::Py_TPFLAGS_VALID_VERSION_TAG == 0 {
+            return 0;
+        }
+        (*tp).tp_version_tag
+    }
+}
+
+/// A version tag of a type taken *before* a series of MRO lookups on it (one being assigned first if it has none),
+/// compared with the type's tag *after* them: the bracket under which what the lookups found is one consistent view
+/// of the class, current when the bracket closes, and the tag to remember it under if it is to be.
+///
+/// Those lookups are dictionary lookups in the namespaces along the MRO, which can in theory -- a key there that
+/// isn't an exact string, colliding with the name -- run arbitrary code, such as code modifying the class: what an
+/// earlier lookup found may be stale, or freed, by the time a later one returns. Any such modification (of the class,
+/// a base, its `__bases__`...) resets the version tag of the class before anything else can run, and a given tag
+/// value is never assigned twice, so the tag going in still being the type's tag coming out vouches for everything
+/// found in between -- borrowed pointers included: they are owned by namespaces that didn't change.
+///
+/// (Reading the tag only after a first lookup wouldn't do: up to Python 3.12, a lookup running into a modification
+/// assigns the fresh tag itself on its way out -- and enters its own, possibly pre-modification, result into the
+/// type attribute cache under it, which `close()` deals with.)
+pub(crate) struct TypeVersion {
+    tp: *mut ffi::PyTypeObject,
+    tag: u32,
+}
+
+impl TypeVersion {
+    /// Open the bracket for lookups on `tp`: `None` if no version tag can be assigned to it (a class modified more
+    /// times than CPython is willing to version), in which case nothing found could be vouched for or remembered --
+    /// the caller has to leave it all to the interpreter's generic paths, which look things up for themselves.
+    ///
+    /// # Safety
+    ///
+    /// `tp` must be a valid type object pointer, kept valid until `close()`, and the GIL held throughout.
+    #[inline]
+    pub unsafe fn open(tp: *mut ffi::PyTypeObject) -> Option<Self> {
+        unsafe {
+            let tag = match version_tag(tp) {
+                0 => assign_version_tag(tp),
+                tag => tag,
+            };
+            (tag != 0).then_some(Self { tp, tag })
+        }
+    }
+
+    /// Close the bracket: the (non-zero) tag everything looked up on the type since `open()` is one consistent,
+    /// current view under, or `None` if the tag moved -- code ran in the middle of the lookups and modified the class:
+    /// what they found is not to be used (let alone remembered), the generic paths are to be taken instead.
+    ///
+    /// # Safety
+    ///
+    /// As for `open()`.
+    #[inline]
+    pub unsafe fn close(self) -> Option<u32> {
+        unsafe {
+            if version_tag(self.tp) == self.tag {
+                Some(self.tag)
+            } else {
+                self.moved();
+                None
+            }
+        }
+    }
+
+    /// The tag moved within the bracket. Up to Python 3.12, the interpreter's lookup that ran into the modification
+    /// assigned the fresh tag on its way out and cached its own result -- found in namespaces as they were *before* the
+    /// modification, possibly -- under it (3.13 assigns tags before looking, so that such an entry is born stale): left
+    /// there, the generic paths about to be taken and any later bracket would be served that until the entry happens to
+    /// be evicted. Invalidating the class' entries (`PyType_Modified()`, which the modification itself did a moment
+    /// too early) makes the next lookups look at the namespaces again.
+    #[cold]
+    unsafe fn moved(self) {
+        #[cfg(not(Py_3_13))]
+        unsafe {
+            ffi::PyType_Modified(self.tp);
+        }
+    }
+}
+
+/// Have CPython assign a version tag to `tp` (which has none): the tag, or 0 if none can be assigned any more.
+#[cold]
+unsafe fn assign_version_tag(tp: *mut ffi::PyTypeObject) -> u32 {
+    unsafe {
+        #[cfg(Py_3_12)]
+        PyUnstable_Type_AssignVersionTag(tp);
+        // (no such API before 3.12: any lookup of a cacheable name assigns one on its way out -- whatever that lookup
+        // runs into happens before the bracket opens, like anything else that ran before)
+        #[cfg(not(Py_3_12))]
+        _PyType_Lookup(tp, DICT_STR.load(Ordering::Relaxed));
+        version_tag(tp)
+    }
+}
+
+/// `type_lookup()` of each of `names` in the MRO of `tp`, as one consistent view of the class (see `TypeVersion`,
+/// the bracket they are made in): the objects found -- borrowed pointers, valid for as long as the tag is the type's
+/// -- together with the (non-zero) version tag of `tp` they were all found under, and are to be remembered under if
+/// they are to be; or `None` if the class was modified from within the lookups or can't be given a version tag any
+/// more: nothing found is to be used then, the caller has to take the interpreter's generic path (which looks
+/// things up for itself).
+#[inline]
+pub(crate) unsafe fn consistent_lookups<const N: usize>(
+    tp: *mut ffi::PyTypeObject,
+    names: [*mut ffi::PyObject; N],
+) -> Option<([*mut ffi::PyObject; N], u32)> {
+    unsafe {
+        let version = TypeVersion::open(tp)?;
+        let found = names.map(|name| _PyType_Lookup(tp, name));
+        version.close().map(|tag| (found, tag))
+    }
 }
 
 /// CPython's generic attribute access slot function for types with a Python `__getattr__()` (see
