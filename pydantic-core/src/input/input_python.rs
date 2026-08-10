@@ -921,6 +921,10 @@ impl<'py> ValidatedDict<'py> for GenericPyMapping<'_, 'py> {
         }
     }
 
+    fn py_dict_item(&self, item: Bound<'py, PyAny>) -> Bound<'py, PyAny> {
+        item
+    }
+
     fn iterate<'a, R>(
         &'a self,
         consumer: impl ConsumeIterator<ValResult<(Self::Key<'a>, Self::Item<'a>)>, Output = R>,

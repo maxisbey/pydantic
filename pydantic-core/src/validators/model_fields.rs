@@ -23,6 +23,8 @@ use crate::schema_keys::{BuildConfig, ConfigKey, SchemaKeys};
 use crate::tools::SchemaDict;
 use crate::tools::new_py_string;
 use crate::validators::literal::LiteralLookup;
+#[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED)))]
+use crate::validators::shared::dict_scan::{self, DictScan, ScanResult};
 use crate::validators::shared::fields_set::{FieldsSetBuilder, FieldsSetTemplates};
 use crate::validators::shared::lookup_tree::LookupFieldInfo;
 use crate::validators::shared::lookup_tree::LookupTree;
@@ -85,7 +87,7 @@ fn worth_quick_reject_by_value(validator: &CombinedValidator) -> bool {
 
 pub struct ModelFieldsValidator {
     fields: Vec<Field>,
-    model_name: String,
+    model_name: Box<str>,
     extra_behavior: ExtraBehavior,
     extras_validator: Option<Arc<CombinedValidator>>,
     extras_keys_validator: Option<Arc<CombinedValidator>>,
@@ -110,6 +112,9 @@ struct FieldsDerived {
     dict_template: Option<DictTemplate>,
     /// see `fields_set`: the `__pydantic_fields_set__` sets built lately, by fields present
     fields_set_templates: FieldsSetTemplates,
+    /// see `ModelFieldsValidator::validate_by_get_item()`
+    #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED)))]
+    dict_scan: Option<DictScan>,
 }
 
 // (what `#[derive(Debug)]` produced before the derived `discriminants` / `inert` state, which is left out: the
@@ -175,9 +180,9 @@ impl BuildValidator for ModelFieldsValidator {
             (Some(_), _) => return py_schema_err!("extras_keys_schema can only be used if extra_behavior=allow"),
             (_, _) => None,
         };
-        let model_name: String = match model_name {
-            Some(name) => name.extract()?,
-            None => "Model".to_string(),
+        let model_name: Box<str> = match model_name {
+            Some(name) => name.extract::<String>()?.into(),
+            None => "Model".into(),
         };
 
         let fields_dict = SchemaKeys::required(fields_dict, intern!(py, "fields"))?;
@@ -490,9 +495,18 @@ impl ModelFieldsValidator {
                 .collect();
             DictTemplate::new(py, &fields)
         });
+        #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED)))]
+        let dict_scan = {
+            let optional = (self.fields.iter()).filter(|field| !field.validator.never_has_default());
+            (optional.count() >= dict_scan::MIN_OPTIONAL_FIELDS)
+                .then(|| DictScan::new(py, self.fields.iter().map(|field| &field.lookup_path_collection)))
+                .flatten()
+        };
         FieldsDerived {
             dict_template: dict_template.flatten(),
             fields_set_templates: FieldsSetTemplates::new(),
+            #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED)))]
+            dict_scan,
         }
     }
 
@@ -522,6 +536,13 @@ impl ModelFieldsValidator {
     #[inline]
     fn inert_cached(&self) -> bool {
         self.inert.get().copied().unwrap_or_else(|| self.inert_definitive())
+    }
+
+    /// The `DictScan` of the fields (see there), if they qualify, established once.
+    #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED)))]
+    #[inline]
+    fn dict_scan(&self, py: Python<'_>) -> Option<&DictScan> {
+        self.derived(py).dict_scan.as_ref()
     }
 
     /// For a union's `TagIndex`: if this validator is inert, its first `Discriminant` field validated as a literal
@@ -612,7 +633,7 @@ impl ModelFieldsValidator {
                 return Err(ValError::new(
                     ErrorType::ModelType {
                         context: None,
-                        class_name: self.model_name.clone(),
+                        class_name: self.model_name.to_string(),
                     },
                     input,
                 ));
@@ -629,7 +650,7 @@ impl ModelFieldsValidator {
                             ErrorType::DictType { .. } => {
                                 let mut e = e;
                                 e.error_type = ErrorType::ModelType {
-                                    class_name: self.model_name.clone(),
+                                    class_name: self.model_name.to_string(),
                                     context: None,
                                 };
                                 e
@@ -654,6 +675,8 @@ impl ModelFieldsValidator {
         Ok((model_dict, model_extra_dict_op, fields_set))
     }
 
+    // (one caller per input type: `validate_fields()`, which it is best folded into)
+    #[inline]
     fn validate_by_get_item<'py>(
         &self,
         py: Python<'py>,
@@ -684,6 +707,21 @@ impl ModelFieldsValidator {
             Some(UsedKeys::with_capacity(self.fields.len()))
         };
 
+        // For an exact dict given to inert fields, the lookups of all the fields in one pass over the dict (see
+        // `DictScan`; nothing can modify the dict until the outcomes are used, no user code running meanwhile) --
+        // unless the dict has keys that doesn't work for: the field-by-field lookups below then.
+        #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED)))]
+        let mut scanned = ScanResult::new(py);
+        #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED)))]
+        let sequential = !match (self.dict_scan(py), dict.as_py_dict()) {
+            (Some(scan), Some(py_dict)) if py_dict.is_exact_instance_of::<PyDict>() && self.inert_cached() => {
+                scan.scan(py_dict, lookup_type, &mut scanned)
+            }
+            _ => false,
+        };
+        #[cfg(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))]
+        let sequential = true;
+
         {
             let state = &mut state.scoped_set_data(Some(model_dict.dict().clone()));
             let state = &mut state.scoped_clear_field_error();
@@ -691,20 +729,33 @@ impl ModelFieldsValidator {
             for (field_index, field) in self.fields.iter().enumerate() {
                 let state = &mut state.scoped_set_field_name(Some(field.name.as_py_str().bind(py).clone()));
 
-                if let Some((lookup_path, lookup_result)) = field.lookup_path_collection.lookup_in(&dict, lookup_type) {
-                    let value = match lookup_result {
-                        Ok(value) => value,
-                        Err(ValError::LineErrors(line_errors)) => {
+                let found = if sequential {
+                    match field.lookup_path_collection.lookup_in(&dict, lookup_type) {
+                        Some((lookup_path, Ok(value))) => Some((lookup_path, value)),
+                        Some((_, Err(ValError::LineErrors(line_errors)))) => {
                             for err in line_errors {
                                 errors.push(err.with_outer_location(field.name.clone()));
                             }
                             continue;
                         }
-                        Err(e) => {
-                            return Err(e);
-                        }
-                    };
+                        Some((_, Err(err))) => return Err(err),
+                        None => None,
+                    }
+                } else {
+                    #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED)))]
+                    {
+                        (scanned.take(field_index)).map(|(path, value)| {
+                            (path.resolve(&field.lookup_path_collection), dict.py_dict_item(value))
+                        })
+                    }
+                    #[cfg(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))]
+                    {
+                        let _ = field_index;
+                        unreachable!()
+                    }
+                };
 
+                if let Some((lookup_path, value)) = found {
                     if let Some(ref mut used_keys) = used_keys {
                         // key is "used" whether or not validation passes, since we want to skip this key in
                         // extra logic either way

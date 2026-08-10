@@ -429,6 +429,12 @@ impl LookupPathCollection {
         })
     }
 
+    /// See the field.
+    #[inline]
+    pub fn alias_is_name(&self) -> bool {
+        self.alias_is_name
+    }
+
     /// Looks the field up in `dict` along `lookup_paths(lookup_type)`: the first path present, with its item (or
     /// the error getting it gave), if any.
     ///

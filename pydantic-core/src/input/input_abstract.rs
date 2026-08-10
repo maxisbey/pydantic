@@ -262,6 +262,11 @@ pub(crate) trait ValidatedDict<'py> {
     fn as_py_dict(&self) -> Option<&Bound<'py, PyDict>> {
         None
     }
+    /// For an `as_py_dict()` source: an item of that dict obtained otherwise than by `get_item()` (a scan of the
+    /// dict), in the form `get_item()` gives them. Only called on sources for which `as_py_dict()` is `Some`.
+    fn py_dict_item(&self, _item: Bound<'py, PyAny>) -> Self::Item<'_> {
+        unreachable!("`py_dict_item()` on a source that isn't a Python dict")
+    }
     fn iterate<'a, R>(
         &'a self,
         consumer: impl ConsumeIterator<ValResult<(Self::Key<'a>, Self::Item<'a>)>, Output = R>,
