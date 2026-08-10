@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::build_tools::{ExtraBehavior, py_schema_error_type};
 use crate::definitions::DefinitionsBuilder;
+use crate::isinstance::isinstance;
 use crate::serializers::SerializationState;
 use crate::serializers::errors::unwrap_ser_error;
 use crate::serializers::shared::DoSerialize;
@@ -123,7 +124,7 @@ impl DataclassSerializer {
     fn allow_value(&self, value: &Bound<'_, PyAny>, state: &SerializationState<'_>) -> PyResult<bool> {
         match state.check {
             SerCheck::Strict => Ok(value.get_type().is(self.class.bind(value.py()))),
-            SerCheck::Lax => value.is_instance(self.class.bind(value.py())),
+            SerCheck::Lax => isinstance(value, self.class.bind(value.py()).as_any()),
             SerCheck::None => value.hasattr(intern!(value.py(), "__dataclass_fields__")),
         }
     }

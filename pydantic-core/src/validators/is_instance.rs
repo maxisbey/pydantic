@@ -7,6 +7,7 @@ use pyo3::types::{PyDict, PyType};
 use crate::build_tools::py_schema_err;
 use crate::errors::{ErrorType, ValError, ValResult};
 use crate::input::Input;
+use crate::isinstance::isinstance;
 use crate::tools::SchemaDict;
 
 use super::{BuildValidator, CombinedValidator, DefinitionsBuilder, ValidationState, Validator};
@@ -66,7 +67,7 @@ impl Validator for IsInstanceValidator {
                 input,
             ));
         };
-        match obj.is_instance(self.class.bind(py))? {
+        match isinstance(obj, self.class.bind(py))? {
             true => Ok(obj.clone().unbind()),
             false => Err(ValError::new(
                 ErrorType::IsInstanceOf {

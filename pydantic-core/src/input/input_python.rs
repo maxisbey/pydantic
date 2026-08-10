@@ -15,6 +15,7 @@ use speedate::MicrosecondsPrecisionOverflowBehavior;
 
 use crate::ArgsKwargs;
 use crate::errors::{ErrorType, ErrorTypeDefaults, InputValue, LocItem, ValError, ValResult};
+use crate::isinstance::isinstance;
 use crate::lookup_key::LookupPath;
 use crate::tools::safe_repr;
 use crate::validators::Exactness;
@@ -57,7 +58,9 @@ pub(crate) fn input_as_python_instance<'a, 'py>(
     input: &'a (impl Input<'py> + ?Sized),
     class: &Bound<'py, PyType>,
 ) -> Option<&'a Bound<'py, PyAny>> {
-    input.as_python().filter(|any| any.is_instance(class).unwrap_or(false))
+    input
+        .as_python()
+        .filter(|any| isinstance(any, class.as_any()).unwrap_or(false))
 }
 
 impl From<&Bound<'_, PyAny>> for LocItem {

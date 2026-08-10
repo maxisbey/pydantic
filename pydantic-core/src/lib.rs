@@ -22,9 +22,11 @@ mod definitions;
 mod dict_not_none;
 mod errors;
 mod input;
+mod isinstance;
 mod lookup_key;
 #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
 mod model_class_lookup;
+mod model_instance;
 #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
 mod model_namespace_dict;
 mod recursion_guard;

@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use pyo3::exceptions::PyAttributeError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
@@ -17,6 +16,8 @@ use crate::build_tools::py_schema_err;
 use crate::build_tools::{ExtraBehavior, py_schema_error_type};
 use crate::common::missing_sentinel::get_missing_sentinel_object;
 use crate::definitions::DefinitionsBuilder;
+use crate::isinstance::isinstance;
+use crate::model_instance::{InstanceAttribute, InstanceAttributes};
 use crate::serializers::SerializationState;
 use crate::serializers::fields::{DictItems, dict_items};
 use crate::serializers::shared::DoSerialize;
@@ -89,13 +90,28 @@ impl BuildSerializer for ModelFieldsBuilder {
     }
 }
 
-#[derive(Debug)]
 pub struct ModelSerializer {
     class: Py<PyType>,
+    /// The accessors of the per-instance attributes of (exact) instances of `class`.
+    instance_attributes: InstanceAttributes,
     serializer: Arc<CombinedSerializer>,
     has_extra: bool,
     root_model: bool,
     name: String,
+}
+
+// (what `#[derive(Debug)]` would produce, minus the `instance_attributes` cache)
+#[allow(clippy::missing_fields_in_debug)]
+impl std::fmt::Debug for ModelSerializer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelSerializer")
+            .field("class", &self.class)
+            .field("serializer", &self.serializer)
+            .field("has_extra", &self.has_extra)
+            .field("root_model", &self.root_model)
+            .field("name", &self.name)
+            .finish()
+    }
 }
 
 impl BuildSerializer for ModelSerializer {
@@ -118,6 +134,7 @@ impl BuildSerializer for ModelSerializer {
         let name = class.bind(py).getattr(intern!(py, "__name__"))?.extract()?;
 
         Ok(CombinedSerializer::Model(Self {
+            instance_attributes: InstanceAttributes::new(&class),
             class,
             serializer,
             has_extra: has_extra(schema, config.as_ref())?,
@@ -143,15 +160,19 @@ impl ModelSerializer {
     fn allow_value(&self, value: &Bound<'_, PyAny>, check: SerCheck) -> PyResult<bool> {
         match check {
             SerCheck::Strict => Ok(value.get_type().is(&self.class)),
-            SerCheck::Lax => value.is_instance(self.class.bind(value.py())),
-            SerCheck::None => value.hasattr(intern!(value.py(), "__dict__")),
+            SerCheck::Lax => isinstance(value, self.class.bind(value.py()).as_any()),
+            // duck typing: anything with a `__dict__`
+            SerCheck::None => Ok(self
+                .instance_attributes
+                .get_if_set(value, InstanceAttribute::Dict)?
+                .is_some()),
         }
     }
 
     fn allow_value_root_model(&self, value: &Bound<'_, PyAny>, check: SerCheck) -> PyResult<bool> {
         match check {
             SerCheck::Strict => Ok(value.get_type().is(&self.class)),
-            SerCheck::Lax | SerCheck::None => value.is_instance(self.class.bind(value.py())),
+            SerCheck::Lax | SerCheck::None => isinstance(value, self.class.bind(value.py()).as_any()),
         }
     }
 
@@ -169,25 +190,22 @@ impl ModelSerializer {
             return self.serialize_root_model(value, state, do_serialize);
         }
 
-        // Outside of unions the value only has to have a `__dict__`, which is then what gets serialized:
-        // look it up once for both.
+        // Outside of unions the value only has to have a `__dict__` (duck typing), which is then what gets
+        // serialized: look it up once for both.
         let py = value.py();
         let dict = if state.check == SerCheck::None {
-            match value.getattr(intern!(py, "__dict__")) {
-                Ok(dict) => dict,
-                Err(err) if err.is_instance_of::<PyAttributeError>(py) => {
-                    return do_serialize.serialize_fallback(self.get_name(), value, state);
-                }
-                Err(err) => return Err(err.into()),
+            match self.instance_attributes.get_if_set(value, InstanceAttribute::Dict)? {
+                Some(dict) => dict,
+                None => return do_serialize.serialize_fallback(self.get_name(), value, state),
             }
         } else if self.allow_value(value, state.check)? {
-            value.getattr(intern!(py, "__dict__"))?
+            self.instance_attributes.get(value, InstanceAttribute::Dict)?
         } else {
             return do_serialize.serialize_fallback(self.get_name(), value, state);
         };
         let attrs = self.get_attrs(value, dict.cast_into::<PyDict>().map_err(PyErr::from)?, &state.extra)?;
         let model_extra = match self.has_extra {
-            true => Some(value.getattr(intern!(py, "__pydantic_extra__"))?),
+            true => Some(self.instance_attributes.get(value, InstanceAttribute::Extra)?),
             false => None,
         };
 
@@ -275,8 +293,9 @@ impl ModelSerializer {
         // The `GeneralFieldsSerializer` makes sure to exclude the value, so any user-defined
         // serializer won't be called.
         if extra.exclude_unset {
-            let fields_set = model
-                .getattr(intern!(py, "__pydantic_fields_set__"))?
+            let fields_set = self
+                .instance_attributes
+                .get(model, InstanceAttribute::FieldsSet)?
                 .cast_into::<PySet>()?;
 
             // if nothing actually unset, avoid copying the dict

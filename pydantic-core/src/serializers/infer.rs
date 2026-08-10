@@ -660,11 +660,59 @@ pub(crate) fn infer_json_key_known<'a, 'py>(
     }
 }
 
-pub(crate) fn get_pydantic_serializer<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, SchemaSerializer>> {
+/// `value.__pydantic_serializer__` (normally the class attribute of a model or Pydantic dataclass instance).
+fn pydantic_serializer_attribute<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     let py = value.py();
-    let py_serializer = value.getattr(intern!(py, "__pydantic_serializer__"))?;
-    py_serializer.cast_into_exact().map_err(Into::into)
+    #[cfg(all(Py_3_11, not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
+    // SAFETY: a valid object and an interned name, GIL held; a new reference or null with an exception set.
+    unsafe {
+        Bound::from_owned_ptr_or_err(
+            py,
+            SERIALIZABLE_TYPES.get_class_attribute(py, value.as_ptr(), intern!(py, "__pydantic_serializer__").as_ptr()),
+        )
+    }
+    #[cfg(not(all(Py_3_11, not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED)))))]
+    value.getattr(intern!(py, "__pydantic_serializer__"))
 }
+
+/// `value.__pydantic_serializer__` as (exactly) a `SchemaSerializer`.
+pub(crate) fn get_pydantic_serializer<'py>(value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, SchemaSerializer>> {
+    pydantic_serializer_attribute(value)?
+        .cast_into_exact()
+        .map_err(Into::into)
+}
+
+/// `hasattr(value, '__pydantic_serializer__')` (errors other than an `AttributeError` swallowed as well).
+pub(crate) fn has_pydantic_serializer(value: &Bound<'_, PyAny>) -> bool {
+    let py = value.py();
+    #[cfg(all(Py_3_11, not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
+    // SAFETY: as above.
+    unsafe {
+        match SERIALIZABLE_TYPES.get_optional_class_attribute(
+            py,
+            value.as_ptr(),
+            intern!(py, "__pydantic_serializer__").as_ptr(),
+        ) {
+            Ok(found) if !found.is_null() => {
+                pyo3::ffi::Py_DECREF(found);
+                true
+            }
+            Ok(_) => false,
+            Err(()) => {
+                // (`hasattr()` semantics as used here: any error means no)
+                pyo3::ffi::PyErr_Clear();
+                false
+            }
+        }
+    }
+    #[cfg(not(all(Py_3_11, not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED)))))]
+    value.hasattr(intern!(py, "__pydantic_serializer__")).unwrap_or(false)
+}
+
+/// How the instances of the classes seen by `get_pydantic_serializer()`/`has_pydantic_serializer()` (values
+/// serialized by inference: `Any` fields, containers of `Any`, duck typing) can be accessed, see `model_instance`.
+#[cfg(all(Py_3_11, not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
+static SERIALIZABLE_TYPES: crate::model_instance::TypeCache<64> = crate::model_instance::TypeCache::new();
 
 /// Serialize `value` as if it had a `__pydantic_serializer__` attribute
 ///
@@ -674,8 +722,8 @@ fn serialize_pydantic_serializable<'py, S: DoSerialize>(
     state: &mut SerializationState<'py>,
     do_serialize: S,
 ) -> Result<S::Ok, S::Error> {
-    let py = value.py();
-    let py_serializer = value.getattr(intern!(py, "__pydantic_serializer__"))?;
+    // (`cast()`, not `cast_exact()`, hence not `get_pydantic_serializer()`)
+    let py_serializer = pydantic_serializer_attribute(value)?;
     call_pydantic_serializer(py_serializer.cast().map_err(Into::into)?, value, state, do_serialize)
 }
 

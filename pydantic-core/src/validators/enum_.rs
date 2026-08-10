@@ -7,6 +7,8 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString, PyType};
 
+use crate::isinstance::isinstance;
+
 use crate::build_tools::{is_strict, py_schema_err};
 use crate::errors::{ErrorType, ValError, ValResult};
 use crate::input::{Input, InputType};
@@ -136,7 +138,7 @@ impl<T: EnumValidateValue> Validator for EnumValidator<T> {
             })?;
             // check enum_value is an instance of the class like
             // https://github.com/python/cpython/blob/v3.12.2/Lib/enum.py#L1148
-            if enum_value.is_instance(class)? {
+            if isinstance(&enum_value, class.as_any())? {
                 return Ok(enum_value.into());
             } else if !enum_value.is(py.None()) {
                 let type_error = PyTypeError::new_err(format!(

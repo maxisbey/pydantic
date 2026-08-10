@@ -277,6 +277,30 @@ pub(crate) unsafe fn has_standard_type_dict(cls: *mut ffi::PyObject) -> bool {
     }
 }
 
+/// `_PyType_Lookup()`: the object `name` (an exact string) is bound to in the namespace of the first class of the
+/// MRO of `tp` having it (a borrowed reference), or null; no descriptor is invoked and no exception is set. Assigns
+/// a version tag to the type on the way if it has none (and one is available).
+#[inline]
+pub(crate) unsafe fn type_lookup(tp: *mut ffi::PyTypeObject, name: *mut ffi::PyObject) -> *mut ffi::PyObject {
+    unsafe { _PyType_Lookup(tp, name) }
+}
+
+/// CPython's generic attribute access slot function for types with a Python `__getattr__()` (see
+/// `GENERIC_GETATTR_HOOK`), or null if it isn't known (yet).
+#[inline]
+pub(crate) fn generic_getattr_hook() -> *mut c_void {
+    GENERIC_GETATTR_HOOK.load(Ordering::Relaxed)
+}
+
+/// The `__getattribute__` descriptor of `object` (i.e. `object.__dict__['__getattribute__']`, the slot wrapper of
+/// `PyObject_GenericGetAttr()`; a borrowed reference living forever, set when the module objects are created).
+#[inline]
+pub(crate) fn object_getattribute_descriptor() -> *mut ffi::PyObject {
+    OBJECT_GETATTRIBUTE_DESCRIPTOR.load(Ordering::Relaxed)
+}
+
+static OBJECT_GETATTRIBUTE_DESCRIPTOR: AtomicPtr<ffi::PyObject> = AtomicPtr::new(std::ptr::null_mut());
+
 /// The `tp_getattro` slot of a type, as an untyped pointer (null if unset).
 #[inline]
 unsafe fn getattro_pointer(tp: *mut ffi::PyTypeObject) -> *mut c_void {
@@ -729,6 +753,19 @@ pub fn make_model_class_lookup_objects<'py>(module: &Bound<'py, PyModule>) -> Py
         intern_once(&ITEMS_STR, c"items", py)?;
         type_descriptor_once(&TYPE_DICT_DESCRIPTOR, &DICT_STR)?;
         type_descriptor_once(&TYPE_GETATTRIBUTE_DESCRIPTOR, &GETATTRIBUTE_STR)?;
+        if OBJECT_GETATTRIBUTE_DESCRIPTOR.load(Ordering::Relaxed).is_null() {
+            let descriptor = _PyType_Lookup(
+                std::ptr::addr_of_mut!(ffi::PyBaseObject_Type),
+                GETATTRIBUTE_STR.load(Ordering::Relaxed),
+            );
+            if descriptor.is_null() {
+                return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                    "the `__getattribute__` descriptor of `object` can't be found",
+                ));
+            }
+            ffi::Py_INCREF(descriptor);
+            OBJECT_GETATTRIBUTE_DESCRIPTOR.store(descriptor, Ordering::Relaxed);
+        }
         // SAFETY: reading a type slot of a valid static type object.
         TYPE_GETATTRO.store(
             getattro_pointer(std::ptr::addr_of_mut!(ffi::PyType_Type)),

@@ -2,6 +2,7 @@ use std::{borrow::Cow, sync::Arc};
 
 use pyo3::{prelude::*, types::PyType};
 
+use crate::isinstance::isinstance;
 use crate::serializers::{
     CombinedSerializer, SerializationState,
     errors::unwrap_ser_error,
@@ -36,7 +37,7 @@ impl PolymorphismTrampoline {
     }
 
     fn is_subclass(&self, value: &Bound<'_, PyAny>) -> PyResult<bool> {
-        Ok(!value.get_type().is(&self.class) && value.is_instance(self.class.bind(value.py()))?)
+        Ok(!value.get_type().is(&self.class) && isinstance(value, self.class.bind(value.py()).as_any())?)
     }
 
     fn serialize<'py, S: DoSerialize>(

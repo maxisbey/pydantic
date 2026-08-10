@@ -9,6 +9,7 @@ use pyo3::{PyTypeInfo, intern};
 use strum::Display;
 use strum_macros::EnumString;
 
+use crate::isinstance::isinstance;
 use crate::url::{PyMultiHostUrl, PyUrl};
 
 #[derive(Debug, Clone)]
@@ -375,46 +376,38 @@ static FALLBACK_ISINSTANCE_CHAIN: &[(ObType, FallbackIsInstanceCheck)] = &[
         value.is_instance_of::<PyMultiHostUrl>()
     }),
     (ObType::Decimal, |lookup, value| {
-        value
-            .is_instance(lookup.decimal_object.bind(value.py()))
-            .unwrap_or(false)
+        isinstance(value, lookup.decimal_object.bind(value.py())).unwrap_or(false)
     }),
     (ObType::Fraction, |lookup, value| {
-        value
-            .is_instance(lookup.fraction_object.bind(value.py()))
-            .unwrap_or(false)
+        isinstance(value, lookup.fraction_object.bind(value.py())).unwrap_or(false)
     }),
     (ObType::Uuid, |lookup, value| {
-        value.is_instance(lookup.uuid_object.bind(value.py())).unwrap_or(false)
+        isinstance(value, lookup.uuid_object.bind(value.py())).unwrap_or(false)
     }),
     (ObType::Enum, |lookup, value| {
-        value.is_instance(lookup.enum_object.bind(value.py())).unwrap_or(false)
+        isinstance(value, lookup.enum_object.bind(value.py())).unwrap_or(false)
     }),
     (ObType::Generator, |lookup, value| {
-        value
-            .is_instance(lookup.generator_object.bind(value.py()))
-            .unwrap_or(false)
+        isinstance(value, lookup.generator_object.bind(value.py())).unwrap_or(false)
     }),
     (ObType::Path, |lookup, value| {
-        value.is_instance(lookup.path_object.bind(value.py())).unwrap_or(false)
+        isinstance(value, lookup.path_object.bind(value.py())).unwrap_or(false)
     }),
     (ObType::Pattern, |lookup, value| {
-        value
-            .is_instance(lookup.pattern_object.bind(value.py()))
-            .unwrap_or(false)
+        isinstance(value, lookup.pattern_object.bind(value.py())).unwrap_or(false)
     }),
     (ObType::Complex, |_, value| value.is_instance_of::<PyComplex>()),
     (ObType::Ipv4Address, |lookup, value| {
-        value.is_instance(lookup.ipv4_address.bind(value.py())).unwrap_or(false)
+        isinstance(value, lookup.ipv4_address.bind(value.py())).unwrap_or(false)
     }),
     (ObType::Ipv6Address, |lookup, value| {
-        value.is_instance(lookup.ipv6_address.bind(value.py())).unwrap_or(false)
+        isinstance(value, lookup.ipv6_address.bind(value.py())).unwrap_or(false)
     }),
     (ObType::Ipv4Network, |lookup, value| {
-        value.is_instance(lookup.ipv4_network.bind(value.py())).unwrap_or(false)
+        isinstance(value, lookup.ipv4_network.bind(value.py())).unwrap_or(false)
     }),
     (ObType::Ipv6Network, |lookup, value| {
-        value.is_instance(lookup.ipv6_network.bind(value.py())).unwrap_or(false)
+        isinstance(value, lookup.ipv6_network.bind(value.py())).unwrap_or(false)
     }),
 ];
 
@@ -431,10 +424,7 @@ fn is_dataclass(op_value: Option<&Bound<'_, PyAny>>) -> bool {
 
 fn is_pydantic_serializable(op_value: Option<&Bound<'_, PyAny>>) -> bool {
     if let Some(value) = op_value {
-        value
-            .hasattr(intern!(value.py(), "__pydantic_serializer__"))
-            .unwrap_or(false)
-            && !value.is_instance_of::<PyType>()
+        crate::serializers::infer::has_pydantic_serializer(value) && !value.is_instance_of::<PyType>()
     } else {
         false
     }
