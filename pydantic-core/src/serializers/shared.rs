@@ -48,8 +48,12 @@ macro_rules! combined_serializer {
         find_only: {$($builder:path;)*}
         both: {$($b_key:ident: $b_serializer:path;)*}
     ) => {
+        // (`repr(u8)`: an explicit tag byte, read as such by every `match` dispatching on the serializer -- rather
+        // than a discriminant the compiler is free to encode in a niche of the largest variant whenever the sizes
+        // line up for it, which takes several instructions to decode on each of these very frequent dispatches)
         #[derive(Debug)]
         #[enum_dispatch]
+        #[repr(u8)]
         pub enum CombinedSerializer {
             $($e_key($e_serializer),)*
             $($b_key($b_serializer),)*

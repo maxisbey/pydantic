@@ -387,10 +387,11 @@ pub struct LookupPathCollection {
 #[allow(clippy::missing_fields_in_debug)]
 impl fmt::Debug for LookupPathCollection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LookupPathCollection")
-            .field("by_name", &self.by_name)
-            .field("by_alias", &self.by_alias)
-            .finish()
+        crate::tools::debug_struct(
+            f,
+            "LookupPathCollection",
+            &[("by_name", &self.by_name), ("by_alias", &self.by_alias)],
+        )
     }
 }
 

@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::string::ToString;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
@@ -110,13 +110,36 @@ pub(super) enum FieldsMode {
     TypedDictAllow,
 }
 
+/// Field name -> index into the `fields` of a `GeneralFieldsSerializer`, for keys that don't turn up in schema order:
+/// derived from the fields the first time such a key does turn up (usually never), not at build / import time.
+struct NameIndex(OnceLock<Box<BuildHashMap<Box<str>, usize>>>);
+
+impl NameIndex {
+    fn get(&self, fields: &[SerField], name: &str) -> Option<usize> {
+        let map = self.0.get_or_init(|| {
+            let mut map: BuildHashMap<Box<str>, usize> = build_map_with_capacity(fields.len());
+            for (index, field) in fields.iter().enumerate() {
+                map.insert(Box::from(&*field.key), index);
+            }
+            Box::new(map)
+        });
+        map.get(name).copied()
+    }
+}
+
+impl std::fmt::Debug for NameIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NameIndex")
+    }
+}
+
 /// General purpose serializer for fields - used by dataclasses, models and typed_dicts
 #[derive(Debug)]
 pub struct GeneralFieldsSerializer {
-    /// the fields in schema order, which is normally also the order they come in when serializing
+    /// the fields in schema order (unique names), which is normally also the order they come in when serializing
     fields: Vec<SerField>,
-    /// field name -> index into `fields`, for keys that don't turn up in that order
-    by_name: BuildHashMap<PyBackedStr, usize>,
+    /// see `NameIndex`
+    by_name: NameIndex,
     computed_fields: Option<ComputedFields>,
     mode: FieldsMode,
     extra_serializer: Option<Arc<CombinedSerializer>>,
@@ -126,28 +149,17 @@ pub struct GeneralFieldsSerializer {
 }
 
 impl GeneralFieldsSerializer {
-    /// `fields` are given in schema order; should a name repeat, the last definition wins.
+    /// `fields` are given in schema order, under unique names (see `dedup_by_name` otherwise).
     pub(super) fn new(
         fields: Vec<SerField>,
         mode: FieldsMode,
         extra_serializer: Option<Arc<CombinedSerializer>>,
         computed_fields: Option<ComputedFields>,
     ) -> Self {
-        let mut unique_fields: Vec<SerField> = Vec::with_capacity(fields.len());
-        let mut by_name: BuildHashMap<PyBackedStr, usize> = build_map_with_capacity(fields.len());
-        for field in fields {
-            match by_name.get(&*field.key) {
-                Some(&index) => unique_fields[index] = field,
-                None => {
-                    by_name.insert(field.key.clone(), unique_fields.len());
-                    unique_fields.push(field);
-                }
-            }
-        }
-        let required_fields = unique_fields.iter().filter(|f| f.required).count();
+        let required_fields = fields.iter().filter(|f| f.required).count();
         Self {
-            fields: unique_fields,
-            by_name,
+            fields,
+            by_name: NameIndex(OnceLock::new()),
             mode,
             extra_serializer,
             filter: SchemaFilter::default(),
@@ -192,8 +204,8 @@ impl GeneralFieldsSerializer {
         next_index: &mut usize,
     ) -> PyResult<(Option<&SerField>, Bound<'py, PyString>)> {
         let key_str = key.cast::<PyString>()?;
-        match self.by_name.get(key_str.to_str()?) {
-            Some(&index) => {
+        match self.by_name.get(&self.fields, key_str.to_str()?) {
+            Some(index) => {
                 *next_index = index + 1;
                 Ok((Some(&self.fields[index]), key_str.clone()))
             }
@@ -441,6 +453,23 @@ impl TypeSerializer for GeneralFieldsSerializer {
     fn get_name(&self) -> &'static str {
         "general-fields"
     }
+}
+
+/// Keep one field per name: the last one given, in the position of the first -- for fields listed rather than
+/// keyed by name in the schema (names hardly ever repeat even then).
+pub(super) fn dedup_by_name(fields: &mut Vec<SerField>) {
+    let repeats = |fields: &[SerField], i: usize| fields[..i].iter().any(|f| *f.key == *fields[i].key);
+    if (1..fields.len()).all(|i| !repeats(fields, i)) {
+        return;
+    }
+    let mut unique: Vec<SerField> = Vec::with_capacity(fields.len());
+    for field in fields.drain(..) {
+        match unique.iter().position(|f| *f.key == *field.key) {
+            Some(index) => unique[index] = field,
+            None => unique.push(field),
+        }
+    }
+    *fields = unique;
 }
 
 /// (for keys `find_field` has already vetted as strings)

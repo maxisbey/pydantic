@@ -22,6 +22,17 @@ use jiter::{StringCacheMode, cached_py_string};
 pub type BuildHashMap<K, V> = HashMap<K, V, BuildHasherDefault<AHasher>>;
 pub type BuildHashSet<K> = HashSet<K, BuildHasherDefault<AHasher>>;
 
+/// `f.debug_struct(name)` with these fields, exactly what a `.field()` chain (or `#[derive(Debug)]`) prints -- through
+/// one dynamic call site instead of the field types' `Debug` code inlined field by field into each such impl.
+#[inline(never)]
+pub fn debug_struct(f: &mut fmt::Formatter<'_>, name: &str, fields: &[(&str, &dyn fmt::Debug)]) -> fmt::Result {
+    let mut d = f.debug_struct(name);
+    for (field, value) in fields {
+        d.field(field, value);
+    }
+    d.finish()
+}
+
 pub fn build_map_with_capacity<K, V>(capacity: usize) -> BuildHashMap<K, V> {
     BuildHashMap::with_capacity_and_hasher(capacity, BuildHasherDefault::default())
 }

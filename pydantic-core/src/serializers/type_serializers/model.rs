@@ -104,13 +104,17 @@ pub struct ModelSerializer {
 #[allow(clippy::missing_fields_in_debug)]
 impl std::fmt::Debug for ModelSerializer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ModelSerializer")
-            .field("class", &self.class)
-            .field("serializer", &self.serializer)
-            .field("has_extra", &self.has_extra)
-            .field("root_model", &self.root_model)
-            .field("name", &self.name)
-            .finish()
+        crate::tools::debug_struct(
+            f,
+            "ModelSerializer",
+            &[
+                ("class", &self.class),
+                ("serializer", &self.serializer),
+                ("has_extra", &self.has_extra),
+                ("root_model", &self.root_model),
+                ("name", &self.name),
+            ],
+        )
     }
 }
 

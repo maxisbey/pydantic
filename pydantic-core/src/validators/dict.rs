@@ -35,15 +35,19 @@ pub struct DictValidator {
 #[allow(clippy::missing_fields_in_debug)]
 impl std::fmt::Debug for DictValidator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DictValidator")
-            .field("strict", &self.strict)
-            .field("key_validator", &self.key_validator)
-            .field("value_validator", &self.value_validator)
-            .field("min_length", &self.min_length)
-            .field("max_length", &self.max_length)
-            .field("fail_fast", &self.fail_fast)
-            .field("name", &self.name)
-            .finish()
+        crate::tools::debug_struct(
+            f,
+            "DictValidator",
+            &[
+                ("strict", &self.strict),
+                ("key_validator", &self.key_validator),
+                ("value_validator", &self.value_validator),
+                ("min_length", &self.min_length),
+                ("max_length", &self.max_length),
+                ("fail_fast", &self.fail_fast),
+                ("name", &self.name),
+            ],
+        )
     }
 }
 

@@ -65,18 +65,22 @@ pub struct ModelValidator {
 #[allow(clippy::missing_fields_in_debug)]
 impl std::fmt::Debug for ModelValidator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ModelValidator")
-            .field("revalidate", &self.revalidate)
-            .field("validator", &self.validator)
-            .field("class", &self.class)
-            .field("generic_origin", &self.generic_origin)
-            .field("post_init", &self.post_init)
-            .field("frozen", &self.frozen)
-            .field("custom_init", &self.custom_init)
-            .field("root_model", &self.root_model)
-            .field("undefined", &self.undefined)
-            .field("name", &self.name)
-            .finish()
+        crate::tools::debug_struct(
+            f,
+            "ModelValidator",
+            &[
+                ("revalidate", &self.revalidate),
+                ("validator", &self.validator),
+                ("class", &self.class),
+                ("generic_origin", &self.generic_origin),
+                ("post_init", &self.post_init),
+                ("frozen", &self.frozen),
+                ("custom_init", &self.custom_init),
+                ("root_model", &self.root_model),
+                ("undefined", &self.undefined),
+                ("name", &self.name),
+            ],
+        )
     }
 }
 

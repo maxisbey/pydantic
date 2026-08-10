@@ -18,15 +18,45 @@ use super::{
     py_err_se_err,
 };
 
-#[derive(Debug)]
 pub struct LiteralSerializer {
-    expected_int: Box<BuildHashSet<i64>>,
-    expected_str: Box<BuildHashSet<String>>,
+    /// (both `None` rather than empty: most literals expect values of one kind only, and even an empty boxed set
+    /// is an allocation to make at build and to free)
+    expected_int: Option<Box<BuildHashSet<i64>>>,
+    expected_str: Option<Box<BuildHashSet<String>>>,
     expected_py: Option<Py<PyList>>,
     name: String,
     /// the exact `str` objects among the expected values (whose strings are all in `expected_str`): the value
     /// mostly *is* one of these, which is quicker to see than to look its string up
     expected_str_objects: Box<[Py<PyString>]>,
+}
+
+/// (an absent set printed as the empty set it stands for)
+struct OrEmpty<'a, T>(&'a Option<Box<BuildHashSet<T>>>);
+
+impl<T: std::fmt::Debug> std::fmt::Debug for OrEmpty<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(set) => set.fmt(f),
+            None => f.write_str("{}"),
+        }
+    }
+}
+
+// (what `#[derive(Debug)]` printed while the sets were always there)
+impl std::fmt::Debug for LiteralSerializer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        crate::tools::debug_struct(
+            f,
+            "LiteralSerializer",
+            &[
+                ("expected_int", &OrEmpty(&self.expected_int)),
+                ("expected_str", &OrEmpty(&self.expected_str)),
+                ("expected_py", &self.expected_py),
+                ("name", &self.name),
+                ("expected_str_objects", &self.expected_str_objects),
+            ],
+        )
+    }
 }
 
 impl BuildSerializer for LiteralSerializer {
@@ -44,13 +74,13 @@ impl BuildSerializer for LiteralSerializer {
         }
         let mut expected_int = BuildHashSet::default();
         let mut expected_str = BuildHashSet::default();
-        let mut expected_str_objects = Vec::new();
+        let mut expected_str_objects = Vec::with_capacity(expected.len());
         let py = expected.py();
         // only created if needed (bools and non int/str values)
         let mut expected_py: Option<Bound<'_, PyList>> = None;
-        let mut repr_args: Vec<String> = Vec::with_capacity(expected.len());
+        let mut repr_args: Vec<Bound<'_, PyString>> = Vec::with_capacity(expected.len());
         for item in expected {
-            repr_args.push(item.repr()?.to_cow()?.into_owned());
+            repr_args.push(item.repr()?);
             if let Ok(bool) = item.cast::<PyBool>() {
                 expected_py.get_or_insert_with(|| PyList::empty(py)).append(bool)?;
             } else if let Some(int) = extract_int(&item) {
@@ -67,12 +97,12 @@ impl BuildSerializer for LiteralSerializer {
 
         Ok(Arc::new(
             Self {
-                expected_int: Box::new(expected_int),
-                expected_str: Box::new(expected_str),
+                expected_int: (!expected_int.is_empty()).then(|| Box::new(expected_int)),
+                expected_str: (!expected_str.is_empty()).then(|| Box::new(expected_str)),
                 expected_py: expected_py.map(Into::into),
                 name: composed_name(
                     Self::EXPECTED_TYPE,
-                    &repr_args.iter().map(String::as_str).collect::<Vec<_>>(),
+                    &repr_args.iter().map(|r| r.to_str()).collect::<PyResult<Vec<_>>>()?,
                     ",",
                 ),
                 expected_str_objects: expected_str_objects.into_boxed_slice(),
@@ -109,18 +139,18 @@ impl LiteralSerializer {
                 let exact_str = unsafe { value.cast_unchecked::<PyString>() }.clone();
                 return Ok(OutputValue::OkStr(exact_str));
             }
-            if !self.expected_int.is_empty()
+            if let Some(expected_int) = &self.expected_int
                 && !value.is_instance_of::<PyBool>()
                 && let Some(int) = extract_int(value)
-                && self.expected_int.contains(&int)
+                && expected_int.contains(&int)
             {
                 return Ok(OutputValue::OkInt(int));
             }
-            if !self.expected_str.is_empty()
+            if let Some(expected_str) = &self.expected_str
                 && let Ok(py_str) = value.cast::<PyString>()
             {
                 let s = py_str.to_str()?;
-                if self.expected_str.contains(s) {
+                if expected_str.contains(s) {
                     // the value as an exact `str` - which it mostly is already
                     let exact_str = match py_str.is_exact_instance_of::<PyString>() {
                         true => py_str.clone(),
