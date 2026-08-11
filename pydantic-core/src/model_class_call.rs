@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use pyo3::ffi;
 use pyo3::prelude::*;
 
-use crate::model_class_lookup::{consistent_lookups, type_lookup};
+use crate::model_class_lookup::{SCHEMA_VALIDATOR_METHODS, consistent_lookups, type_lookup};
 
 /// The interned `'__init__'` string (set by `init_statics()`, lives forever).
 static INIT_STR: AtomicPtr<ffi::PyObject> = AtomicPtr::new(std::ptr::null_mut());
@@ -47,11 +47,32 @@ static OBJECT_NEW: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 /// whose `__init__` is a plain function (null until then, which just keeps the fast lane closed).
 static SLOT_TP_INIT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
+/// `BaseModel.__init__` (the genuine function, a strong reference kept forever) and the objects `base_model_init()`
+/// -- doing what it does natively -- needs, all set by `_register_base_model_init()`; null until then, which keeps
+/// that lane closed.
+static BASE_MODEL_INIT: AtomicPtr<ffi::PyObject> = AtomicPtr::new(std::ptr::null_mut());
+/// Its code object as registered (a strong reference kept forever): the function is that function as long as its
+/// `__code__` is this (assigning it, as code reloaders do, being the one way to change what it does in place).
+static BASE_MODEL_INIT_CODE: AtomicPtr<ffi::PyObject> = AtomicPtr::new(std::ptr::null_mut());
+/// The message of the warning `BaseModel.__init__` emits when validation returns another object than the instance
+/// (a `str`, strong reference kept forever).
+static NOT_SELF_WARNING: AtomicPtr<ffi::PyObject> = AtomicPtr::new(std::ptr::null_mut());
+/// The `SchemaValidator` type object (borrowed, lives as long as the module).
+static SCHEMA_VALIDATOR_TYPE: AtomicPtr<ffi::PyTypeObject> = AtomicPtr::new(std::ptr::null_mut());
+/// The interned `'__pydantic_validator__'` and `'__getattribute__'` strings (strong references kept forever).
+static VALIDATOR_STR: AtomicPtr<ffi::PyObject> = AtomicPtr::new(std::ptr::null_mut());
+static GETATTRIBUTE_STR: AtomicPtr<ffi::PyObject> = AtomicPtr::new(std::ptr::null_mut());
+/// `object.__getattribute__` as found in the namespace of `object` (its slot wrapper descriptor, borrowed, static).
+static OBJECT_GETATTRIBUTE: AtomicPtr<ffi::PyObject> = AtomicPtr::new(std::ptr::null_mut());
+
 /// What `model_class_vectorcall()` needs to know about a class, remembered per class for as long as its type version
 /// tag is unchanged (see `ClassCache`).
 struct Resolved {
     /// `__init__` as found in the MRO (borrowed), a plain Python function; null if it isn't one (or is missing).
     init: *mut ffi::PyObject,
+    /// The class-level `__pydantic_validator__` (borrowed) when `base_model_init()` may be used for this class --
+    /// it is the genuine `SchemaValidator` and `__getattribute__` is `object`'s, see `new_and_init()` -- else null.
+    native_validator: *mut ffi::PyObject,
 }
 
 /// One entry of `ClassCache`.
@@ -60,13 +81,14 @@ struct ClassEntry {
     /// The type version tag the entry was filled at; 0: empty.
     version: AtomicU32,
     init: AtomicPtr<ffi::PyObject>,
+    native_validator: AtomicPtr<ffi::PyObject>,
 }
 
 /// A small direct-mapped cache of `Resolved` per class, keyed by the class and its type version tag: what names
 /// resolve to in the MRO of a class only changes when the class or a base is modified, which resets the tag of the
 /// class and of all its subclasses (`PyType_Modified()`; tags are never reused) -- what CPython's own type attribute
-/// cache relies on. This one saves the probe of that cache (and the reference count traffic on what it finds)
-/// per instantiation. Non-free-threaded builds only (the GIL serializes everything here).
+/// cache relies on. This one saves the three probes of that cache (and the reference count traffic on what they
+/// find) per instantiation. Non-free-threaded builds only (the GIL serializes everything here).
 struct ClassCache {
     entries: [ClassEntry; CLASS_CACHE_SIZE],
 }
@@ -79,6 +101,7 @@ const EMPTY_CLASS_ENTRY: ClassEntry = ClassEntry {
     tp: AtomicPtr::new(std::ptr::null_mut()),
     version: AtomicU32::new(0),
     init: AtomicPtr::new(std::ptr::null_mut()),
+    native_validator: AtomicPtr::new(std::ptr::null_mut()),
 };
 
 static CLASS_CACHE: ClassCache = ClassCache {
@@ -102,6 +125,7 @@ impl ClassCache {
         if version != 0 && entry.tp.load(Ordering::Relaxed) == tp && unsafe { (*tp).tp_version_tag } == version {
             Some(Resolved {
                 init: entry.init.load(Ordering::Relaxed),
+                native_validator: entry.native_validator.load(Ordering::Relaxed),
             })
         } else {
             None
@@ -114,18 +138,42 @@ impl ClassCache {
     #[cold]
     unsafe fn resolve(&self, tp: *mut ffi::PyTypeObject) -> Option<Resolved> {
         unsafe {
-            // (borrowed; the pointer stays valid for as long as the version tag it was found under is that of the
-            // class, only a modification of a namespace along the MRO -- which resets it -- releasing it)
-            let ([mut init], version) = consistent_lookups(tp, [INIT_STR.load(Ordering::Relaxed)])?;
+            // (all borrowed; the pointers stay valid for as long as the version tag they were found under is that
+            // of the class, only a modification of a namespace along the MRO -- which resets it -- releasing them)
+            let base_model_init = BASE_MODEL_INIT.load(Ordering::Acquire);
+            let ([mut init, validator, getattribute], version) = if base_model_init.is_null() {
+                // (nothing registered for the native lane: `__init__` is all there is to know)
+                let ([init], version) = consistent_lookups(tp, [INIT_STR.load(Ordering::Relaxed)])?;
+                ([init, std::ptr::null_mut(), std::ptr::null_mut()], version)
+            } else {
+                consistent_lookups(
+                    tp,
+                    [
+                        INIT_STR.load(Ordering::Relaxed),
+                        VALIDATOR_STR.load(Ordering::Relaxed),
+                        GETATTRIBUTE_STR.load(Ordering::Relaxed),
+                    ],
+                )?
+            };
             if !init.is_null() && ffi::Py_TYPE(init) != std::ptr::addr_of_mut!(ffi::PyFunction_Type) {
                 init = std::ptr::null_mut();
+            }
+            let mut native_validator = std::ptr::null_mut();
+            if !init.is_null()
+                && is_registered_function(init, &BASE_MODEL_INIT, &BASE_MODEL_INIT_CODE)
+                && !validator.is_null()
+                && ffi::Py_TYPE(validator) == SCHEMA_VALIDATOR_TYPE.load(Ordering::Relaxed)
+                && getattribute == OBJECT_GETATTRIBUTE.load(Ordering::Relaxed)
+            {
+                native_validator = validator;
             }
             let entry = self.entry(tp);
             entry.version.store(0, Ordering::Release);
             entry.tp.store(tp, Ordering::Relaxed);
             entry.init.store(init, Ordering::Relaxed);
+            entry.native_validator.store(native_validator, Ordering::Relaxed);
             entry.version.store(version, Ordering::Release);
-            Some(Resolved { init })
+            Some(Resolved { init, native_validator })
         }
     }
 }
@@ -167,6 +215,85 @@ pub fn init_statics(py: Python<'_>) -> PyResult<()> {
             pointer_of!((*std::ptr::addr_of!(ffi::PyBaseObject_Type)).tp_new),
             Ordering::Relaxed,
         );
+    }
+    Ok(())
+}
+
+/// Whether `function` (a function object) is the registered `registered` one, running the code it was registered with.
+#[inline]
+unsafe fn is_registered_function(
+    function: *mut ffi::PyObject,
+    registered: &AtomicPtr<ffi::PyObject>,
+    registered_code: &AtomicPtr<ffi::PyObject>,
+) -> bool {
+    unsafe {
+        function == registered.load(Ordering::Acquire)
+            && (*function.cast::<ffi::PyFunctionObject>()).func_code == registered_code.load(Ordering::Relaxed)
+    }
+}
+
+/// `_register_base_model_init(init, not_self_warning, /)`: let calling a model class whose `__init__` is `init` --
+/// `BaseModel.__init__` -- validate the keyword arguments into the new instance natively instead of through that
+/// function (see `base_model_init()`, which does exactly what it does), `not_self_warning` being the message of the
+/// `UserWarning` it emits when validation returns another object than the instance. Meant to be called once by
+/// `pydantic.main`, right after the definition of `BaseModel`.
+#[pyfunction]
+pub fn _register_base_model_init(
+    py: Python<'_>,
+    init: &Bound<'_, pyo3::types::PyFunction>,
+    not_self_warning: &Bound<'_, pyo3::types::PyString>,
+) -> PyResult<()> {
+    init_statics(py)?;
+    // SAFETY: creating (and leaking) interned strings and a tuple; storing strong references forever.
+    unsafe {
+        if VALIDATOR_STR.load(Ordering::Relaxed).is_null() {
+            let s = ffi::PyUnicode_InternFromString(c"__pydantic_validator__".as_ptr());
+            if s.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            VALIDATOR_STR.store(s, Ordering::Relaxed);
+        }
+        if GETATTRIBUTE_STR.load(Ordering::Relaxed).is_null() {
+            let s = ffi::PyUnicode_InternFromString(c"__getattribute__".as_ptr());
+            if s.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            GETATTRIBUTE_STR.store(s, Ordering::Relaxed);
+        }
+        let object_getattribute = type_lookup(
+            std::ptr::addr_of_mut!(ffi::PyBaseObject_Type),
+            GETATTRIBUTE_STR.load(Ordering::Relaxed),
+        );
+        if object_getattribute.is_null() {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "`object.__getattribute__` can't be found",
+            ));
+        }
+        OBJECT_GETATTRIBUTE.store(object_getattribute, Ordering::Relaxed);
+        SCHEMA_VALIDATOR_TYPE.store(
+            <crate::SchemaValidator as pyo3::type_object::PyTypeInfo>::type_object_raw(py),
+            Ordering::Relaxed,
+        );
+        if !SCHEMA_VALIDATOR_METHODS.recorded() {
+            // (module initialization didn't get to it; never the case in practice)
+            crate::model_class_lookup::record_genuine_schema_methods(py)?;
+        }
+        let message = not_self_warning.clone().into_ptr();
+        let previous = NOT_SELF_WARNING.swap(message, Ordering::Relaxed);
+        if !previous.is_null() {
+            ffi::Py_DECREF(previous);
+        }
+        let code = (*init.as_ptr().cast::<ffi::PyFunctionObject>()).func_code;
+        ffi::Py_INCREF(code);
+        let previous = BASE_MODEL_INIT_CODE.swap(code, Ordering::Relaxed);
+        if !previous.is_null() {
+            ffi::Py_DECREF(previous);
+        }
+        let init = init.clone().into_ptr();
+        let previous = BASE_MODEL_INIT.swap(init, Ordering::Release);
+        if !previous.is_null() {
+            ffi::Py_DECREF(previous);
+        }
     }
     Ok(())
 }
@@ -261,9 +388,13 @@ unsafe fn new_and_init(
 ) -> *mut ffi::PyObject {
     unsafe {
         let init = resolved.init;
-        // A strong reference for the duration of the call, as `slot_tp_init()` holds:
+        let validator = resolved.native_validator;
+        // Strong references for the duration of the call (as `slot_tp_init()` holds on `__init__`), taken before
+        // anything else can run:
         ffi::Py_INCREF(init);
+        ffi::Py_XINCREF(validator);
         if ffi::Py_EnterRecursiveCall(c" while calling a Python object".as_ptr()) != 0 {
+            ffi::Py_XDECREF(validator);
             ffi::Py_DECREF(init);
             return std::ptr::null_mut();
         }
@@ -273,6 +404,7 @@ unsafe fn new_and_init(
         let obj = object_new(tp, EMPTY_TUPLE.load(Ordering::Relaxed), std::ptr::null_mut());
         if obj.is_null() {
             ffi::Py_LeaveRecursiveCall();
+            ffi::Py_XDECREF(validator);
             ffi::Py_DECREF(init);
             return std::ptr::null_mut();
         }
@@ -281,6 +413,29 @@ unsafe fn new_and_init(
         // the `__init__` found in the MRO of that same type (`init`, a function: called unbound with the instance
         // prepended to the arguments):
         debug_assert!(ffi::Py_TYPE(obj) == tp);
+        // `BaseModel.__init__(obj, **kwargs)` natively when `init` is (still) that function running that code, what
+        // its `self.__pydantic_validator__` will be is known without looking it up -- the genuine `__getattribute__`
+        // finds no instance `__dict__` on a new object hence returns the class attribute as found in the MRO, unless
+        // it is a descriptor, which a `SchemaValidator` isn't -- and is the genuine `SchemaValidator` (else that
+        // attribute lookup, or the `validate_python()` implementation involved, or what stands in for it while a
+        // model is incomplete, is Python code possibly depending on the frame), and its `validate_python` is the
+        // genuine method (not, say, a wrapper patched over it on the class, which is to be called then):
+        if !validator.is_null()
+            && nargs == 0
+            && is_registered_function(init, &BASE_MODEL_INIT, &BASE_MODEL_INIT_CODE)
+            && SCHEMA_VALIDATOR_METHODS.genuine()
+        {
+            let result = base_model_init(obj, validator, args, kwnames);
+            ffi::Py_DECREF(validator);
+            ffi::Py_LeaveRecursiveCall();
+            ffi::Py_DECREF(init);
+            if result != 0 {
+                ffi::Py_DECREF(obj);
+                return std::ptr::null_mut();
+            }
+            return obj;
+        }
+        ffi::Py_XDECREF(validator);
         let kwnames = if !kwnames.is_null() && ffi::PyTuple_GET_SIZE(kwnames) == 0 {
             // (what the packing into a dict and back makes of it)
             std::ptr::null_mut()
@@ -328,6 +483,111 @@ unsafe fn new_and_init(
         ffi::Py_DECREF(res);
         obj
     }
+}
+
+/// What `BaseModel.__init__(self, /, **data)` does, for the new instance `obj` whose `self.__pydantic_validator__`
+/// is known to be `validator`, the genuine `SchemaValidator` of the class (see the caller), and the keyword arguments
+/// `values` named `kwnames` (null or a non-empty tuple of `str`), minus the Python frame:
+///
+/// ```python
+/// def __init__(self, /, **data: Any) -> None:
+///     __tracebackhide__ = True
+///     validated_self = self.__pydantic_validator__.validate_python(data, self_instance=self)
+///     if self is not validated_self:
+///         warnings.warn(<not_self_warning>, stacklevel=2)
+/// ```
+///
+/// i.e. `data` is a new dict of the keyword arguments in their order, the Rust method behind `validate_python()` is
+/// called directly, and the warning is a `UserWarning` attributed to the frame calling the class (what `stacklevel=2`
+/// designates from within `__init__`). Returns 0, or -1 with an exception set.
+///
+/// Observable differences, all about the frame that doesn't exist any more: tracebacks of exceptions raised by the
+/// validation lack the `__init__` entry (which `__tracebackhide__` asks traceback printers to hide anyway),
+/// `sys.settrace()`/`sys.setprofile()`/`sys.monitoring` get no events for it (nor for the `validate_python` call),
+/// and code called during validation sees one frame less on the stack.
+unsafe fn base_model_init(
+    obj: *mut ffi::PyObject,
+    validator: *mut ffi::PyObject,
+    values: *const *mut ffi::PyObject,
+    kwnames: *mut ffi::PyObject,
+) -> std::ffi::c_int {
+    unsafe {
+        // `**data`:
+        let data = ffi::PyDict_New();
+        if data.is_null() {
+            return -1;
+        }
+        if !kwnames.is_null() {
+            for i in 0..ffi::PyTuple_GET_SIZE(kwnames) {
+                if ffi::PyDict_SetItem(data, ffi::PyTuple_GET_ITEM(kwnames, i), *values.add(i as usize)) != 0 {
+                    ffi::Py_DECREF(data);
+                    return -1;
+                }
+            }
+        }
+        // `self.__pydantic_validator__.validate_python(data, self_instance=self)`:
+        let result = schema_validator_validate_python(validator, data, obj);
+        ffi::Py_DECREF(data);
+        if result.is_null() {
+            return -1;
+        }
+        // `if self is not validated_self: warnings.warn(...)`:
+        let mut status = 0;
+        if result != obj {
+            let message = ffi::PyUnicode_AsUTF8(NOT_SELF_WARNING.load(Ordering::Relaxed));
+            status = if message.is_null() {
+                -1
+            } else {
+                ffi::PyErr_WarnEx(ffi::PyExc_UserWarning, message, 1)
+            };
+        }
+        ffi::Py_DECREF(result);
+        status
+    }
+}
+
+/// `SchemaValidator.validate_python(validator, data, self_instance=obj)` on the genuine class, through the Rust
+/// method directly -- entered like PyO3 enters its own methods (thread marked attached, deferred reference count
+/// operations applied, Rust panics turned into `PanicException`): a new reference, or null with an exception set.
+unsafe fn schema_validator_validate_python(
+    validator: *mut ffi::PyObject,
+    data: *mut ffi::PyObject,
+    obj: *mut ffi::PyObject,
+) -> *mut ffi::PyObject {
+    /// (in the shape of a `METH_FASTCALL | METH_KEYWORDS` method of the validator taking `data` and `obj`)
+    unsafe fn validate(
+        py: Python<'_>,
+        validator: *mut ffi::PyObject,
+        args: *const *mut ffi::PyObject,
+        _nargs: ffi::Py_ssize_t,
+        _kwnames: *mut ffi::PyObject,
+    ) -> PyResult<*mut ffi::PyObject> {
+        // SAFETY: see the enclosing function; `args` points to `data` and `obj`.
+        unsafe {
+            let validator = Bound::ref_from_ptr(py, &validator).cast_unchecked::<crate::SchemaValidator>();
+            let data = Bound::ref_from_ptr(py, &*args);
+            let obj = Bound::ref_from_ptr(py, &*args.add(1));
+            validator
+                .get()
+                .validate_python(
+                    py,
+                    data,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(obj),
+                    jiter::PartialMode::Off,
+                    None,
+                    None,
+                )
+                .map(Py::into_ptr)
+        }
+    }
+    let trampoline = pyo3::impl_::trampoline::get_trampoline_function!(fastcall_cfunction_with_keywords, validate);
+    let args = [data, obj];
+    // SAFETY (caller): the GIL is held, the pointers are valid, `validator` is a `SchemaValidator`.
+    unsafe { trampoline(validator, args.as_ptr(), 2, std::ptr::null_mut()) }
 }
 
 /// What the interpreter does to call `cls` when it has no vectorcall function (`_PyObject_MakeTpCall()`): the

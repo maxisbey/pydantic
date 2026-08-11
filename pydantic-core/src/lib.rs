@@ -173,6 +173,7 @@ pub mod _pydantic_core {
         #[cfg(all(Py_3_12, not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
         {
             model_class_call::init_statics(m.py())?;
+            m.add_function(wrap_pyfunction!(model_class_call::_register_base_model_init, m)?)?;
         }
         #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
         m.add_class::<model_namespace_dict::ModelNamespaceDict>()?;
@@ -181,6 +182,8 @@ pub mod _pydantic_core {
             validators::install_fast_methods(m.py())?;
             serializers::install_fast_methods(m.py())?;
         }
+        #[cfg(all(Py_3_12, not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
+        model_class_lookup::record_genuine_schema_methods(m.py())?;
         Ok(())
     }
 }

@@ -1845,6 +1845,17 @@ _register_model_setattr = getattr(pydantic_core._pydantic_core, '_register_model
 if _register_model_setattr is not None:  # pragma: no branch
     _register_model_setattr(BaseModel, _SIMPLE_SETATTR_HANDLERS['model_field'])
 
+_register_base_model_init = getattr(pydantic_core._pydantic_core, '_register_base_model_init', None)
+if _register_base_model_init is not None:
+    # Instantiating a model class then does what `BaseModel.__init__()` does without going through it (unless it is
+    # overridden or replaced), see the function.
+    _register_base_model_init(
+        BaseModel.__init__,
+        'A custom validator is returning a value other than `self`.\n'
+        "Returning anything other than `self` from a top level model validator isn't supported when validating via `__init__`.\n"
+        f'See the `model_validator` docs (https://pydantic.dev/docs/validation/{version_short()}/concepts/validators/#model-validators) for more details.',
+    )
+
 
 ModelT = TypeVar('ModelT', bound=BaseModel)
 
