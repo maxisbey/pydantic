@@ -403,7 +403,7 @@ impl ModelValidator {
             force_setattr(py, &instance, root_field, output)?;
         } else {
             let (model_dict, model_extra, val_fields_set) = self.validate_model_fields(py, input, state)?;
-            instance = create_class(self.class.bind(py))?;
+            instance = create_bare_instance(self.class.bind(py))?;
             let fields_set = existing_fields_set.unwrap_or(&val_fields_set);
             self.set_instance_attributes(&instance, &model_dict, &model_extra, fields_set)?;
         }
@@ -460,6 +460,35 @@ impl ModelValidator {
         }
         Ok(instance.into())
     }
+}
+
+/// `create_class()` for a model instance whose `__dict__` gets set wholesale right after. The same, except on Python
+/// 3.12, where `object.__new__()` also gives the new instance of a class with a managed `__dict__` its initial (empty)
+/// inline attribute values -- an allocation which setting `__dict__` then turns into a dict, only to replace it: when
+/// `__new__` is `object`'s and the class isn't abstract (all `object_new()` checks with no arguments), allocate the
+/// instance through the `tp_alloc` slot directly, as `object_new()` then does, without those values.
+#[cfg(all(Py_3_12, not(Py_3_13), not(any(PyPy, GraalPy, Py_LIMITED_API))))]
+fn create_bare_instance<'py>(class: &Bound<'py, PyType>) -> PyResult<Bound<'py, PyAny>> {
+    // SAFETY: reading slots of valid type objects and calling the allocation slot as `object_new()` does, GIL held
+    unsafe {
+        let tp = class.as_type_ptr();
+        let object_tp = std::ptr::addr_of!(ffi::PyBaseObject_Type);
+        if (*tp).tp_new.map(|f| f as *const std::ffi::c_void)
+            == (*object_tp).tp_new.map(|f| f as *const std::ffi::c_void)
+            && (*tp).tp_flags & ffi::Py_TPFLAGS_IS_ABSTRACT == 0
+            && (*tp).tp_flags & ffi::Py_TPFLAGS_MANAGED_DICT != 0
+            && let Some(alloc) = (*tp).tp_alloc
+        {
+            return Bound::from_owned_ptr_or_err(class.py(), alloc(tp, 0));
+        }
+    }
+    create_class(class)
+}
+
+#[cfg(not(all(Py_3_12, not(Py_3_13), not(any(PyPy, GraalPy, Py_LIMITED_API)))))]
+#[inline]
+fn create_bare_instance<'py>(class: &Bound<'py, PyType>) -> PyResult<Bound<'py, PyAny>> {
+    create_class(class)
 }
 
 /// based on the following but with the second argument of new_func set to an empty tuple as required
