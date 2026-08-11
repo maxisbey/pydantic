@@ -330,10 +330,36 @@ mod implementation {
         }
     }
 
-    /// Whether `address` lies within the loaded image (shared library or executable) of the interpreter itself.
+    /// Whether `address` -- a `PyGetSetDef` -- lies within the loaded image (shared library or executable) of the
+    /// interpreter itself. The distinct definitions ever asked about are a handful of static tables (memoized: the
+    /// `dladdr()` walk behind the answer isn't cheap, and this runs whenever a class gets (re)established).
     #[cfg(unix)]
     #[cfg_attr(not(Py_3_12), allow(dead_code))]
     fn in_interpreter_image(address: *const c_void) -> bool {
+        const MEMO: usize = 8;
+        /// (address, answer + 1) pairs; 0 = empty. GIL-serialized like everything here.
+        static SEEN: [(AtomicPtr<c_void>, AtomicU8); MEMO] =
+            [const { (AtomicPtr::new(std::ptr::null_mut()), AtomicU8::new(0)) }; MEMO];
+        static NEXT: AtomicU8 = AtomicU8::new(0);
+        for (seen, answer) in &SEEN {
+            match answer.load(Ordering::Acquire) {
+                0 => break,
+                answer if seen.load(Ordering::Relaxed).cast_const() == address => return answer == 2,
+                _ => {}
+            }
+        }
+        let answer = located_in_interpreter_image(address);
+        let slot = &SEEN[NEXT.fetch_add(1, Ordering::Relaxed) as usize % MEMO];
+        slot.1.store(0, Ordering::Relaxed);
+        slot.0.store(address.cast_mut(), Ordering::Relaxed);
+        slot.1.store(if answer { 2 } else { 1 }, Ordering::Release);
+        answer
+    }
+
+    /// The `dladdr()` part of `in_interpreter_image()`.
+    #[cfg(unix)]
+    #[cfg_attr(not(Py_3_12), allow(dead_code))]
+    fn located_in_interpreter_image(address: *const c_void) -> bool {
         #[repr(C)]
         #[allow(clippy::struct_field_names)]
         struct DlInfo {
@@ -385,24 +411,42 @@ mod implementation {
         #[inline]
         unsafe fn access(&self, py: Python<'_>, tp: *mut ffi::PyTypeObject) -> Resolved {
             unsafe {
-                let tag = version_tag(tp);
-                if tag != 0 && tag == self.tag.load(Ordering::Acquire) && tp == self.class.load(Ordering::Relaxed) {
+                match self.hit(tp, version_tag(tp)) {
+                    Some(resolved) => resolved,
+                    None => self.miss(py, tp),
+                }
+            }
+        }
+
+        /// What this entry remembers for `tp` if it is about `tp` under `tag`, its current version tag.
+        #[inline]
+        unsafe fn hit(&self, tp: *mut ffi::PyTypeObject, tag: u32) -> Option<Resolved> {
+            (tag != 0 && tag == self.tag.load(Ordering::Acquire) && tp == self.class.load(Ordering::Relaxed)).then(
+                || {
                     let access = match self.access.load(Ordering::Relaxed) {
                         2 => Access::Direct,
                         1 => Access::DirectSet,
                         _ => Access::Generic,
                     };
-                    return (
+                    (
                         access,
                         std::array::from_fn(|i| self.descriptors[i].load(Ordering::Relaxed)),
                         DictDescriptor {
                             plain_setter: self.plain_dict.load(Ordering::Relaxed) != 0,
                             generic_getter: self.dict_generic.load(Ordering::Relaxed),
                         },
-                    );
-                }
-                self.miss(py, tp)
-            }
+                    )
+                },
+            )
+        }
+
+        /// Whether this entry is the one to (re)fill for `tp` in its set: about `tp` already (under an older version
+        /// tag), or never filled. (Entries about other classes are only compared by address, never looked into: the
+        /// class an entry was filled for may be gone.)
+        #[inline]
+        fn reusable_for(&self, tp: *mut ffi::PyTypeObject) -> bool {
+            let class = self.class.load(Ordering::Relaxed);
+            class == tp || class.is_null()
         }
 
         #[cold]
@@ -685,17 +729,50 @@ mod implementation {
         }
     }
 
-    /// Accessors for the instances of any class, remembering `N` classes (in entries indexed by class address:
-    /// classes sharing an entry evict each other). See the module documentation.
+    /// Accessors for the instances of any class, remembering up to `N` classes: `N / WAYS` sets of `WAYS` entries,
+    /// a class going in the set its address hashes to (a program cycling through more hot classes than that in one
+    /// set re-establishes the evicted ones -- correct, only slower; a direct-mapped table did that for any two hot
+    /// classes sharing a slot, which with hundreds of model classes was the norm). See the module documentation.
     pub struct TypeCache<const N: usize> {
         entries: [Entry; N],
+        /// round-robin victim choice per set, when no entry of the set is stale
+        next_victim: [AtomicU8; N],
     }
+
+    /// Entries per set of a `TypeCache` (all looked at on a lookup: a few loads and compares).
+    const WAYS: usize = 4;
 
     impl<const N: usize> AccessSource for TypeCache<N> {
         #[inline]
         unsafe fn access(&self, py: Python<'_>, tp: *mut ffi::PyTypeObject) -> Resolved {
-            // (type objects are at least 16-bytes aligned and hundreds of bytes long)
-            unsafe { self.entries[(tp as usize >> 5) % N].access(py, tp) }
+            const { assert!(N >= WAYS && N.is_multiple_of(WAYS)) };
+            // (type objects are large and allocated all over the heap: a multiplicative hash of the address)
+            let hash = ((tp as usize) >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64 as usize);
+            let set = (hash >> 16) % (N / WAYS) * WAYS;
+            // SAFETY: caller contract (`tp` valid, GIL held)
+            unsafe {
+                let tag = version_tag(tp);
+                for way in 0..WAYS {
+                    if let Some(resolved) = self.entries[set + way].hit(tp, tag) {
+                        return resolved;
+                    }
+                }
+                self.miss(py, tp, set)
+            }
+        }
+    }
+
+    impl<const N: usize> TypeCache<N> {
+        #[cold]
+        unsafe fn miss(&self, py: Python<'_>, tp: *mut ffi::PyTypeObject, set: usize) -> Resolved {
+            unsafe {
+                // the entry to (re)fill: the one about `tp` or an empty one if any, else each of the set in turn
+                let way = match (0..WAYS).find(|&way| self.entries[set + way].reusable_for(tp)) {
+                    Some(way) => way,
+                    None => self.next_victim[set].fetch_add(1, Ordering::Relaxed) as usize % WAYS,
+                };
+                self.entries[set + way].miss(py, tp)
+            }
         }
     }
 
@@ -709,6 +786,7 @@ mod implementation {
         pub const fn new() -> Self {
             Self {
                 entries: [Entry::EMPTY; N],
+                next_victim: [const { AtomicU8::new(0) }; N],
             }
         }
 
