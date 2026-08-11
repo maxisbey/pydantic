@@ -10,7 +10,7 @@ use pyo3::{PyTraverseError, PyVisit, intern};
 
 use crate::build_tools::{py_schema_err, py_schema_error_type};
 use crate::errors::{ErrorType, SharedString, ValError, ValResult};
-use crate::input::{Input, ValidationMatch};
+use crate::input::{Input, ValidationMatch, py_string_str};
 use crate::py_gc::PyGcTraverse;
 use crate::tools::{BuildHashMap, SchemaDict};
 
@@ -26,7 +26,10 @@ struct BoolLiteral {
     pub false_id: Option<usize>,
 }
 
-#[derive(Debug, Clone)]
+/// Up to how many expected strings the check by identity (a scan) is worth doing before the lookup by value.
+const STR_OBJECTS_MAX: usize = 8;
+
+#[derive(Clone)]
 pub struct LiteralLookup<T: Debug> {
     // Specialized lookups for ints, bools and strings because they
     // (1) are easy to convert between Rust and Python
@@ -35,6 +38,14 @@ pub struct LiteralLookup<T: Debug> {
     expected_bool: Option<BoolLiteral>,
     expected_int: Option<BuildHashMap<i64, usize>>,
     expected_str: Option<BuildHashMap<String, usize>>,
+    /// The expected `str` objects themselves -- if no more than `STR_OBJECTS_MAX` -- each with the id `expected_str`
+    /// maps its value to: an input that *is* one of them (literals in code are interned, so that's the norm for
+    /// values not coming off the wire) is matched by identity, without hashing -- to what the lookup by value finds.
+    expected_str_objects: Vec<(Py<PyString>, usize)>,
+    /// The one entry of `expected_str` when there is just one (a tag: `Literal['x']`): an exact `str` input that
+    /// isn't the object itself then gets its code points compared to it rather than hashed and looked up (derived,
+    /// not part of the `Debug` representation either).
+    single_str: Option<(Box<str>, usize)>,
     // Catch all for hashable types like Enum and bytes (the latter only because it is seldom used)
     expected_py_dict: Option<Py<PyDict>>,
     // Catch all for unhashable types like list
@@ -47,11 +58,30 @@ pub struct LiteralLookup<T: Debug> {
     pub values: Vec<T>,
 }
 
+// (what `#[derive(Debug)]` produced before `expected_str_objects` / `single_str`, which are left out: derived lookup
+// state, the representation being that of the schema)
+#[allow(clippy::missing_fields_in_debug)]
+impl<T: Debug> Debug for LiteralLookup<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LiteralLookup")
+            .field("expected_bool", &self.expected_bool)
+            .field("expected_int", &self.expected_int)
+            .field("expected_str", &self.expected_str)
+            .field("expected_py_dict", &self.expected_py_dict)
+            .field("expected_py_values", &self.expected_py_values)
+            .field("expected_py_primitives", &self.expected_py_primitives)
+            .field("values", &self.values)
+            .finish()
+    }
+}
+
 impl<T: Debug> LiteralLookup<T> {
     pub fn new<'py>(py: Python<'py>, expected: impl Iterator<Item = (Bound<'py, PyAny>, T)>) -> PyResult<Self> {
         let mut expected_bool = BoolLiteral::default();
         let mut expected_int = BuildHashMap::default();
         let mut expected_str: BuildHashMap<String, usize> = BuildHashMap::default();
+        let mut str_objects: Vec<(Bound<'py, PyString>, usize)> = Vec::new();
+        let mut single_str: Option<(Box<str>, usize)> = None;
         // both dicts are created on first use, most literals only need one of them
         let mut expected_py_dict: Option<Bound<'py, PyDict>> = None;
         let mut expected_py_values = Vec::new();
@@ -83,17 +113,32 @@ impl<T: Debug> LiteralLookup<T> {
                     .to_str()
                     .map_err(|_| py_schema_error_type!("error extracting str {k:?}"))?;
                 expected_str.insert(str.to_string(), id);
+                str_objects.push((py_str.clone(), id));
+                single_str = Some((str.into(), id));
                 lazy_dict(py, &mut expected_py_primitives).set_item(&k, id)?;
             } else if lazy_dict(py, &mut expected_py_dict).set_item(&k, id).is_err() {
                 expected_py_values.push((k.as_unbound().clone_ref(py), id));
             }
         }
 
+        // (only the objects whose id is the one found by value: the last of several equal strings)
+        let expected_str_objects = if str_objects.len() <= STR_OBJECTS_MAX {
+            str_objects
+                .into_iter()
+                .filter(|(py_str, id)| py_str.to_str().is_ok_and(|s| expected_str.get(s) == Some(id)))
+                .map(|(py_str, id)| (py_str.unbind(), id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         Ok(Self {
             expected_bool: (expected_bool.true_id.is_some() || expected_bool.false_id.is_some())
                 .then_some(expected_bool),
             expected_int: (!expected_int.is_empty()).then_some(expected_int),
+            single_str: single_str.filter(|_| expected_str.len() == 1),
             expected_str: (!expected_str.is_empty()).then_some(expected_str),
+            expected_str_objects,
             expected_py_dict: expected_py_dict.filter(|d| !d.is_empty()).map(Into::into),
             expected_py_values: (!expected_py_values.is_empty()).then_some(expected_py_values),
             expected_py_primitives: expected_py_primitives.filter(|d| !d.is_empty()).map(Into::into),
@@ -106,6 +151,16 @@ impl<T: Debug> LiteralLookup<T> {
         py: Python<'py>,
         input: &'a I,
     ) -> ValResult<Option<(&'a I, &T)>> {
+        // (an exact `str` -- which it is, being one of these objects -- gets no match as a bool or an int below, and
+        // as a string the one recorded with the object)
+        if !self.expected_str_objects.is_empty()
+            && let Some(py_input) = input.as_python()
+        {
+            let ptr = py_input.as_ptr();
+            if let Some((_, id)) = self.expected_str_objects.iter().find(|(s, _)| s.as_ptr() == ptr) {
+                return Ok(Some((input, &self.values[*id])));
+            }
+        }
         if let Some(expected_bool) = &self.expected_bool
             && let Ok(bool_value) = input.validate_bool(true)
         {
@@ -126,21 +181,33 @@ impl<T: Debug> LiteralLookup<T> {
             }
         }
         if let Some(expected_strings) = &self.expected_str {
-            let validation_result = if input.as_python().is_some() {
-                input.exact_str()
-            } else {
-                // Strings coming from JSON are treated as "strict" but not "exact" for reasons
-                // of parsing types like UUID; see the implementation of `validate_str` for Json
-                // inputs for justification. We might change that eventually, but for now we need
-                // to work around this when loading from JSON
-                // V3 TODO: revisit making this "exact" for JSON inputs
-                input.validate_str(true, false).map(ValidationMatch::into_inner)
-            };
-
-            if let Ok(either_str) = validation_result {
-                let cow = either_str.as_cow()?;
-                if let Some(id) = expected_strings.get(cow.as_ref()) {
+            // What the lookup below comes down to for an exact `str` given where a single string is expected (the
+            // object itself got matched above already): a `str` equal to it matches (anything else going on to the
+            // catch-alls, an undecodable `str` being the same `string_unicode` line error `as_cow()` gives below)
+            if let Some((code_points, id)) = &self.single_str
+                && let Some(py_input) = input.as_python()
+                && let Ok(py_str) = py_input.cast_exact::<PyString>()
+            {
+                if py_string_str(py_str)? == &**code_points {
                     return Ok(Some((input, &self.values[*id])));
+                }
+            } else {
+                let validation_result = if input.as_python().is_some() {
+                    input.exact_str()
+                } else {
+                    // Strings coming from JSON are treated as "strict" but not "exact" for reasons
+                    // of parsing types like UUID; see the implementation of `validate_str` for Json
+                    // inputs for justification. We might change that eventually, but for now we need
+                    // to work around this when loading from JSON
+                    // V3 TODO: revisit making this "exact" for JSON inputs
+                    input.validate_str(true, false).map(ValidationMatch::into_inner)
+                };
+
+                if let Ok(either_str) = validation_result {
+                    let cow = either_str.as_cow()?;
+                    if let Some(id) = expected_strings.get(cow.as_ref()) {
+                        return Ok(Some((input, &self.values[*id])));
+                    }
                 }
             }
         }

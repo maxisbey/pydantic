@@ -402,3 +402,21 @@ def test_enum_for_str() -> None:
     for val in [val_enum, val_str]:
         assert val.validate_python('a') == 'a'
         assert val.validate_python(S.a) == 'a'
+
+
+@pytest.mark.parametrize('expected', [['a'], ['a', 'b'], ['a', 1]], ids=repr)
+def test_lone_surrogate_str_input(expected):
+    """An exact `str` that can't be encoded is the same `string_unicode` line error however many strings are expected
+    (recoverable inside a union), never an exception escaping validation."""
+    v = SchemaValidator(cs.literal_schema(expected))
+    with pytest.raises(ValidationError) as exc_info:
+        v.validate_python('\ud800')
+    assert exc_info.value.errors(include_url=False, include_input=False) == [
+        {
+            'type': 'string_unicode',
+            'loc': (),
+            'msg': 'Input should be a valid string, unable to parse raw data as a unicode string',
+        }
+    ]
+    union = SchemaValidator(cs.union_schema([cs.literal_schema(expected), cs.str_schema()]))
+    assert union.validate_python('\ud800') == '\ud800'
