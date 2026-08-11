@@ -116,13 +116,15 @@ impl TypeSerializer for FormatSerializer {
     #[inline(never)]
     fn to_python(&self, value: &Bound<'_, PyAny>, state: &mut SerializationState<'_>) -> PyResult<Py<PyAny>> {
         if self.when_used.should_use(value, &state.extra) {
+            state.user_code_ahead()?;
             self.call(value).map_err(PydanticSerializationError::new_err)
         } else {
             Ok(value.clone().unbind())
         }
     }
-    fn json_key<'a>(&self, key: &'a Bound<'_, PyAny>, _state: &mut SerializationState<'_>) -> PyResult<Cow<'a, str>> {
+    fn json_key<'a>(&self, key: &'a Bound<'_, PyAny>, state: &mut SerializationState<'_>) -> PyResult<Cow<'a, str>> {
         if self.when_used.should_use_json(key) {
+            state.user_code_ahead()?;
             let py_str = self
                 .call(key)
                 .map_err(PydanticSerializationError::new_err)?
@@ -137,9 +139,10 @@ impl TypeSerializer for FormatSerializer {
         &self,
         value: &Bound<'_, PyAny>,
         serializer: S,
-        _state: &mut SerializationState<'_>,
+        state: &mut SerializationState<'_>,
     ) -> Result<S::Ok, S::Error> {
         if self.when_used.should_use_json(value) {
+            state.user_code_ahead().map_err(py_err_se_err)?;
             match self.call(value) {
                 Ok(v) => {
                     let py_str = v.bind(value.py()).cast().map_err(py_err_se_err)?;
@@ -186,6 +189,7 @@ impl TypeSerializer for ToStringSerializer {
     #[inline(never)]
     fn to_python(&self, value: &Bound<'_, PyAny>, state: &mut SerializationState<'_>) -> PyResult<Py<PyAny>> {
         if self.when_used.should_use(value, &state.extra) {
+            state.user_code_ahead()?;
             serialize_via_str(value, serialize_to_python(value.py()))
         } else {
             Ok(value.clone().unbind())
@@ -194,9 +198,10 @@ impl TypeSerializer for ToStringSerializer {
     fn json_key<'a, 'py>(
         &self,
         key: &'a Bound<'py, PyAny>,
-        _state: &mut SerializationState<'py>,
+        state: &mut SerializationState<'py>,
     ) -> PyResult<Cow<'a, str>> {
         if self.when_used.should_use_json(key) {
+            state.user_code_ahead()?;
             Ok(Cow::Owned(key.str()?.to_string_lossy().into_owned()))
         } else {
             none_json_key()
@@ -206,9 +211,10 @@ impl TypeSerializer for ToStringSerializer {
         &self,
         value: &Bound<'_, PyAny>,
         serializer: S,
-        _state: &mut SerializationState<'_>,
+        state: &mut SerializationState<'_>,
     ) -> Result<S::Ok, S::Error> {
         if self.when_used.should_use_json(value) {
+            state.user_code_ahead().map_err(py_err_se_err)?;
             serialize_via_str(value, serialize_to_json(serializer)).map_err(|e| e.0)
         } else {
             serializer.serialize_none()

@@ -12,7 +12,10 @@ use crate::definitions::DefinitionsBuilder;
 use crate::serializers::PydanticSerializationUnexpectedValue;
 use crate::serializers::SerializationState;
 use crate::serializers::extra::IncludeExclude;
+use crate::serializers::extra::JsonForm;
 use crate::serializers::extra::ScopedSetState;
+use crate::serializers::ser::{PythonSerializer, RawJson};
+use crate::serializers::shared::HumanFormatter;
 use crate::tools::PyHashTable;
 use crate::tools::SchemaDict;
 
@@ -99,18 +102,12 @@ impl TypeSerializer for UnionSerializer {
         serializer: S,
         state: &mut SerializationState<'py>,
     ) -> Result<S::Ok, S::Error> {
-        match self.choices.serialize(
+        let selected = self.choices.serialize(
             value,
-            |comb_serializer, state| comb_serializer.to_python(value, state),
+            |comb_serializer, state| select_json(comb_serializer, value, state),
             state,
-        ) {
-            Ok(Some(v)) => {
-                let state = &mut state.scoped_include_exclude(IncludeExclude::empty());
-                infer_serialize(v.bind(value.py()), serializer, state)
-            }
-            Ok(None) => infer_serialize(value, serializer, state),
-            Err(err) => Err(serde::ser::Error::custom(err.to_string())),
-        }
+        );
+        finish_json(selected, value, serializer, state)
     }
 
     fn get_name(&self) -> &str {
@@ -180,6 +177,9 @@ impl TypeSerializer for TaggedUnionSerializer {
     // (kept out of the `CombinedSerializer` dispatch, which stays a thin switch that way)
     #[inline(never)]
     fn to_python<'py>(&self, value: &Bound<'py, PyAny>, state: &mut SerializationState<'py>) -> PyResult<Py<PyAny>> {
+        if matches!(&*self.discriminator, Discriminator::Function(_)) {
+            state.user_code_ahead()?;
+        }
         self.tagged_union_serialize(
             value,
             |comb_serializer, state| comb_serializer.to_python(value, state),
@@ -205,18 +205,15 @@ impl TypeSerializer for TaggedUnionSerializer {
         serializer: S,
         state: &mut SerializationState<'py>,
     ) -> Result<S::Ok, S::Error> {
-        match self.tagged_union_serialize(
-            value,
-            |comb_serializer, state| comb_serializer.to_python(value, state),
-            state,
-        ) {
-            Ok(Some(v)) => {
-                let state = &mut state.scoped_include_exclude(IncludeExclude::empty());
-                infer_serialize(v.bind(value.py()), serializer, state)
-            }
-            Ok(None) => infer_serialize(value, serializer, state),
-            Err(err) => Err(serde::ser::Error::custom(err.to_string())),
+        if matches!(&*self.discriminator, Discriminator::Function(_)) {
+            state.user_code_ahead().map_err(super::py_err_se_err)?;
         }
+        let selected = self.tagged_union_serialize(
+            value,
+            |comb_serializer, state| select_json(comb_serializer, value, state),
+            state,
+        );
+        finish_json(selected, value, serializer, state)
     }
 
     fn get_name(&self) -> &str {
@@ -514,4 +511,108 @@ fn register_tagged_union_fallback_warning<'py>(value: &Bound<'py, PyAny>, state:
             Some(value.clone().unbind()),
         )
     );
+}
+
+/// What a union choice made of a value being written as JSON: the JSON itself (see `JsonTrial`), or the
+/// JSON-mode Python object to write out by inference.
+enum SelectedJson {
+    Json(Vec<u8>),
+    Python(Py<PyAny>),
+}
+
+/// The union selector for JSON output: in a first (strict) pass, a choice accepting direct instances of the value's
+/// class only is put on trial (see `JsonTrial`) - unless indented output is being written, defaults get excluded
+/// (compared against by `__eq__`) or an earlier trial of it had to be called off - and any choice not selected that
+/// way is tried in Python mode as ever.
+fn select_json<'py>(
+    comb_serializer: &CombinedSerializer,
+    value: &Bound<'py, PyAny>,
+    state: &mut SerializationState<'py>,
+) -> PyResult<SelectedJson> {
+    if state.json_form != JsonForm::Off
+        && state.check == SerCheck::Strict
+        && !state.extra.exclude_defaults
+        && !comb_serializer.json_trial_futile()
+        && comb_serializer
+            .strict_class_gate()
+            .is_some_and(|class| value.get_type().is(class))
+        && let Some(json) = json_trial(comb_serializer, value, state)
+    {
+        return Ok(SelectedJson::Json(json));
+    }
+    comb_serializer.to_python(value, state).map(SelectedJson::Python)
+}
+
+/// Writes `value` out as JSON by `comb_serializer` on the side: that JSON if it completes, `None` if it fails or
+/// gets called off (in which case `comb_serializer` is not put on trial again) - with the state back to what it
+/// was, either way.
+fn json_trial<'py>(
+    comb_serializer: &CombinedSerializer,
+    value: &Bound<'py, PyAny>,
+    state: &mut SerializationState<'py>,
+) -> Option<Vec<u8>> {
+    let mut buffer = std::mem::take(&mut state.json_trial.scratch);
+    buffer.clear();
+    // (rather than growing it in several steps from nothing, for the first trial of a call or a nested one)
+    buffer.reserve(512);
+    let warnings_before = state.warnings.len();
+    let outer_called_off = state.json_trial.enter();
+    let (completed, mut buffer) = match state.json_form {
+        JsonForm::Compact => {
+            let mut ser = PythonSerializer::new(buffer);
+            let result = comb_serializer.serde_serialize(value, &mut ser, state);
+            (result.is_ok(), ser.into_inner())
+        }
+        JsonForm::EscapeNonAscii => {
+            // (the same formatter type -- and serializer instantiation -- as `to_json_bytes()` uses for that)
+            let mut ser = PythonSerializer::with_formatter(buffer, HumanFormatter::new(None, true));
+            let result = comb_serializer.serde_serialize(value, &mut ser, state);
+            (result.is_ok(), ser.into_inner())
+        }
+        JsonForm::Off => unreachable!("no JSON trials unless writing compact JSON"),
+    };
+    let called_off = state.json_trial.leave(outer_called_off);
+    if completed {
+        Some(buffer)
+    } else {
+        state.warnings.truncate(warnings_before);
+        if called_off {
+            comb_serializer.set_json_trial_futile();
+        }
+        buffer.clear();
+        state.json_trial.scratch = buffer;
+        None
+    }
+}
+
+/// Writes out what a union selected for a value being written as JSON (see `SelectedJson`; nothing: the value
+/// itself, by inference).
+fn finish_json<'py, S: serde::ser::Serializer>(
+    selected: PyResult<Option<SelectedJson>>,
+    value: &Bound<'py, PyAny>,
+    serializer: S,
+    state: &mut SerializationState<'py>,
+) -> Result<S::Ok, S::Error> {
+    match selected {
+        Ok(Some(SelectedJson::Json(json))) => {
+            debug_assert!(std::str::from_utf8(&json).is_ok());
+            // SAFETY: JSON output is UTF-8 throughout: made of the UTF-8 forms of `str` objects (or what replaces
+            // one that has none), UTF-8 checked bytes and ASCII (numbers, escapes, punctuation)
+            let result =
+                serde::Serialize::serialize(&RawJson(unsafe { std::str::from_utf8_unchecked(&json) }), serializer);
+            // (the buffer is kept for the next trial)
+            let mut json = json;
+            json.clear();
+            if json.capacity() > state.json_trial.scratch.capacity() {
+                state.json_trial.scratch = json;
+            }
+            result
+        }
+        Ok(Some(SelectedJson::Python(v))) => {
+            let state = &mut state.scoped_include_exclude(IncludeExclude::empty());
+            infer_serialize(v.bind(value.py()), serializer, state)
+        }
+        Ok(None) => infer_serialize(value, serializer, state),
+        Err(err) => Err(serde::ser::Error::custom(err.to_string())),
+    }
 }

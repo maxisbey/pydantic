@@ -16,6 +16,19 @@ macro_rules! tri {
 
 type Result<T> = std::result::Result<T, PythonSerializerError>;
 const TOKEN: &str = "$serde_json::private::Number";
+
+/// Already rendered JSON to be written out as it is, in a value position (by the same route as an arbitrary
+/// precision number's digits).
+pub(crate) struct RawJson<'a>(pub &'a str);
+
+impl Serialize for RawJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut s = tri!(serializer.serialize_struct(TOKEN, 1));
+        tri!(s.serialize_field(TOKEN, self.0));
+        s.end()
+    }
+}
 pub struct PythonSerializer<W, F = CompactFormatter> {
     writer: W,
     formatter: F,

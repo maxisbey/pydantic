@@ -56,6 +56,8 @@ impl TypeSerializer for GeneratorSerializer {
     fn to_python<'py>(&self, value: &Bound<'py, PyAny>, state: &mut SerializationState<'py>) -> PyResult<Py<PyAny>> {
         match value.cast::<PyIterator>() {
             Ok(py_iter) => {
+                // (gets iterated)
+                state.user_code_ahead()?;
                 let py = value.py();
                 match state.extra.mode {
                     SerMode::Json => {
@@ -102,6 +104,8 @@ impl TypeSerializer for GeneratorSerializer {
     ) -> Result<S::Ok, S::Error> {
         match value.cast::<PyIterator>() {
             Ok(py_iter) => {
+                // (gets iterated)
+                state.user_code_ahead().map_err(py_err_se_err)?;
                 let len = value.len().ok();
                 let mut seq = serializer.serialize_seq(len)?;
                 let item_serializer = self.item_serializer.as_ref();

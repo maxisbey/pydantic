@@ -27,7 +27,7 @@ use crate::serializers::type_serializers::any::AnySerializer;
 use crate::tools::{SchemaDict, ascii_str_data, py_err};
 
 use super::errors::se_err_py_err;
-use super::extra::SerializationState;
+use super::extra::{JsonForm, SerializationState};
 use super::infer::{infer_json_key, infer_serialize, infer_to_python};
 use super::ob_type::{IsType, ObType};
 
@@ -280,6 +280,28 @@ impl CombinedSerializer {
             // (does nothing of its own under strict checking)
             CombinedSerializer::PolymorphismTrampoline(trampoline) => trampoline.serializer.strict_class_gate(),
             CombinedSerializer::Prebuilt(prebuilt) => prebuilt.inner_serializer().strict_class_gate(),
+            _ => None,
+        }
+    }
+
+    /// Whether a JSON trial (see there) of this - `strict_class_gate()`d - serializer is known not to complete.
+    pub(crate) fn json_trial_futile(&self) -> bool {
+        self.json_trial_futile_flag()
+            .is_none_or(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub(crate) fn set_json_trial_futile(&self) {
+        if let Some(flag) = self.json_trial_futile_flag() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn json_trial_futile_flag(&self) -> Option<&std::sync::atomic::AtomicBool> {
+        match self {
+            CombinedSerializer::Model(serializer) => Some(serializer.json_trial_futile()),
+            CombinedSerializer::Dataclass(serializer) => Some(serializer.json_trial_futile()),
+            CombinedSerializer::PolymorphismTrampoline(trampoline) => trampoline.serializer.json_trial_futile_flag(),
+            CombinedSerializer::Prebuilt(prebuilt) => prebuilt.inner_serializer().json_trial_futile_flag(),
             _ => None,
         }
     }
@@ -672,26 +694,32 @@ pub(crate) fn to_json_bytes<'py>(
     ensure_ascii: bool,
     expected_json_size: usize,
 ) -> PyResult<Vec<u8>> {
-    let serializer = PydanticSerializer::new(value, serializer, state);
+    let json_form = match (indent, ensure_ascii) {
+        (Some(_), _) => JsonForm::Off,
+        (None, true) => JsonForm::EscapeNonAscii,
+        (None, false) => JsonForm::Compact,
+    };
+    let outer_json_form = std::mem::replace(&mut state.json_form, json_form);
+    let result = {
+        let serializer = PydanticSerializer::new(value, serializer, state);
 
-    let writer: Vec<u8> = Vec::with_capacity(expected_json_size);
+        let writer: Vec<u8> = Vec::with_capacity(expected_json_size);
 
-    let bytes = match (indent, ensure_ascii) {
-        (None, false) => {
-            let mut ser = PythonSerializer::new(writer);
-            serializer.serialize(&mut ser).map_err(se_err_py_err)?;
-            ser.into_inner()
-        }
-        (indent, ensure_ascii) => {
-            let indent = indent.map(|indent| vec![b' '; indent]);
-            let formatter = HumanFormatter::new(indent.as_deref(), ensure_ascii);
-            let mut ser = PythonSerializer::with_formatter(writer, formatter);
-            serializer.serialize(&mut ser).map_err(se_err_py_err)?;
-            ser.into_inner()
+        match (indent, ensure_ascii) {
+            (None, false) => {
+                let mut ser = PythonSerializer::new(writer);
+                serializer.serialize(&mut ser).map(|()| ser.into_inner())
+            }
+            (indent, ensure_ascii) => {
+                let indent = indent.map(|indent| vec![b' '; indent]);
+                let formatter = HumanFormatter::new(indent.as_deref(), ensure_ascii);
+                let mut ser = PythonSerializer::with_formatter(writer, formatter);
+                serializer.serialize(&mut ser).map(|()| ser.into_inner())
+            }
         }
     };
-
-    Ok(bytes)
+    state.json_form = outer_json_form;
+    result.map_err(se_err_py_err)
 }
 
 /// Common interface for doing serialization

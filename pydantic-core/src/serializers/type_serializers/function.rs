@@ -147,6 +147,7 @@ impl FunctionPlainSerializer {
     fn call<'py>(&self, value: &Bound<'py, PyAny>, state: &mut SerializationState<'py>) -> PyResult<(bool, Py<PyAny>)> {
         let py = value.py();
         if self.when_used.should_use(value, &state.extra) {
+            state.user_code_ahead()?;
             let v = if self.is_field_serializer {
                 if let Some(model) = state.model.as_ref() {
                     if self.info_arg {
@@ -383,6 +384,7 @@ impl FunctionWrapSerializer {
     fn call<'py>(&self, value: &Bound<'py, PyAny>, state: &mut SerializationState<'py>) -> PyResult<(bool, Py<PyAny>)> {
         let py = value.py();
         if self.when_used.should_use(value, &state.extra) {
+            state.user_code_ahead()?;
             let serialize = SerializationCallable::new(&self.serializer, state);
             let v = if self.is_field_serializer {
                 if let Some(model) = state.model.as_ref() {

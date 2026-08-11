@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -98,6 +99,8 @@ pub struct ModelSerializer {
     has_extra: bool,
     root_model: bool,
     name: String,
+    /// Whether a JSON trial (see there) of this serializer once had to be called off (so that it isn't tried again)
+    json_trial_futile: AtomicBool,
 }
 
 // (what `#[derive(Debug)]` would produce, minus the `instance_attributes` cache)
@@ -144,6 +147,7 @@ impl BuildSerializer for ModelSerializer {
             has_extra: has_extra(schema, config.as_ref())?,
             root_model,
             name,
+            json_trial_futile: AtomicBool::new(false),
         })
         .into())
     }
@@ -157,6 +161,10 @@ fn has_extra(schema: &Bound<'_, PyDict>, config: Option<&Bound<'_, PyDict>>) -> 
 
 impl ModelSerializer {
     /// The model class
+    pub(crate) fn json_trial_futile(&self) -> &AtomicBool {
+        &self.json_trial_futile
+    }
+
     pub(crate) fn class(&self) -> &Py<PyType> {
         &self.class
     }
