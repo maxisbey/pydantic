@@ -7,7 +7,8 @@ use pyo3::{IntoPyObjectExt, prelude::*};
 use crate::build_tools::composed_name;
 use crate::errors::ValResult;
 use crate::input::{
-    BorrowInput, ConsumeIterator, Input, MaxLengthCheck, ValidatedList, no_validator_iter_to_vec, validate_iter_to_vec,
+    BorrowInput, ConsumeIterator, Input, ListBuilder, MaxLengthCheck, ValidatedList, no_validator_iter_to_vec,
+    validate_iter_to_list, validate_iter_to_vec,
 };
 use crate::schema_keys::{BuildConfig, SchemaKeys};
 use crate::tools::SchemaDict;
@@ -139,6 +140,21 @@ impl Validator for ListValidator {
 
         let actual_length = seq.len();
         let output = match self.item_validator {
+            // (a source of known length gets its items validated straight into the output list)
+            Some(ref v) if actual_length.is_some() => {
+                let output = seq.iterate(ValidateToList {
+                    py,
+                    input,
+                    actual_length,
+                    max_length: self.max_length,
+                    field_type: "List",
+                    item_validator: v,
+                    state,
+                    fail_fast: self.fail_fast,
+                })??;
+                min_length_check!(input, "List", self.min_length, output);
+                return Ok(output.finish().into_any().unbind());
+            }
             Some(ref v) => seq.iterate(ValidateToVec {
                 py,
                 input,
@@ -191,6 +207,38 @@ impl Validator for ListValidator {
                 }
             }
         }
+    }
+}
+
+/// `ValidateToVec`, straight into a Python list (see `validate_iter_to_list()`).
+struct ValidateToList<'a, 's, 'py, I: Input<'py> + ?Sized> {
+    py: Python<'py>,
+    input: &'a I,
+    actual_length: Option<usize>,
+    max_length: Option<usize>,
+    field_type: &'static str,
+    item_validator: &'a CombinedValidator,
+    state: &'a mut ValidationState<'s, 'py>,
+    fail_fast: bool,
+}
+
+impl<'py, T, I: Input<'py> + ?Sized> ConsumeIterator<PyResult<T>> for ValidateToList<'_, '_, 'py, I>
+where
+    T: BorrowInput<'py>,
+{
+    type Output = ValResult<ListBuilder<'py>>;
+    fn consume_iterator(self, iterator: impl Iterator<Item = PyResult<T>>) -> ValResult<ListBuilder<'py>> {
+        let capacity = self.actual_length.unwrap_or(DEFAULT_CAPACITY);
+        let max_length_check = MaxLengthCheck::new(self.max_length, self.field_type, self.input, self.actual_length);
+        validate_iter_to_list(
+            self.py,
+            iterator,
+            capacity,
+            max_length_check,
+            self.item_validator,
+            self.state,
+            self.fail_fast,
+        )
     }
 }
 
