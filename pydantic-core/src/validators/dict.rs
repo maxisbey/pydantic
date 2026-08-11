@@ -153,6 +153,10 @@ impl Validator for DictValidator {
         self.key_validator.is_inert(visit) && self.value_validator.is_inert(visit)
     }
 
+    fn adds_fields_set(&self) -> bool {
+        self.key_validator.adds_fields_set() || self.value_validator.adds_fields_set()
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }

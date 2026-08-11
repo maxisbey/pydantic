@@ -79,6 +79,10 @@ impl Validator for IsInstanceValidator {
         }
     }
 
+    fn adds_fields_set(&self) -> bool {
+        false
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }

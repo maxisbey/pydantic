@@ -295,6 +295,21 @@ impl Validator for WithDefaultValidator {
             && self.validator.is_inert(visit)
     }
 
+    fn may_quick_reject(&self) -> bool {
+        self.validator.may_quick_reject()
+    }
+
+    fn quick_reject<'py>(&self, input: &(impl Input<'py> + ?Sized), state: &mut ValidationState<'_, 'py>) -> bool {
+        // (as in `validate()`: only a plain failure of the inner validation of an actual input is a failure)
+        matches!(self.on_error, OnError::Raise)
+            && !input.as_python().is_some_and(|py_input| py_input.is(&self.undefined))
+            && self.validator.quick_reject(input, state)
+    }
+
+    fn adds_fields_set(&self) -> bool {
+        self.validator.adds_fields_set()
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }
@@ -311,6 +326,16 @@ impl WithDefaultValidator {
             DefaultType::Default(default) if !self.copy_default && !self.validate_default => Some(default),
             _ => None,
         }
+    }
+
+    /// The validator of actual inputs (and of the default, if `validate_default`).
+    pub fn validator(&self) -> &CombinedValidator {
+        &self.validator
+    }
+
+    /// Whether a failure of the inner validation of an actual input is a failure (`on_error='raise'`, the default).
+    pub fn raises_inner_errors(&self) -> bool {
+        matches!(self.on_error, OnError::Raise)
     }
 
     pub fn has_default(&self) -> bool {

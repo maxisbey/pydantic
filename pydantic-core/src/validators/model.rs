@@ -8,6 +8,7 @@ use pyo3::{BoundObject, IntoPyObjectExt, ffi};
 use pyo3::{intern, prelude::*};
 
 use super::function::convert_err;
+use super::model_fields::ModelFieldsValidator;
 use super::validation_state::Exactness;
 use super::{
     BuildValidator, CombinedValidator, DefinitionsBuilder, Extra, ValidationState, Validator, build_validator,
@@ -292,9 +293,43 @@ impl Validator for ModelValidator {
             && self.validator.is_inert(visit)
     }
 
+    fn may_quick_reject(&self) -> bool {
+        self.validator.may_quick_reject()
+    }
+
+    fn quick_reject<'py>(&self, input: &(impl Input<'py> + ?Sized), state: &mut ValidationState<'_, 'py>) -> bool {
+        // Going by `validate()`: not within `__init__()`, an input known not to be an instance of the class without
+        // asking (or JSON), no `__init__()` to call (`custom_init`): the inner validation of that input decides
+        // (`validate_construct()`, for a root model or not).
+        if state.self_instance.is_some()
+            || self.custom_init
+            || (input.as_python().is_some() && !self.known_no_instance(input))
+        {
+            return false;
+        }
+        if self.validator.quick_reject(input, state) {
+            // (as done on that path)
+            state.floor_exactness(Exactness::Strict);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn tag_model(&self) -> Option<&ModelValidator> {
+        Some(self)
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }
+}
+
+/// Whether `input` is known not to be an instance of `class` without an `isinstance()` call: it is an exact `dict`
+/// -- by far the most common model input, an instance of nothing but `dict` and `object` -- and `isinstance()`
+/// checks against `class` are plain ones (see `isinstance::has_plain_instancecheck()`).
+fn plain_dict_no_instance(input: &Bound<'_, PyAny>, class: &Bound<'_, PyType>) -> bool {
+    input.is_exact_instance_of::<PyDict>() && has_plain_instancecheck(class)
 }
 
 /// Whether instantiating `class` the way `create_class()` does, discarding such an instance, and checking objects
@@ -323,6 +358,48 @@ fn class_runs_nothing(_class: &Bound<'_, PyType>) -> bool {
 }
 
 impl ModelValidator {
+    /// For a union's `TagIndex`: the fields validator whose `tag_probe()` this validator's `quick_reject()` comes down
+    /// to, up to what `tag_reject()` checks (see `quick_reject()`: no `__init__()` to call, and the inner validation
+    /// of the input being that of the fields, root model or not).
+    pub fn tag_fields(&self) -> Option<&ModelFieldsValidator> {
+        match &*self.validator {
+            CombinedValidator::ModelFields(fields) if !self.custom_init => Some(fields),
+            _ => None,
+        }
+    }
+
+    /// For a union's `TagIndex`: `quick_reject()`, given that the fields validator rejects the input as far as its
+    /// `tag_probe()` goes, instead of asking it.
+    pub fn tag_reject<'py>(&self, input: &(impl Input<'py> + ?Sized), state: &mut ValidationState<'_, 'py>) -> bool {
+        self.skip(input, state, |_, _| true)
+    }
+
+    /// For a union's dominated members: the most a validation of an input that isn't an instance may add to
+    /// `state.fields_set_count` per counting, if simple to bound (see `ModelFieldsValidator::max_fields_set()` and
+    /// `fields_set_countings()`).
+    pub fn max_fields_set(&self) -> Option<usize> {
+        self.tag_fields()?.max_fields_set()
+    }
+
+    /// For a union: whether to skip the (inert) validation of this input by this member, which can't come out best
+    /// (its `max_fields_set()` being less than the fields set count of the best one so far) -- unless `validate()`
+    /// could come to something else than validating the fields of a plain dict / JSON object without an exception
+    /// (as for `quick_reject()`) or that maximum doesn't hold; the state is then left as `validate()` would leave it
+    /// (up to `exactness`).
+    ///
+    /// Unlike a member rejected in advance, this one would presumably validate, i.e. get instantiated (and that
+    /// instance discarded): whatever `is_inert()` said when the union first asked -- which it keeps -- the class must
+    /// run nothing on that account as it is *now* (think of a `__del__` or `__new__` assigned to it since), which is
+    /// looked at again. (No other class is involved: a member with a nested model has no `max_fields_set()`.)
+    pub fn skip_dominated<'py>(
+        &self,
+        py: Python<'py>,
+        input: &(impl Input<'py> + ?Sized),
+        state: &mut ValidationState<'_, 'py>,
+    ) -> bool {
+        self.class_runs_nothing(py) && self.skip(input, state, ModelFieldsValidator::max_fields_set_holds)
+    }
+
     /// `class_runs_nothing()` of the class (and generic origin), see there.
     fn class_runs_nothing(&self, py: Python<'_>) -> bool {
         class_runs_nothing(self.class.bind(py))
@@ -330,6 +407,39 @@ impl ModelValidator {
                 .generic_origin
                 .as_ref()
                 .is_none_or(|go| class_runs_nothing(go.bind(py)))
+    }
+
+    /// The common part of `tag_reject()` and `skip_dominated()`: going by `validate()` and `quick_reject()`, not
+    /// within `__init__()`, an input known not to be an instance of the class without asking (or JSON), no
+    /// `__init__()` to call, the fields validation `holds` and can be skipped too; and the effect on the state.
+    fn skip<'py>(
+        &self,
+        input: &(impl Input<'py> + ?Sized),
+        state: &mut ValidationState<'_, 'py>,
+        holds: impl FnOnce(&ModelFieldsValidator, &ValidationState<'_, 'py>) -> bool,
+    ) -> bool {
+        let skip = state.self_instance.is_none()
+            && (input.as_python().is_none() || self.known_no_instance(input))
+            && self
+                .tag_fields()
+                .is_some_and(|fields| holds(fields, state) && fields.skip(state));
+        if skip {
+            state.floor_exactness(Exactness::Strict);
+        }
+        skip
+    }
+
+    /// Whether a (Python) input is known not to be an instance of the class or of its generic origin without any
+    /// `isinstance()` call, see `plain_dict_no_instance()`.
+    fn known_no_instance<'py>(&self, input: &(impl Input<'py> + ?Sized)) -> bool {
+        input.as_python().is_some_and(|obj| {
+            let py = obj.py();
+            plain_dict_no_instance(obj, self.class.bind(py))
+                && self
+                    .generic_origin
+                    .as_ref()
+                    .is_none_or(|go| plain_dict_no_instance(obj, go.bind(py)))
+        })
     }
 
     /// here we just call the inner validator, then set attributes on `self_instance`

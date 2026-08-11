@@ -89,6 +89,10 @@ impl Validator for ChainValidator {
         super::all_inert(&self.steps, visit)
     }
 
+    fn adds_fields_set(&self) -> bool {
+        self.steps.iter().any(|v| v.adds_fields_set())
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }

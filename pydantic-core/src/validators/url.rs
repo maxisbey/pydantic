@@ -188,6 +188,10 @@ impl Validator for UrlValidator {
         true
     }
 
+    fn adds_fields_set(&self) -> bool {
+        false
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }
@@ -441,6 +445,10 @@ impl Validator for MultiHostUrlValidator {
     // (nothing from the schema gets called)
     fn is_inert(&self, _visit: &mut super::InertVisit) -> bool {
         true
+    }
+
+    fn adds_fields_set(&self) -> bool {
+        false
     }
 
     fn get_name(&self) -> &str {

@@ -22,6 +22,7 @@ use crate::lookup_key::LookupType;
 use crate::schema_keys::{BuildConfig, ConfigKey, SchemaKeys};
 use crate::tools::SchemaDict;
 use crate::tools::new_py_string;
+use crate::validators::literal::LiteralLookup;
 use crate::validators::shared::fields_set::{FieldsSetBuilder, FieldsSetTemplates};
 use crate::validators::shared::lookup_tree::LookupFieldInfo;
 use crate::validators::shared::lookup_tree::LookupTree;
@@ -40,6 +41,48 @@ struct Field {
 
 impl_py_gc_traverse!(Field { validator });
 
+/// A field by which `quick_reject()` may tell that a validation fails from the input dict / JSON object alone: one
+/// looked up by plain keys (no alias *path*) which is required (no default whatsoever: it fails if the field is
+/// missing), or gets validated -- possibly under a default -- as a literal of strings (it fails for most values but
+/// the expected ones, see `LiteralLookup::certainly_no_match_py()`), or both.
+#[derive(Debug)]
+struct Discriminant {
+    field_index: usize,
+    required: bool,
+    by_value: bool,
+}
+
+impl Discriminant {
+    fn for_field(field_index: usize, field: &Field) -> Option<Self> {
+        // (the path by name is always a plain key)
+        if !field
+            .lookup_path_collection
+            .by_alias
+            .iter()
+            .all(|path| path.rest().is_empty())
+        {
+            return None;
+        }
+        let required = field.validator.never_has_default();
+        let by_value = worth_quick_reject_by_value(&field.validator);
+        (required || by_value).then_some(Self {
+            field_index,
+            required,
+            by_value,
+        })
+    }
+}
+
+/// Whether the `quick_reject()` of a field validator is worth a lookup of the field value: a literal of strings, as
+/// is or under a default.
+fn worth_quick_reject_by_value(validator: &CombinedValidator) -> bool {
+    match validator {
+        CombinedValidator::Literal(literal) => literal.expects_only_strings(),
+        CombinedValidator::WithDefault(with_default) => worth_quick_reject_by_value(with_default.validator()),
+        _ => false,
+    }
+}
+
 pub struct ModelFieldsValidator {
     fields: Vec<Field>,
     model_name: String,
@@ -52,6 +95,8 @@ pub struct ModelFieldsValidator {
     lookup: LookupTree,
     validate_by_alias: Option<bool>,
     validate_by_name: Option<bool>,
+    /// see `quick_reject()`; derived from `fields` when first needed (by a union: nothing at build / import time)
+    discriminants: OnceLock<Box<[Discriminant]>>,
     /// `is_inert()`, once known unconditionally
     inert: OnceLock<bool>,
     /// see `FieldsDerived`; derived from `fields` when a validation first needs it (nothing at build / import time,
@@ -67,8 +112,8 @@ struct FieldsDerived {
     fields_set_templates: FieldsSetTemplates,
 }
 
-// (what `#[derive(Debug)]` produced before the derived `inert` state, which is left out: the representation is that
-// of the schema)
+// (what `#[derive(Debug)]` produced before the derived `discriminants` / `inert` state, which is left out: the
+// representation is that of the schema)
 #[allow(clippy::missing_fields_in_debug)]
 impl std::fmt::Debug for ModelFieldsValidator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -175,6 +220,7 @@ impl BuildValidator for ModelFieldsValidator {
             lookup,
             validate_by_alias: config.get_as(ConfigKey::ValidateByAlias)?,
             validate_by_name: config.get_as(ConfigKey::ValidateByName)?,
+            discriminants: OnceLock::new(),
             inert: OnceLock::new(),
             derived: OnceLock::new(),
         })
@@ -313,12 +359,94 @@ impl Validator for ModelFieldsValidator {
         inert
     }
 
+    /// Whether the validation of this exact `dict` / JSON object is known to fail on a `Discriminant` field -- looked
+    /// up as `validate_by_get_item()` / `validate_json_by_iteration()` do -- and to be inert.
+    fn may_quick_reject(&self) -> bool {
+        !self.discriminants().is_empty()
+    }
+
+    fn quick_reject<'py>(&self, input: &(impl Input<'py> + ?Sized), state: &mut ValidationState<'_, 'py>) -> bool {
+        if self.discriminants().is_empty() || !self.inert.get().copied().unwrap_or_else(|| self.inert_definitive()) {
+            return false;
+        }
+        let fields = if let Some(py_input) = input.as_python() {
+            match py_input.cast_exact::<PyDict>() {
+                Ok(dict) => QuickRejectInput::Dict(dict),
+                Err(_) => return false,
+            }
+        } else if let Some(JsonValue::Object(json_object)) = input.as_json() {
+            QuickRejectInput::Json(json_object)
+        } else {
+            return false;
+        };
+        let Ok(lookup_type) = LookupType::from_bools(
+            state.validate_by_alias_or(self.validate_by_alias),
+            state.validate_by_name_or(self.validate_by_name),
+        ) else {
+            return false;
+        };
+        let reject = self.discriminants().iter().any(|discriminant| {
+            let field = &self.fields[discriminant.field_index];
+            let mut paths = field.lookup_path_collection.lookup_paths(lookup_type);
+            match fields {
+                QuickRejectInput::Dict(dict) => {
+                    match paths.find_map(|path| path.py_dict_plain_item(dict).transpose()) {
+                        Some(Ok(value)) => discriminant.by_value && field.validator.quick_reject(value.as_any(), state),
+                        // (something went wrong: can't tell / for the actual validation to deal with)
+                        Some(Err(_)) => false,
+                        None => discriminant.required,
+                    }
+                }
+                QuickRejectInput::Json(json_object) => {
+                    match paths.find_map(|path| path.json_get(json_object).transpose()) {
+                        Some(Ok(value)) => discriminant.by_value && field.validator.quick_reject(value, state),
+                        Some(Err(_)) => false,
+                        None => discriminant.required,
+                    }
+                }
+            }
+        });
+        if reject {
+            // (what `validate()` does to the state on the way to that failure)
+            state.allow_partial = false.into();
+        }
+        reject
+    }
+
     fn get_name(&self) -> &str {
         Self::EXPECTED_TYPE
     }
 }
 
+/// see `ModelFieldsValidator::quick_reject()`
+enum QuickRejectInput<'a, 'py, 'j> {
+    Dict(&'a Bound<'py, PyDict>),
+    Json(&'a JsonObject<'j>),
+}
+
+/// What a union's `TagIndex` shares between members about the `quick_reject()` of this validator, see `tag_probe()`.
+pub struct FieldsTagProbe<'a> {
+    /// the one plain key the field is looked up by, whatever the lookup type
+    pub key: &'a Py<PyString>,
+    /// no default: an input without the key is rejected
+    pub required: bool,
+    /// the strings expected of the value (any other exact `str` is rejected, see `LiteralLookup::certainly_no_match_py()`)
+    pub literal: &'a LiteralLookup<Py<PyAny>>,
+}
+
 impl ModelFieldsValidator {
+    /// The `Discriminant` fields (see there), established once.
+    #[inline]
+    fn discriminants(&self) -> &[Discriminant] {
+        self.discriminants.get_or_init(|| {
+            self.fields
+                .iter()
+                .enumerate()
+                .filter_map(|(index, field)| Discriminant::for_field(index, field))
+                .collect()
+        })
+    }
+
     /// `is_inert()`, established unconditionally (hence cached).
     #[cold]
     fn inert_definitive(&self) -> bool {
@@ -394,6 +522,70 @@ impl ModelFieldsValidator {
     #[inline]
     fn inert_cached(&self) -> bool {
         self.inert.get().copied().unwrap_or_else(|| self.inert_definitive())
+    }
+
+    /// For a union's `TagIndex`: if this validator is inert, its first `Discriminant` field validated as a literal
+    /// of strings (as is, or under a default reporting its failures) and looked up by one and the same plain key
+    /// under any lookup type -- i.e. what `quick_reject()` would look at first, whatever the state, and reject by.
+    pub fn tag_probe(&self) -> Option<FieldsTagProbe<'_>> {
+        if !self.inert.get().copied().unwrap_or_else(|| self.inert_definitive()) {
+            return None;
+        }
+        self.discriminants().iter().find_map(|discriminant| {
+            let field = &self.fields[discriminant.field_index];
+            let paths = &field.lookup_path_collection;
+            let key = paths.by_name.first_key();
+            if !(paths.by_alias.iter()).all(|path| path.rest().is_empty() && path.first_key() == key) {
+                return None;
+            }
+            let literal = match &*field.validator {
+                CombinedValidator::Literal(literal) => literal,
+                CombinedValidator::WithDefault(with_default) if with_default.raises_inner_errors() => {
+                    match with_default.validator() {
+                        CombinedValidator::Literal(literal) => literal,
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            };
+            literal.expects_only_strings().then(|| FieldsTagProbe {
+                key: paths.by_name.first_item().0.as_py_str(),
+                required: discriminant.required,
+                literal: literal.lookup(),
+            })
+        })
+    }
+
+    /// For a union about to skip this (inert) validation of an exact dict / JSON object, its outcome being known or
+    /// moot (`TagIndex`, dominated members): what else `validate()` could come to depending on the state -- raise an
+    /// exception, for an invalid lookup type: no skipping then -- and, if skipping, what it does to the state.
+    pub fn skip(&self, state: &mut ValidationState<'_, '_>) -> bool {
+        let skip =
+            state.validate_by_alias_or(self.validate_by_alias) || state.validate_by_name_or(self.validate_by_name);
+        if skip {
+            state.allow_partial = false.into();
+        }
+        skip
+    }
+
+    /// For a union's dominated members: the most a validation by this validator may add to `state.fields_set_count`
+    /// each time it counts the fields set (see `fields_set_countings()`), if simple to bound: no `extra='allow'`
+    /// (subject to `max_fields_set_holds()` at validation time) and no field validation adding anything itself (nested
+    /// models...), in which case that's the number of fields.
+    pub fn max_fields_set(&self) -> Option<usize> {
+        (self.extra_behavior != ExtraBehavior::Allow && self.fields.iter().all(|f| !f.validator.adds_fields_set()))
+            .then_some(self.fields.len())
+    }
+
+    /// How many times a validation of `input` counts the fields set into `state.fields_set_count`: once for a JSON
+    /// input (`validate_fields()`), twice for any other (`validate_by_get_item()`, then `validate_fields()` again).
+    pub fn fields_set_countings<'py>(input: &(impl Input<'py> + ?Sized)) -> usize {
+        if input.as_json().is_some() { 1 } else { 2 }
+    }
+
+    /// Whether `max_fields_set()` holds in this validation state (no `extra='allow'` override).
+    pub fn max_fields_set_holds(&self, state: &ValidationState<'_, '_>) -> bool {
+        state.extra_behavior_or(self.extra_behavior) != ExtraBehavior::Allow
     }
 }
 

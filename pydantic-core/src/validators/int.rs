@@ -87,6 +87,10 @@ impl Validator for IntValidator {
         true
     }
 
+    fn adds_fields_set(&self) -> bool {
+        false
+    }
+
     fn get_name(&self) -> &str {
         Self::EXPECTED_TYPE
     }
@@ -192,6 +196,10 @@ impl Validator for ConstrainedIntValidator {
     // validation error though, which is not something to skip)
     fn is_inert(&self, _visit: &mut super::InertVisit) -> bool {
         !matches!(&self.multiple_of, Some(Int::I64(0)))
+    }
+
+    fn adds_fields_set(&self) -> bool {
+        false
     }
 
     fn get_name(&self) -> &'static str {

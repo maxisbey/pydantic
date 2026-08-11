@@ -317,6 +317,10 @@ impl Validator for TupleValidator {
         super::all_inert(&self.validators, visit)
     }
 
+    fn adds_fields_set(&self) -> bool {
+        self.validators.iter().any(|v| v.adds_fields_set())
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }

@@ -63,6 +63,10 @@ impl Validator for ComplexValidator {
         true
     }
 
+    fn adds_fields_set(&self) -> bool {
+        false
+    }
+
     fn get_name(&self) -> &'static str {
         "complex"
     }
