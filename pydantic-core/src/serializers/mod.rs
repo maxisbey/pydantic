@@ -12,7 +12,7 @@ use crate::py_gc::{PyGcSnapshot, PyGcTraverse};
 
 pub(crate) use config::{BytesMode, SerializationConfig};
 pub use errors::{PydanticSerializationError, PydanticSerializationUnexpectedValue};
-pub(crate) use extra::{Extra, SerMode, SerializationState, WarningsMode};
+pub(crate) use extra::{Extra, SerMode, SerializationState, WarningSite, WarningsMode};
 pub use shared::CombinedSerializer;
 pub(crate) use shared::HumanFormatter;
 use shared::{BuildSerializer, to_json_bytes};
@@ -97,7 +97,7 @@ impl SchemaSerializer {
     // (inlined into both the pyo3 exposed method and the `fast_methods` entry point)
     #[allow(clippy::too_many_arguments, clippy::inline_always)]
     #[inline(always)]
-    fn to_python_impl(
+    pub(crate) fn to_python_impl(
         &self,
         py: Python,
         value: &Bound<'_, PyAny>,
@@ -115,6 +115,7 @@ impl SchemaSerializer {
         serialize_as_any: bool,
         polymorphic_serialization: Option<bool>,
         context: Option<Bound<'_, PyAny>>,
+        warning_site: Option<&WarningSite>,
     ) -> PyResult<Py<PyAny>> {
         let extra = Extra::new(
             py,
@@ -133,14 +134,14 @@ impl SchemaSerializer {
         );
         let mut state = SerializationState::new(self.config, warnings_mode, include, exclude, extra)?;
         let v = self.serializer.to_python(value, &mut state)?;
-        state.warnings.final_check(py)?;
+        state.warnings.final_check_from(py, warning_site)?;
         Ok(v)
     }
 
     // (inlined into both the pyo3 exposed method and the `fast_methods` entry point)
     #[allow(clippy::too_many_arguments, clippy::inline_always)]
     #[inline(always)]
-    fn to_json_impl(
+    pub(crate) fn to_json_impl(
         &self,
         py: Python,
         value: &Bound<'_, PyAny>,
@@ -160,6 +161,54 @@ impl SchemaSerializer {
         polymorphic_serialization: Option<bool>,
         context: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
+        let bytes = self.to_json_vec(
+            py,
+            value,
+            indent,
+            ensure_ascii,
+            include,
+            exclude,
+            by_alias,
+            exclude_unset,
+            exclude_defaults,
+            exclude_none,
+            exclude_computed_fields,
+            round_trip,
+            warnings_mode,
+            fallback,
+            serialize_as_any,
+            polymorphic_serialization,
+            context,
+            None,
+        )?;
+        let py_bytes = PyBytes::new(py, &bytes);
+        Ok(py_bytes.into())
+    }
+
+    /// `to_json()` up to the JSON document, as raw (UTF-8) bytes.
+    #[allow(clippy::too_many_arguments, clippy::inline_always)]
+    #[inline(always)]
+    pub(crate) fn to_json_vec(
+        &self,
+        py: Python,
+        value: &Bound<'_, PyAny>,
+        indent: Option<usize>,
+        ensure_ascii: bool,
+        include: Option<Bound<'_, PyAny>>,
+        exclude: Option<Bound<'_, PyAny>>,
+        by_alias: Option<bool>,
+        exclude_unset: bool,
+        exclude_defaults: bool,
+        exclude_none: bool,
+        exclude_computed_fields: bool,
+        round_trip: bool,
+        warnings_mode: WarningsMode,
+        fallback: Option<Bound<'_, PyAny>>,
+        serialize_as_any: bool,
+        polymorphic_serialization: Option<bool>,
+        context: Option<Bound<'_, PyAny>>,
+        warning_site: Option<&WarningSite>,
+    ) -> PyResult<Vec<u8>> {
         let extra = Extra::new(
             py,
             SerMode::Json,
@@ -186,14 +235,13 @@ impl SchemaSerializer {
             json_buffer_capacity(expected_json_size),
         )?;
 
-        state.warnings.final_check(py)?;
+        state.warnings.final_check_from(py, warning_site)?;
 
         self.expected_json_size.store(
             next_expected_json_size(expected_json_size, bytes.len()),
             Ordering::Relaxed,
         );
-        let py_bytes = PyBytes::new(py, &bytes);
-        Ok(py_bytes.into())
+        Ok(bytes)
     }
 }
 
@@ -255,6 +303,7 @@ impl SchemaSerializer {
             serialize_as_any,
             polymorphic_serialization,
             context,
+            None,
         )
     }
 
@@ -328,7 +377,7 @@ impl SchemaSerializer {
 
 /// Fast keyword-argument entry points of the hot methods, see `crate::fast_kwargs`.
 #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
-mod fast_methods {
+pub(crate) mod fast_methods {
     use pyo3::prelude::*;
     use pyo3::types::PyString;
     use pyo3::{Borrowed, ffi, intern};
@@ -393,7 +442,7 @@ mod fast_methods {
     ///
     /// `arg` must be null or a valid borrowed argument pointer.
     #[inline]
-    unsafe fn ser_mode(py: Python<'_>, arg: *mut ffi::PyObject) -> Fast<SerMode> {
+    pub(crate) unsafe fn ser_mode(py: Python<'_>, arg: *mut ffi::PyObject) -> Fast<SerMode> {
         // SAFETY: pointer comparisons; type checked before the cast
         unsafe {
             if arg.is_null() || arg == ffi::Py_None() || arg == intern!(py, "python").as_ptr() {
@@ -417,7 +466,7 @@ mod fast_methods {
     ///
     /// `arg` must be null or a valid borrowed argument pointer.
     #[inline]
-    unsafe fn warnings_mode(py: Python<'_>, arg: *mut ffi::PyObject) -> Fast<WarningsMode> {
+    pub(crate) unsafe fn warnings_mode(py: Python<'_>, arg: *mut ffi::PyObject) -> Fast<WarningsMode> {
         // SAFETY: pointer comparisons; type checked before the cast
         unsafe {
             if arg.is_null() || arg == ffi::Py_True() {
@@ -444,7 +493,7 @@ mod fast_methods {
     ///
     /// `arg` must be null or a valid borrowed argument pointer.
     #[inline]
-    unsafe fn indent(py: Python<'_>, arg: *mut ffi::PyObject) -> Fast<Option<usize>> {
+    pub(crate) unsafe fn indent(py: Python<'_>, arg: *mut ffi::PyObject) -> Fast<Option<usize>> {
         // SAFETY: pointer comparison; type checked before extracting
         unsafe {
             if arg.is_null() || arg == ffi::Py_None() {
@@ -503,6 +552,7 @@ mod fast_methods {
                             serialize_as_any,
                             polymorphic_serialization,
                             opt_object(py, a[14]).map(Borrowed::to_owned),
+                            None,
                         )
                         .map(Py::into_ptr))
                 },

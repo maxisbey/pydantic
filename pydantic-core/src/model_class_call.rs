@@ -485,6 +485,11 @@ unsafe fn new_and_init(
     }
 }
 
+/// Whether `_register_base_model_init()` was called (what `base_model_init()` needs is there).
+pub(crate) fn base_model_init_registered() -> bool {
+    !BASE_MODEL_INIT.load(Ordering::Acquire).is_null()
+}
+
 /// What `BaseModel.__init__(self, /, **data)` does, for the new instance `obj` whose `self.__pydantic_validator__`
 /// is known to be `validator`, the genuine `SchemaValidator` of the class (see the caller), and the keyword arguments
 /// `values` named `kwnames` (null or a non-empty tuple of `str`), minus the Python frame:
@@ -505,7 +510,7 @@ unsafe fn new_and_init(
 /// validation lack the `__init__` entry (which `__tracebackhide__` asks traceback printers to hide anyway),
 /// `sys.settrace()`/`sys.setprofile()`/`sys.monitoring` get no events for it (nor for the `validate_python` call),
 /// and code called during validation sees one frame less on the stack.
-unsafe fn base_model_init(
+pub(crate) unsafe fn base_model_init(
     obj: *mut ffi::PyObject,
     validator: *mut ffi::PyObject,
     values: *const *mut ffi::PyObject,

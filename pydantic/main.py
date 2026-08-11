@@ -1856,6 +1856,19 @@ if _register_base_model_init is not None:
         f'See the `model_validator` docs (https://pydantic.dev/docs/validation/{version_short()}/concepts/validators/#model-validators) for more details.',
     )
 
+_use_native_method_bodies = getattr(pydantic_core._pydantic_core, '_use_native_method_bodies', None)
+if _use_native_method_bodies is not None:
+    # Calling these functions then does what their (one-statement) body does without a Python frame whenever
+    # that is known to be all it would do -- genuine schema validator / serializer, plain arguments -- and runs
+    # the Python code as usual otherwise (see `pydantic-core`'s `method_bodies`; CPython 3.12+).
+    _use_native_method_bodies(
+        model_validate=BaseModel.__dict__['model_validate'].__func__,
+        model_validate_json=BaseModel.__dict__['model_validate_json'].__func__,
+        model_dump=BaseModel.model_dump,
+        model_dump_json=BaseModel.model_dump_json,
+        base_model_init=BaseModel.__init__,
+    )
+
 
 ModelT = TypeVar('ModelT', bound=BaseModel)
 

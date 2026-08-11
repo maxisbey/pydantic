@@ -17,7 +17,7 @@ from typing import (
     overload,
 )
 
-from pydantic_core import CoreSchema, SchemaSerializer, SchemaValidator, Some
+from pydantic_core import CoreSchema, SchemaSerializer, SchemaValidator, Some, _pydantic_core
 from typing_extensions import ParamSpec, is_typeddict
 
 from pydantic.errors import PydanticUserError
@@ -803,3 +803,16 @@ class TypeAdapter(Generic[T]):
             json_schema['description'] = description
 
         return json_schemas_map, json_schema
+
+
+_use_native_method_bodies = getattr(_pydantic_core, '_use_native_method_bodies', None)
+if _use_native_method_bodies is not None:
+    # Calling these methods then does what their (one-statement) body does without a Python frame whenever that is
+    # known to be all it would do -- genuine schema validator / serializer, plain arguments -- and runs the Python
+    # code as usual otherwise (see `pydantic-core`'s `method_bodies`; CPython 3.12+).
+    _use_native_method_bodies(
+        type_adapter_validate_python=TypeAdapter.validate_python,
+        type_adapter_validate_json=TypeAdapter.validate_json,
+        type_adapter_dump_python=TypeAdapter.dump_python,
+        type_adapter_dump_json=TypeAdapter.dump_json,
+    )

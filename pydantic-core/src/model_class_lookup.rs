@@ -266,6 +266,19 @@ unsafe extern "C" fn model_class_hasattr_fastcall(
 pub(crate) unsafe fn has_standard_type_dict(cls: *mut ffi::PyObject) -> bool {
     unsafe {
         let metatype = ffi::Py_TYPE(cls);
+        has_standard_getattro(metatype)
+            && _PyType_Lookup(metatype, DICT_STR.load(Ordering::Relaxed))
+                == TYPE_DICT_DESCRIPTOR.load(Ordering::Relaxed)
+    }
+}
+
+/// Whether attribute accesses on the classes of the metaclass `metatype` (present attributes at least) amount to
+/// the standard `type.__getattribute__()`: the slot is that function itself, or `model_metaclass_getattro()`, or
+/// CPython's generic slot for a metaclass having a Python `__getattr__()` in its MRO with `__getattribute__` being
+/// `type`'s (`__getattr__()` is then only involved for missing attributes).
+#[inline]
+unsafe fn has_standard_getattro(metatype: *mut ffi::PyTypeObject) -> bool {
+    unsafe {
         let getattro = getattro_pointer(metatype);
         if getattro != TYPE_GETATTRO.load(Ordering::Relaxed) && getattro != model_metaclass_getattro as *mut c_void {
             let generic_hook = GENERIC_GETATTR_HOOK.load(Ordering::Relaxed);
@@ -277,7 +290,43 @@ pub(crate) unsafe fn has_standard_type_dict(cls: *mut ffi::PyObject) -> bool {
                 return false;
             }
         }
-        _PyType_Lookup(metatype, DICT_STR.load(Ordering::Relaxed)) == TYPE_DICT_DESCRIPTOR.load(Ordering::Relaxed)
+        true
+    }
+}
+
+/// What `cls.<name>` -- `type.__getattribute__(cls, name)`, see `has_standard_getattro()` -- evaluates to, when
+/// that is a plain (non-descriptor) object of the class' MRO and can be told from MRO lookups alone, i.e. without
+/// running anything: a borrowed reference (owned by the namespace of a class of the MRO), or null when this
+/// doesn't apply (nothing is raised).
+///
+/// This follows `type.__getattribute__()`: a *data* descriptor of that name in the metaclass' MRO would take
+/// precedence; otherwise the object found in the class' MRO is the result if its type has no `__get__()`.
+///
+/// # Safety
+///
+/// `cls` must be a valid type object pointer, `name` an exact (interned) string, and the GIL held.
+#[inline]
+pub(crate) unsafe fn peek_plain_class_attribute(
+    cls: *mut ffi::PyObject,
+    name: *mut ffi::PyObject,
+) -> *mut ffi::PyObject {
+    unsafe {
+        let metatype = ffi::Py_TYPE(cls);
+        if !has_standard_getattro(metatype) {
+            return std::ptr::null_mut();
+        }
+        let meta_attribute = _PyType_Lookup(metatype, name);
+        if !meta_attribute.is_null() {
+            let meta_attribute_type = ffi::Py_TYPE(meta_attribute);
+            if (*meta_attribute_type).tp_descr_get.is_some() && (*meta_attribute_type).tp_descr_set.is_some() {
+                return std::ptr::null_mut();
+            }
+        }
+        let attribute = _PyType_Lookup(cls.cast::<ffi::PyTypeObject>(), name);
+        if attribute.is_null() || (*ffi::Py_TYPE(attribute)).tp_descr_get.is_some() {
+            return std::ptr::null_mut();
+        }
+        attribute
     }
 }
 

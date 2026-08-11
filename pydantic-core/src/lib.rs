@@ -27,6 +27,8 @@ mod input;
 mod isinstance;
 mod lookup_key;
 #[cfg(all(Py_3_12, not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
+mod method_bodies;
+#[cfg(all(Py_3_12, not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
 pub(crate) mod model_class_call;
 #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
 mod model_class_lookup;
@@ -174,6 +176,7 @@ pub mod _pydantic_core {
         {
             model_class_call::init_statics(m.py())?;
             m.add_function(wrap_pyfunction!(model_class_call::_register_base_model_init, m)?)?;
+            m.add_function(wrap_pyfunction!(method_bodies::_use_native_method_bodies, m)?)?;
         }
         #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
         m.add_class::<model_namespace_dict::ModelNamespaceDict>()?;

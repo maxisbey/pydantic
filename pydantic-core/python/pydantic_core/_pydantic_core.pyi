@@ -1225,6 +1225,19 @@ def _object_setattrs(obj: Any, names: tuple[str, ...], /, *values: Any) -> None:
     instance is exactly the generic attribute assignment), non free-threaded builds.
     """
 
+def _use_native_method_bodies(**functions: Callable[..., Any]) -> None:
+    """
+    Private helper used by `pydantic.main` and `pydantic.type_adapter`: give the functions passed as
+    `model_validate`, `model_validate_json`, `model_dump`, `model_dump_json` (`BaseModel`'s, the plain functions),
+    `type_adapter_validate_python`, `type_adapter_validate_json`, `type_adapter_dump_python`,
+    `type_adapter_dump_json` (`TypeAdapter`'s) and `base_model_init` (`BaseModel.__init__`, for its calls as a
+    function) a native implementation of what their one-statement Python body does, used -- without a Python
+    frame -- whenever that is known to be all the body would do (genuine `SchemaValidator` / `SchemaSerializer`
+    found the standard way, plain argument values, unmodified function), the Python code running as usual
+    otherwise. Raises `RuntimeError` for a function whose signature isn't the
+    expected one. Only available on CPython 3.12+, non free-threaded builds.
+    """
+
 class _ModelNamespaceDict(dict[str, Any]):
     """
     Private helper used by `pydantic._internal._model_construction`: the class namespace returned by
