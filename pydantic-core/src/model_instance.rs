@@ -904,6 +904,39 @@ mod implementation {
                 Some(class_attribute)
             }
         }
+
+        /// `object.__setattr__(obj, name, value)` (`PyObject_GenericSetAttr()`) at the C level: 0, or -1 with an
+        /// exception set.
+        ///
+        /// # Safety
+        ///
+        /// `obj` and `value` must be valid object pointers, and the GIL held.
+        #[cfg_attr(not(Py_3_13), allow(dead_code))]
+        #[inline]
+        pub unsafe fn set_raw(
+            &self,
+            py: Python<'_>,
+            obj: *mut ffi::PyObject,
+            attribute: InstanceAttribute,
+            value: *mut ffi::PyObject,
+        ) -> c_int {
+            unsafe { set_raw(self, py, obj, attribute, value) }
+        }
+
+        /// `getattr(obj, name)` at the C level: a new reference, or null with an exception set.
+        ///
+        /// # Safety
+        ///
+        /// `obj` must be a valid object pointer, and the GIL held.
+        #[inline]
+        pub unsafe fn get_raw(
+            &self,
+            py: Python<'_>,
+            obj: *mut ffi::PyObject,
+            attribute: InstanceAttribute,
+        ) -> *mut ffi::PyObject {
+            unsafe { get_raw(self, py, obj, attribute) }
+        }
     }
 }
 

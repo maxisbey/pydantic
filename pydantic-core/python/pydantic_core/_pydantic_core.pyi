@@ -1202,6 +1202,29 @@ def _install_model_metaclass_getattro(metaclass: type[type], /) -> None:
     (metaclasses deriving from it are unaffected). Only available on CPython.
     """
 
+def _register_model_setattr(base_model: type[Any], model_field_handler: Callable[[Any, str, Any], None], /) -> None:
+    """
+    Private helper used by `pydantic.main`: record `BaseModel` (its Python `__setattr__()`/`__delattr__()` and the
+    attribute assignment slot CPython computed for them) and the assignment handler for model fields, for
+    `_install_model_setattro()`. Only available on CPython.
+    """
+
+def _install_model_setattro(cls: type[Any], /) -> bool:
+    """
+    Private helper: if `cls` derives from the registered `BaseModel` and resolves `__setattr__`/`__delattr__` to
+    its Python methods (with the attribute assignment slot CPython computes for them), set the equivalent C
+    implementation as its slot -- what building the validator of a model class does for it -- and return whether
+    the class has that slot afterwards. A no-op returning `False` before Python 3.13 and on free-threaded builds.
+    Only available on CPython.
+    """
+
+def _object_setattrs(obj: Any, names: tuple[str, ...], /, *values: Any) -> None:
+    """
+    Private helper used by `pydantic.main`: `object.__setattr__(obj, name, value)` for each name of `names` with the
+    corresponding value, in order, in one call. Only available on CPython 3.13+ (where `object.__setattr__()` on an
+    instance is exactly the generic attribute assignment), non free-threaded builds.
+    """
+
 class _ModelNamespaceDict(dict[str, Any]):
     """
     Private helper used by `pydantic._internal._model_construction`: the class namespace returned by

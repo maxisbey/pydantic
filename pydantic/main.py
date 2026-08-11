@@ -81,6 +81,11 @@ IncEx: TypeAlias = set[int] | set[str] | Mapping[int, Union['IncEx', bool]] | Ma
 
 _object_setattr = _model_construction.object_setattr
 _object_getattribute = object.__getattribute__
+# `_object_setattrs(obj, names, *values)`: the same as `_object_setattr(obj, name, value)` for each pair in order, in
+# one call (`pydantic-core`, CPython 3.13+); the plain sequence of calls otherwise.
+_object_setattrs = getattr(pydantic_core._pydantic_core, '_object_setattrs', None)
+_STATE_ATTRIBUTES = ('__dict__', '__pydantic_fields_set__', '__pydantic_extra__', '__pydantic_private__')
+_COPY_ATTRIBUTES = ('__dict__', '__pydantic_extra__', '__pydantic_fields_set__')
 
 _rebuild_lock = threading.RLock()
 """
@@ -418,11 +423,14 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
             _fields_set = fields_set
 
         _extra: dict[str, Any] | None = values if cls.model_config.get('extra') == 'allow' else None
-        _object_setattr(m, '__dict__', fields_values)
-        _object_setattr(m, '__pydantic_fields_set__', _fields_set)
-        if not cls.__pydantic_root_model__:
-            _object_setattr(m, '__pydantic_extra__', _extra)
-            _object_setattr(m, '__pydantic_private__', None)
+        if _object_setattrs is not None and not cls.__pydantic_root_model__:
+            _object_setattrs(m, _STATE_ATTRIBUTES, fields_values, _fields_set, _extra, None)
+        else:
+            _object_setattr(m, '__dict__', fields_values)
+            _object_setattr(m, '__pydantic_fields_set__', _fields_set)
+            if not cls.__pydantic_root_model__:
+                _object_setattr(m, '__pydantic_extra__', _extra)
+                _object_setattr(m, '__pydantic_private__', None)
 
         if cls.__pydantic_post_init__:
             m.model_post_init(None)
@@ -1069,17 +1077,17 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
         # `copy()` dispatches exact dicts and sets to their `copy()` method (and returns `None` as is);
         # calling these directly for the expected types only avoids its Python-level dispatch:
         values = self.__dict__
-        _object_setattr(m, '__dict__', values.copy() if type(values) is dict else copy(values))
+        values = values.copy() if type(values) is dict else copy(values)
         extra = self.__pydantic_extra__
-        _object_setattr(
-            m,
-            '__pydantic_extra__',
-            None if extra is None else extra.copy() if type(extra) is dict else copy(extra),
-        )
+        extra = None if extra is None else extra.copy() if type(extra) is dict else copy(extra)
         fields_set = self.__pydantic_fields_set__
-        _object_setattr(
-            m, '__pydantic_fields_set__', fields_set.copy() if type(fields_set) is set else copy(fields_set)
-        )
+        fields_set = fields_set.copy() if type(fields_set) is set else copy(fields_set)
+        if _object_setattrs is not None:
+            _object_setattrs(m, _COPY_ATTRIBUTES, values, extra, fields_set)
+        else:
+            _object_setattr(m, '__dict__', values)
+            _object_setattr(m, '__pydantic_extra__', extra)
+            _object_setattr(m, '__pydantic_fields_set__', fields_set)
 
         private = getattr(self, '__pydantic_private__', None)
         if private is None:
@@ -1097,16 +1105,20 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
         """Returns a deep copy of the model."""
         cls = type(self)
         m = cls.__new__(cls)
-        _object_setattr(m, '__dict__', deepcopy(self.__dict__, memo=memo))
+        values = deepcopy(self.__dict__, memo=memo)
         # (`None` is what `deepcopy()` makes of `None`, without touching the memo)
         extra = self.__pydantic_extra__
-        _object_setattr(m, '__pydantic_extra__', None if extra is None else deepcopy(extra, memo=memo))
+        extra = None if extra is None else deepcopy(extra, memo=memo)
         # This next line doesn't need a deepcopy because __pydantic_fields_set__ is a set[str],
         # and attempting a deepcopy would be marginally slower.
         fields_set = self.__pydantic_fields_set__
-        _object_setattr(
-            m, '__pydantic_fields_set__', fields_set.copy() if type(fields_set) is set else copy(fields_set)
-        )
+        fields_set = fields_set.copy() if type(fields_set) is set else copy(fields_set)
+        if _object_setattrs is not None:
+            _object_setattrs(m, _COPY_ATTRIBUTES, values, extra, fields_set)
+        else:
+            _object_setattr(m, '__dict__', values)
+            _object_setattr(m, '__pydantic_extra__', extra)
+            _object_setattr(m, '__pydantic_fields_set__', fields_set)
 
         private = getattr(self, '__pydantic_private__', None)
         if private is None:
@@ -1820,6 +1832,18 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
         from .deprecated import copy_internals
 
         return copy_internals._calculate_keys(self, *args, **kwargs)
+
+
+# `BaseModel` defining `__setattr__()`/`__delattr__()` in Python, CPython gives every model class its generic
+# attribute assignment slot: `instance.name = value` looks `__setattr__` up and runs it in a Python frame, plus one
+# for the memoized handler. On CPython, `pydantic-core` implements the equivalent of these two functions as a C
+# function that it sets as the slot of the model classes resolving `__setattr__`/`__delattr__` to the ones above,
+# when their validator is built (`_pydantic_core._install_model_setattro()` does it for a given class); classes
+# defining or inheriting other ones, and assignments of these methods on any class later on (which make CPython
+# recompute the slots), behave exactly as with the Python functions alone.
+_register_model_setattr = getattr(pydantic_core._pydantic_core, '_register_model_setattr', None)
+if _register_model_setattr is not None:  # pragma: no branch
+    _register_model_setattr(BaseModel, _SIMPLE_SETATTR_HANDLERS['model_field'])
 
 
 ModelT = TypeVar('ModelT', bound=BaseModel)
