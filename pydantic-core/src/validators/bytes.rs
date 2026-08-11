@@ -57,6 +57,11 @@ impl Validator for BytesValidator {
             .and_then(|m| Ok(m.unpack(state).into_py_any(py)?))
     }
 
+    // (nothing from the schema gets called)
+    fn is_inert(&self, _visit: &mut super::InertVisit) -> bool {
+        true
+    }
+
     fn get_name(&self) -> &str {
         Self::EXPECTED_TYPE
     }
@@ -107,6 +112,11 @@ impl Validator for BytesConstrainedValidator {
             ));
         }
         Ok(either_bytes.into_py_any(py)?)
+    }
+
+    // (nothing from the schema gets called)
+    fn is_inert(&self, _visit: &mut super::InertVisit) -> bool {
+        true
     }
 
     fn get_name(&self) -> &'static str {

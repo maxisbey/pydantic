@@ -183,6 +183,11 @@ impl Validator for UrlValidator {
         }
     }
 
+    // (nothing from the schema gets called)
+    fn is_inert(&self, _visit: &mut super::InertVisit) -> bool {
+        true
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }
@@ -431,6 +436,11 @@ impl Validator for MultiHostUrlValidator {
             }
             Err(error_type) => Err(ValError::new(error_type, input)),
         }
+    }
+
+    // (nothing from the schema gets called)
+    fn is_inert(&self, _visit: &mut super::InertVisit) -> bool {
+        true
     }
 
     fn get_name(&self) -> &str {

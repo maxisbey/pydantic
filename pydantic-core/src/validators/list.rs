@@ -168,6 +168,10 @@ impl Validator for ListValidator {
         Ok(output.into_py_any(py)?)
     }
 
+    fn is_inert(&self, visit: &mut super::InertVisit) -> bool {
+        self.item_validator.as_ref().is_none_or(|v| v.is_inert(visit))
+    }
+
     fn get_name(&self) -> &str {
         // The logic here is a little janky, it's done to try to cache the formatted name
         // while also trying to render definitions correctly when possible.

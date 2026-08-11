@@ -232,6 +232,10 @@ impl Validator for UnionValidator {
         }
     }
 
+    fn is_inert(&self, visit: &mut super::InertVisit) -> bool {
+        super::all_inert(self.choices.iter().map(|(validator, _)| validator), visit)
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }
@@ -397,6 +401,11 @@ impl Validator for TaggedUnionValidator {
                 }
             }
         }
+    }
+
+    fn is_inert(&self, visit: &mut super::InertVisit) -> bool {
+        // (a discriminator function gets called)
+        matches!(*self.discriminator, Discriminator::LookupPaths(_)) && super::all_inert(&self.lookup.values, visit)
     }
 
     fn get_name(&self) -> &str {

@@ -52,6 +52,11 @@ impl Validator for BoolValidator {
             .and_then(|val_match| Ok(val_match.unpack(state).into_py_any(py)?))
     }
 
+    // (nothing from the schema gets called)
+    fn is_inert(&self, _visit: &mut super::InertVisit) -> bool {
+        true
+    }
+
     fn get_name(&self) -> &str {
         Self::EXPECTED_TYPE
     }

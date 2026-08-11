@@ -80,6 +80,10 @@ impl Validator for LaxOrStrictValidator {
         }
     }
 
+    fn is_inert(&self, visit: &mut super::InertVisit) -> bool {
+        self.lax_validator.is_inert(visit) && self.strict_validator.is_inert(visit)
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }

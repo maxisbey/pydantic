@@ -400,6 +400,11 @@ impl Validator for TypedDictValidator {
         }
     }
 
+    fn is_inert(&self, visit: &mut super::InertVisit) -> bool {
+        self.fields.iter().all(|f| f.validator.is_inert(visit))
+            && self.extras_validator.as_ref().is_none_or(|v| v.is_inert(visit))
+    }
+
     fn get_name(&self) -> &str {
         self.cls_name.as_deref().unwrap_or(Self::EXPECTED_TYPE)
     }

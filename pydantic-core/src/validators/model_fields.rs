@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use jiter::JsonObject;
 use jiter::JsonValue;
@@ -21,8 +21,10 @@ use crate::lookup_key::LookupType;
 use crate::schema_keys::{BuildConfig, ConfigKey, SchemaKeys};
 use crate::tools::SchemaDict;
 use crate::tools::new_py_string;
+use crate::validators::shared::fields_set::{FieldsSetBuilder, FieldsSetTemplates};
 use crate::validators::shared::lookup_tree::LookupFieldInfo;
 use crate::validators::shared::lookup_tree::LookupTree;
+use crate::validators::shared::model_dict::{DictTemplate, ModelDict};
 use crate::validators::shared::used_keys::UsedKeys;
 
 use super::{BuildValidator, CombinedValidator, DefinitionsBuilder, ValidationState, Validator, build_validator};
@@ -37,7 +39,6 @@ struct Field {
 
 impl_py_gc_traverse!(Field { validator });
 
-#[derive(Debug)]
 pub struct ModelFieldsValidator {
     fields: Vec<Field>,
     model_name: String,
@@ -50,6 +51,44 @@ pub struct ModelFieldsValidator {
     lookup: LookupTree,
     validate_by_alias: Option<bool>,
     validate_by_name: Option<bool>,
+    /// `is_inert()`, once known unconditionally
+    inert: OnceLock<bool>,
+    /// see `FieldsDerived`; derived from `fields` when a validation first needs it (nothing at build / import time,
+    /// and one pointer in the validator: `CombinedValidator` keeps its size)
+    derived: OnceLock<Box<FieldsDerived>>,
+}
+
+/// What validations derive from the fields once, the first time one needs it, and the per-validator state they keep.
+struct FieldsDerived {
+    /// see `ModelFieldsValidator::new_model_dict()`
+    dict_template: Option<DictTemplate>,
+    /// see `fields_set`: the `__pydantic_fields_set__` sets built lately, by fields present
+    fields_set_templates: FieldsSetTemplates,
+}
+
+// (what `#[derive(Debug)]` produced before the derived `inert` state, which is left out: the representation is that
+// of the schema)
+#[allow(clippy::missing_fields_in_debug)]
+impl std::fmt::Debug for ModelFieldsValidator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        crate::tools::debug_struct(
+            f,
+            "ModelFieldsValidator",
+            &[
+                ("fields", &self.fields),
+                ("model_name", &self.model_name),
+                ("extra_behavior", &self.extra_behavior),
+                ("extras_validator", &self.extras_validator),
+                ("extras_keys_validator", &self.extras_keys_validator),
+                ("strict", &self.strict),
+                ("from_attributes", &self.from_attributes),
+                ("loc_by_alias", &self.loc_by_alias),
+                ("lookup", &self.lookup),
+                ("validate_by_alias", &self.validate_by_alias),
+                ("validate_by_name", &self.validate_by_name),
+            ],
+        )
+    }
 }
 
 impl BuildValidator for ModelFieldsValidator {
@@ -135,6 +174,8 @@ impl BuildValidator for ModelFieldsValidator {
             lookup,
             validate_by_alias: config.get_as(ConfigKey::ValidateByAlias)?,
             validate_by_name: config.get_as(ConfigKey::ValidateByName)?,
+            inert: OnceLock::new(),
+            derived: OnceLock::new(),
         })
         .into())
     }
@@ -258,8 +299,100 @@ impl Validator for ModelFieldsValidator {
         Ok((new_data, new_extra, fields_set).into_py_any(py)?)
     }
 
+    fn is_inert(&self, visit: &mut super::InertVisit) -> bool {
+        if let Some(inert) = self.inert.get() {
+            return *inert;
+        }
+        let inert = self.fields.iter().all(|f| f.validator.is_inert(visit))
+            && self.extras_validator.as_ref().is_none_or(|v| v.is_inert(visit))
+            && self.extras_keys_validator.as_ref().is_none_or(|v| v.is_inert(visit));
+        if visit.is_definitive() {
+            let _ = self.inert.set(inert);
+        }
+        inert
+    }
+
     fn get_name(&self) -> &str {
         Self::EXPECTED_TYPE
+    }
+}
+
+impl ModelFieldsValidator {
+    /// `is_inert()`, established unconditionally (hence cached).
+    #[cold]
+    fn inert_definitive(&self) -> bool {
+        self.is_inert(&mut super::InertVisit::default())
+    }
+
+    /// A new dict for the fields values (`__dict__` to be): *templated* if that pays and is safe (see `model_dict`:
+    /// every field name is in there from the start, and the fields values must be `set()` in schema order), a plain
+    /// new dict to build key by key otherwise.
+    ///
+    /// While the fields get validated a templated dict differs from the key-by-key one (`None` under the names not
+    /// reached yet), and it is what `info.data` / a default factory taking the data would show: templating is only
+    /// used when this validation `is_inert()` -- runs no code that could look. Should a field end up left out of the
+    /// dict (`on_error='omit'`), `without_omitted()` rebuilds it key by key.
+    ///
+    /// A field with a plain default (`WithDefaultValidator::plain_default()`) has that as its value in the template if
+    /// possible (see `model_dict`): missing, it then needs nothing done (`ModelDict::default_in_place()`).
+    #[inline]
+    fn new_model_dict<'py>(&self, py: Python<'py>) -> PyResult<ModelDict<'_, 'py>> {
+        ModelDict::new(py, self.derived(py).dict_template.as_ref())
+    }
+
+    /// See `FieldsDerived` (established once).
+    #[inline]
+    fn derived(&self, py: Python<'_>) -> &FieldsDerived {
+        self.derived.get_or_init(|| Box::new(self.derive(py)))
+    }
+
+    #[cold]
+    fn derive(&self, py: Python<'_>) -> FieldsDerived {
+        // (only for inert fields: user code would see the placeholders of a templated dict in `info.data`)
+        let dict_template = self.inert_cached().then(|| {
+            let fields: Vec<(&Bound<'_, PyString>, Option<&Bound<'_, PyAny>>)> = (self.fields.iter())
+                .map(|f| {
+                    let default = match f.validator.as_ref() {
+                        CombinedValidator::WithDefault(with_default) => with_default.plain_default(),
+                        _ => None,
+                    };
+                    (f.name.as_py_str().bind(py), default.map(|default| default.bind(py)))
+                })
+                .collect();
+            DictTemplate::new(py, &fields)
+        });
+        FieldsDerived {
+            dict_template: dict_template.flatten(),
+            fields_set_templates: FieldsSetTemplates::new(),
+        }
+    }
+
+    /// See `new_model_dict()`: the key-by-key equivalent of a templated `model_dict` whose fields at the `omitted`
+    /// indexes are to be left out.
+    #[cold]
+    fn without_omitted<'py>(
+        &self,
+        py: Python<'py>,
+        model_dict: &Bound<'py, PyDict>,
+        omitted: &[usize],
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let dict = PyDict::new(py);
+        for (index, field) in self.fields.iter().enumerate() {
+            if omitted.contains(&index) {
+                continue;
+            }
+            let name = field.name.as_py_str().bind(py);
+            if let Some(value) = model_dict.get_item(name)? {
+                dict.set_item(name, value)?;
+            }
+        }
+        Ok(dict)
+    }
+
+    /// `is_inert()` from the cache, established unconditionally the first time.
+    #[inline]
+    fn inert_cached(&self) -> bool {
+        self.inert.get().copied().unwrap_or_else(|| self.inert_definitive())
     }
 }
 
@@ -336,12 +469,15 @@ impl ModelFieldsValidator {
         state: &mut ValidationState<'_, 'py>,
     ) -> ValResult<ValidatedModelFields<'py>> {
         let extra_behavior = state.extra_behavior_or(self.extra_behavior);
-        let model_dict = PyDict::new(py);
+        let mut model_dict = self.new_model_dict(py)?;
+        let templated = model_dict.is_templated();
+        // the indexes of the fields left out of a templated `model_dict` (see `new_model_dict()`)
+        let mut omitted: Vec<usize> = Vec::new();
         let mut model_extra_dict_op: Option<Bound<PyDict>> = None;
         let mut errors: Vec<ValLineError> = Vec::new();
         // the fields set, in validation order (only returned if there are no errors)
-        let fields_set = PySet::empty(py)?;
-        let mut fields_set_count: usize = 0;
+        let mut fields_set = FieldsSetBuilder::new();
+        let names = |index: usize| self.fields[index].name.as_py_str().bind(py);
 
         let validate_by_alias = state.validate_by_alias_or(self.validate_by_alias);
         let validate_by_name = state.validate_by_name_or(self.validate_by_name);
@@ -356,10 +492,10 @@ impl ModelFieldsValidator {
         };
 
         {
-            let state = &mut state.scoped_set_data(Some(model_dict.clone()));
+            let state = &mut state.scoped_set_data(Some(model_dict.dict().clone()));
             let state = &mut state.scoped_clear_field_error();
 
-            for field in &self.fields {
+            for (field_index, field) in self.fields.iter().enumerate() {
                 let state = &mut state.scoped_set_field_name(Some(field.name.as_py_str().bind(py).clone()));
 
                 if let Some((lookup_path, lookup_result)) = field.lookup_path_collection.lookup_in(&dict, lookup_type) {
@@ -385,14 +521,18 @@ impl ModelFieldsValidator {
                     match field.validator.validate(py, value.borrow_input(), state) {
                         Ok(value) => {
                             let name = field.name.as_py_str().bind(py);
-                            model_dict.set_item(name, value)?;
-                            fields_set.add(name)?;
-                            fields_set_count += 1;
+                            model_dict.set(field_index, name, value.into_bound(py))?;
+                            fields_set.add_field(py, field_index, names)?;
                         }
                         Err(e) => {
                             state.has_field_error = true;
                             match e {
-                                ValError::Omit => continue,
+                                ValError::Omit => {
+                                    if templated {
+                                        omitted.push(field_index);
+                                    }
+                                    continue;
+                                }
                                 ValError::LineErrors(line_errors) => {
                                     for err in line_errors {
                                         errors.push(lookup_path.apply_error_loc(err, self.loc_by_alias, &field.name));
@@ -408,14 +548,17 @@ impl ModelFieldsValidator {
                 if let CombinedValidator::WithDefault(with_default) = field.validator.as_ref()
                     && let Some(default) = with_default.plain_default()
                 {
-                    // (what `default_value()` comes down to below, for the usual `= None` & co. defaults)
-                    model_dict.set_item(field.name.as_py_str().bind(py), default)?;
+                    // (what `default_value()` comes down to below, for the usual `= None` & co. defaults -- in place
+                    // in a templated dict already, if it could be)
+                    if !model_dict.default_in_place(field_index) {
+                        model_dict.set(field_index, field.name.as_py_str().bind(py), default.bind(py).clone())?;
+                    }
                     continue;
                 }
                 match field.validator.default_value(py, Some(&*field.name), state) {
                     Ok(Some(value)) => {
                         // Default value exists, and passed validation if required
-                        model_dict.set_item(field.name.as_py_str().bind(py), value)?;
+                        model_dict.set(field_index, field.name.as_py_str().bind(py), value.into_bound(py))?;
                     }
                     Ok(None) => {
                         // There was no default value
@@ -424,7 +567,11 @@ impl ModelFieldsValidator {
                         let error_loc = field.lookup_path_collection.error_loc(lookup_type, self.loc_by_alias);
                         errors.push(ValLineError::new_with_full_loc(error_type, input, error_loc));
                     }
-                    Err(ValError::Omit) => {}
+                    Err(ValError::Omit) => {
+                        if templated {
+                            omitted.push(field_index);
+                        }
+                    }
                     Err(ValError::LineErrors(line_errors)) => {
                         state.has_field_error = true;
                         for err in line_errors {
@@ -439,6 +586,9 @@ impl ModelFieldsValidator {
                 }
             }
         }
+
+        let fields_set_count = fields_set.count();
+        let fields_set = fields_set.finish(py, &self.derived(py).fields_set_templates, names)?;
 
         // No pass over a plain dict input for extra items if it would find none, every key -- of the dict as it is
         // now: code run by the validations above may have modified it -- being an exact `str` that some field
@@ -581,6 +731,10 @@ impl ModelFieldsValidator {
         if !errors.is_empty() {
             Err(ValError::LineErrors(errors))
         } else {
+            let model_dict = match &*omitted {
+                [] => model_dict.into_dict(),
+                omitted => self.without_omitted(py, model_dict.dict(), omitted)?,
+            };
             state.add_fields_set(fields_set_count);
 
             // if we have extra=allow, but we didn't create a dict because we were validating
@@ -608,14 +762,18 @@ impl ModelFieldsValidator {
         let validate_by_name = state.validate_by_name_or(self.validate_by_name);
         let lookup_type = LookupType::from_bools(validate_by_alias, validate_by_name)?;
 
-        let model_dict = PyDict::new(py);
+        let mut model_dict = self.new_model_dict(py)?;
+        let templated = model_dict.is_templated();
+        // the indexes of the fields left out of a templated `model_dict` (see `new_model_dict()`)
+        let mut omitted: Vec<usize> = Vec::new();
         let mut model_extra_dict_op: Option<Bound<PyDict>> = None;
         let mut field_results: Vec<Option<(LookupFieldInfo, &JsonValue)>> =
             (0..self.fields.len()).map(|_| None).collect();
         let mut errors: Vec<ValLineError> = Vec::new();
-        let fields_set = PySet::empty(py)?;
+        let mut fields_set = FieldsSetBuilder::new();
+        let names = |index: usize| self.fields[index].name.as_py_str().bind(py);
 
-        let state = &mut state.scoped_set_data(Some(model_dict.clone()));
+        let state = &mut state.scoped_set_data(Some(model_dict.dict().clone()));
         let state = &mut state.scoped_clear_field_error();
 
         let model_extra_dict = PyDict::new(py);
@@ -663,7 +821,7 @@ impl ModelFieldsValidator {
                         match validator.validate(py, value, state) {
                             Ok(value) => {
                                 model_extra_dict.set_item(&py_key, value)?;
-                                fields_set.add(py_key)?;
+                                fields_set.add_extra(py, &py_key, names)?;
                             }
                             Err(ValError::LineErrors(line_errors)) => {
                                 for err in line_errors {
@@ -674,7 +832,7 @@ impl ModelFieldsValidator {
                         }
                     } else {
                         model_extra_dict.set_item(&py_key, value)?;
-                        fields_set.add(py_key)?;
+                        fields_set.add_extra(py, &py_key, names)?;
                     }
                 }
             }
@@ -683,16 +841,21 @@ impl ModelFieldsValidator {
         // now that we've iterated over all the keys, we can set the values in the model
         // dict, and try to set defaults for any missing fields
 
-        for (field, field_result) in std::iter::zip(&self.fields, field_results) {
+        for (field_index, (field, field_result)) in std::iter::zip(&self.fields, field_results).enumerate() {
             let state = &mut state.scoped_set_field_name(Some(field.name.as_py_str().bind(py).clone()));
 
             let field_value = if let Some((field_info, field_json_value)) = field_result {
                 match field.validator.validate(py, field_json_value, state) {
                     Ok(value) => {
-                        fields_set.add(&field.name)?;
+                        fields_set.add_field(py, field_index, names)?;
                         value
                     }
-                    Err(ValError::Omit) => continue,
+                    Err(ValError::Omit) => {
+                        if templated {
+                            omitted.push(field_index);
+                        }
+                        continue;
+                    }
                     Err(ValError::LineErrors(line_errors)) => {
                         state.has_field_error = true;
                         // for line errors, apply the actual lookup path used
@@ -715,6 +878,16 @@ impl ModelFieldsValidator {
                     Err(err) => return Err(err),
                 }
             } else {
+                if let CombinedValidator::WithDefault(with_default) = field.validator.as_ref()
+                    && let Some(default) = with_default.plain_default()
+                {
+                    // (what `default_value()` comes down to below, for the usual `= None` & co. defaults -- in place
+                    // in a templated dict already, if it could be)
+                    if !model_dict.default_in_place(field_index) {
+                        model_dict.set(field_index, field.name.as_py_str().bind(py), default.bind(py).clone())?;
+                    }
+                    continue;
+                }
                 match field.validator.default_value(py, Some(&*field.name), state) {
                     Ok(Some(default_value)) => default_value,
                     Ok(None) => {
@@ -724,7 +897,12 @@ impl ModelFieldsValidator {
                         errors.push(ValLineError::new_with_full_loc(error_type, json_input, error_loc));
                         continue;
                     }
-                    Err(ValError::Omit) => continue,
+                    Err(ValError::Omit) => {
+                        if templated {
+                            omitted.push(field_index);
+                        }
+                        continue;
+                    }
                     Err(ValError::LineErrors(line_errors)) => {
                         state.has_field_error = true;
                         for err in line_errors {
@@ -740,7 +918,7 @@ impl ModelFieldsValidator {
                 }
             };
 
-            model_dict.set_item(&field.name, field_value)?;
+            model_dict.set(field_index, field.name.as_py_str().bind(py), field_value.into_bound(py))?;
         }
 
         if matches!(extra_behavior, ExtraBehavior::Allow) {
@@ -750,6 +928,11 @@ impl ModelFieldsValidator {
         if !errors.is_empty() {
             return Err(ValError::LineErrors(errors));
         }
+        let model_dict = match &*omitted {
+            [] => model_dict.into_dict(),
+            omitted => self.without_omitted(py, model_dict.dict(), omitted)?,
+        };
+        let fields_set = fields_set.finish(py, &self.derived(py).fields_set_templates, names)?;
 
         Ok((model_dict, model_extra_dict_op, fields_set))
     }

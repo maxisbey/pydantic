@@ -84,6 +84,10 @@ impl Validator for JsonValidator {
         }
     }
 
+    fn is_inert(&self, visit: &mut super::InertVisit) -> bool {
+        self.validator.as_ref().is_none_or(|v| v.is_inert(visit))
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }

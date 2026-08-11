@@ -5,8 +5,7 @@ use pyo3::PyVisit;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::PyDict;
-use pyo3::types::PyString;
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySet, PyString, PyTuple};
 
 use super::{BuildValidator, CombinedValidator, DefinitionsBuilder, ValidationState, Validator, build_validator};
 use crate::PydanticUndefinedType;
@@ -90,15 +89,38 @@ enum OnError {
     Default,
 }
 
-#[derive(Debug)]
 pub struct WithDefaultValidator {
     default: DefaultType,
     on_error: OnError,
     validator: Arc<CombinedValidator>,
     validate_default: bool,
     copy_default: bool,
+    /// whether a `copy_default` default is plain data (see `is_plain_data()`; as of the build: a mutable default later
+    /// modified in place into holding objects with copy hooks of their own would go unnoticed by `is_inert()`)
+    plain_default: bool,
     name: String,
     undefined: Py<PyAny>,
+}
+
+// (what `#[derive(Debug)]` produced before the derived `plain_default` flag, which is left out: the representation
+// is that of the schema)
+#[allow(clippy::missing_fields_in_debug)]
+impl std::fmt::Debug for WithDefaultValidator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        crate::tools::debug_struct(
+            f,
+            "WithDefaultValidator",
+            &[
+                ("default", &self.default),
+                ("on_error", &self.on_error),
+                ("validator", &self.validator),
+                ("validate_default", &self.validate_default),
+                ("copy_default", &self.copy_default),
+                ("name", &self.name),
+                ("undefined", &self.undefined),
+            ],
+        )
+    }
 }
 
 impl BuildValidator for WithDefaultValidator {
@@ -137,10 +159,12 @@ impl BuildValidator for WithDefaultValidator {
         let sub_schema = SchemaKeys::required(sub_schema, intern!(py, "schema"))?;
         let validator = build_validator(&sub_schema, config.dict(), definitions)?;
 
-        let copy_default = if let DefaultType::Default(default_obj) = &default {
-            default_obj.bind(py).hash().is_err()
+        let (copy_default, plain_default) = if let DefaultType::Default(default_obj) = &default {
+            let default_obj = default_obj.bind(py);
+            let copy_default = default_obj.hash().is_err();
+            (copy_default, copy_default && is_plain_data(default_obj, 0))
         } else {
-            false
+            (false, false)
         };
 
         let name = composed_name(Self::EXPECTED_TYPE, &[validator.get_name()], "");
@@ -153,10 +177,43 @@ impl BuildValidator for WithDefaultValidator {
                 .get_as_or_config(intern!(py, "validate_default"), config, ConfigKey::ValidateDefault)?
                 .unwrap_or(false),
             copy_default,
+            plain_default,
             name,
             undefined: PydanticUndefinedType::get(py).clone_ref(schema.py()).into_any(),
         })
         .into())
+    }
+}
+
+/// Whether `obj` is plain data: recursively (up to a small depth), exact `dict` / `list` / `tuple` / `set` /
+/// `frozenset` containers of exact `str` / `int` / `float` / `bool` / `bytes` / `None` -- something whose deep copy
+/// (`copy.deepcopy()`) runs nothing but the `copy` module and these types' own machinery.
+fn is_plain_data(obj: &Bound<'_, PyAny>, depth: u8) -> bool {
+    if obj.is_exact_instance_of::<PyString>()
+        || obj.is_exact_instance_of::<PyInt>()
+        || obj.is_exact_instance_of::<PyFloat>()
+        || obj.is_exact_instance_of::<PyBool>()
+        || obj.is_exact_instance_of::<PyBytes>()
+        || PyAnyMethods::is_none(obj)
+    {
+        return true;
+    }
+    if depth >= 8 {
+        return false;
+    }
+    if let Ok(dict) = obj.cast_exact::<PyDict>() {
+        dict.iter()
+            .all(|(k, v)| is_plain_data(&k, depth + 1) && is_plain_data(&v, depth + 1))
+    } else if let Ok(list) = obj.cast_exact::<PyList>() {
+        list.iter().all(|item| is_plain_data(&item, depth + 1))
+    } else if let Ok(tuple) = obj.cast_exact::<PyTuple>() {
+        tuple.iter().all(|item| is_plain_data(&item, depth + 1))
+    } else if let Ok(set) = obj.cast_exact::<PySet>() {
+        set.iter().all(|item| is_plain_data(&item, depth + 1))
+    } else if let Ok(set) = obj.cast_exact::<PyFrozenSet>() {
+        set.iter().all(|item| is_plain_data(&item, depth + 1))
+    } else {
+        false
     }
 }
 
@@ -229,6 +286,13 @@ impl Validator for WithDefaultValidator {
             }
             None => Ok(None),
         }
+    }
+
+    fn is_inert(&self, visit: &mut super::InertVisit) -> bool {
+        // a default factory gets called, and a default to copy deep-copied (`__deepcopy__()` & co., unless plain data)
+        matches!(self.default, DefaultType::None | DefaultType::Default(_))
+            && (!self.copy_default || self.plain_default)
+            && self.validator.is_inert(visit)
     }
 
     fn get_name(&self) -> &str {

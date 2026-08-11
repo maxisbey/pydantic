@@ -132,6 +132,20 @@ def _isinstance_purely_by_class(source: type[Any]) -> bool:
     return type(source) is type
 
 
+def _flag_inert_instantiation(wrap_val: Any, source: type[Any]) -> None:
+    """Flag the `wrap_val()` validator function of a URL type for `pydantic-core` as running no code but its own
+    (see `INERT_FUNCTION_ATTRIBUTE` there) if instantiating that type the way it does can't involve any other:
+    a class with the plain metaclass and no `__new__()`, `__setattr__()` or `__del__()` of its own.
+    """
+    if (
+        _isinstance_purely_by_class(source)
+        and source.__new__ is object.__new__
+        and source.__setattr__ is object.__setattr__
+        and not hasattr(source, '__del__')
+    ):
+        wrap_val.__pydantic_inert_validator__ = True
+
+
 class _BaseUrl:
     _constraints: ClassVar[UrlConstraints] = UrlConstraints()
     _url: _CoreUrl
@@ -355,6 +369,7 @@ class _BaseUrl:
                 instance._url = core_url
                 return instance
 
+        _flag_inert_instantiation(wrap_val, source)
         return core_schema.no_info_wrap_validator_function(
             wrap_val,
             schema=core_schema.url_schema(**cls._constraints.defined_constraints),
@@ -586,6 +601,7 @@ class _BaseMultiHostUrl:
                 instance._url = core_url
                 return instance
 
+        _flag_inert_instantiation(wrap_val, source)
         return core_schema.no_info_wrap_validator_function(
             wrap_val,
             schema=core_schema.multi_host_url_schema(**cls._constraints.defined_constraints),

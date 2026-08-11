@@ -149,6 +149,10 @@ impl Validator for DictValidator {
         })?
     }
 
+    fn is_inert(&self, visit: &mut super::InertVisit) -> bool {
+        self.key_validator.is_inert(visit) && self.value_validator.is_inert(visit)
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }

@@ -16,6 +16,7 @@ use crate::PydanticUndefinedType;
 use crate::build_tools::py_schema_err;
 use crate::errors::{ErrorType, ErrorTypeDefaults, ValError, ValResult};
 use crate::input::{Input, input_as_python_instance, py_error_on_minusone};
+use crate::isinstance::has_plain_instancecheck;
 use crate::model_instance::{InstanceAttribute, InstanceAttributes};
 use crate::schema_keys::{BuildConfig, ConfigKey, SchemaKeys};
 use crate::tools::{ROOT_FIELD, SchemaDict, py_err, root_field_py_str};
@@ -281,12 +282,56 @@ impl Validator for ModelValidator {
         Ok(model.into_py_any(py)?)
     }
 
+    fn is_inert(&self, visit: &mut super::InertVisit) -> bool {
+        // no hook configured, an instance given as input used as it is after a plain `isinstance()` check, a class
+        // whose instantiation (and instances disposal) runs nothing of its own, and an inert inner validation
+        !self.custom_init
+            && self.post_init.is_none()
+            && matches!(self.revalidate, Revalidate::Never)
+            && Python::attach(|py| self.class_runs_nothing(py))
+            && self.validator.is_inert(visit)
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }
 }
 
+/// Whether instantiating `class` the way `create_class()` does, discarding such an instance, and checking objects
+/// against the class are known to succeed and run nothing but the interpreter's generic machinery -- as the class
+/// is right now: `__new__()` is `object`'s and the class isn't abstract (the one thing `object.__new__()` raises
+/// for, given no arguments), there is no `__del__()`, and `isinstance()` is `type.__instancecheck__()` (see
+/// `has_plain_instancecheck()`).
+#[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+fn class_runs_nothing(class: &Bound<'_, PyType>) -> bool {
+    // SAFETY: reading slots of valid type objects (with the GIL held)
+    unsafe {
+        let tp = class.as_type_ptr();
+        let object_tp = std::ptr::addr_of!(ffi::PyBaseObject_Type);
+        // (C slot functions, compared by address as the interpreter does)
+        (*tp).tp_new.map(|f| f as *const std::ffi::c_void) == (*object_tp).tp_new.map(|f| f as *const std::ffi::c_void)
+            && (*tp).tp_flags & ffi::Py_TPFLAGS_IS_ABSTRACT == 0
+            && (*tp).tp_finalize.is_none()
+            && (*tp).tp_del.is_none()
+            && has_plain_instancecheck(class)
+    }
+}
+
+#[cfg(any(PyPy, GraalPy, Py_LIMITED_API))]
+fn class_runs_nothing(_class: &Bound<'_, PyType>) -> bool {
+    false
+}
+
 impl ModelValidator {
+    /// `class_runs_nothing()` of the class (and generic origin), see there.
+    fn class_runs_nothing(&self, py: Python<'_>) -> bool {
+        class_runs_nothing(self.class.bind(py))
+            && self
+                .generic_origin
+                .as_ref()
+                .is_none_or(|go| class_runs_nothing(go.bind(py)))
+    }
+
     /// here we just call the inner validator, then set attributes on `self_instance`
     fn validate_init<'py>(
         &self,
@@ -374,16 +419,9 @@ impl ModelValidator {
         model_extra: &Bound<'_, PyAny>,
         fields_set: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let attributes = &self.instance_attributes;
-        attributes.set(instance, InstanceAttribute::Dict, model_dict)?;
-        attributes.set(instance, InstanceAttribute::Extra, model_extra)?;
-        attributes.set(
-            instance,
-            InstanceAttribute::Private,
-            &instance.py().None().into_bound(instance.py()),
-        )?;
-        attributes.set(instance, InstanceAttribute::FieldsSet, fields_set)?;
-        Ok(())
+        let none = instance.py().None().into_bound(instance.py());
+        self.instance_attributes
+            .set_all(instance, [model_dict, model_extra, &none, fields_set])
     }
 
     /// Runs the inner validator, which produces the `(model_dict, model_extra, fields_set)` triple: taken directly

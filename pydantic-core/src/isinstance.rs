@@ -35,6 +35,26 @@ pub fn isinstance(inst: &Bound<'_, PyAny>, cls: &Bound<'_, PyAny>) -> PyResult<b
     }
 }
 
+/// Whether `isinstance()` checks against the class `cls` are plain `type.__instancecheck__()` ones: the metaclass is
+/// `type`, or (as `ModelMetaclass` does) resolves `__instancecheck__` to `type`'s -- i.e. subtype checks of the type
+/// of the instance and of its `__class__` attribute, which for an instance of a type such as `dict` run no other code
+/// and give false unless that type is a subclass of `cls`. Always false where this can't be established.
+#[inline]
+pub fn has_plain_instancecheck(cls: &Bound<'_, pyo3::types::PyType>) -> bool {
+    #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+    // SAFETY: a valid type object pointer, GIL held.
+    unsafe {
+        let metatype = ffi::Py_TYPE(cls.as_ptr());
+        metatype == std::ptr::addr_of_mut!(ffi::PyType_Type)
+            || implementation::has_type_instancecheck(cls.py(), metatype)
+    }
+    #[cfg(any(PyPy, GraalPy, Py_LIMITED_API))]
+    {
+        let _ = cls;
+        false
+    }
+}
+
 #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
 mod implementation {
     use std::sync::atomic::{AtomicPtr, Ordering};
@@ -72,7 +92,7 @@ mod implementation {
     /// Whether `metatype` resolves `__instancecheck__` (as the interpreter looks it up for `isinstance()`) to
     /// `type.__instancecheck__`.
     #[inline]
-    unsafe fn has_type_instancecheck(py: Python<'_>, metatype: *mut ffi::PyTypeObject) -> bool {
+    pub(super) unsafe fn has_type_instancecheck(py: Python<'_>, metatype: *mut ffi::PyTypeObject) -> bool {
         unsafe {
             #[cfg(all(Py_3_11, not(Py_GIL_DISABLED)))]
             let tag_before = {

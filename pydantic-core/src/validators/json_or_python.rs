@@ -58,6 +58,10 @@ impl Validator for JsonOrPython {
         }
     }
 
+    fn is_inert(&self, visit: &mut super::InertVisit) -> bool {
+        self.json.is_inert(visit) && self.python.is_inert(visit)
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }

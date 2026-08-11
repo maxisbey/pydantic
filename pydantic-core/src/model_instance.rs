@@ -102,7 +102,11 @@ mod implementation {
     /// The descriptors of the four attributes (indexed by `InstanceAttribute`) for some class.
     type Descriptors = [*mut ffi::PyObject; 4];
 
-    const GENERIC: (Access, Descriptors) = (Access::Generic, [std::ptr::null_mut(); 4]);
+    /// What `resolve()` establishes for a class: the access, the descriptors, and whether setting `__dict__` to a
+    /// dict through its descriptor amounts to swapping the instance's dict pointer (see `plain_dict_setter()`).
+    type Resolved = (Access, Descriptors, bool);
+
+    const GENERIC: Resolved = (Access::Generic, [std::ptr::null_mut(); 4], false);
 
     /// What is remembered for one class: under which version tag of which class which access was established,
     /// with the descriptors for the direct accesses (borrowed pointers: the descriptors are owned by the namespace
@@ -116,13 +120,15 @@ mod implementation {
         tag: AtomicU32,
         /// An `Access` value.
         access: AtomicU8,
+        /// See `Resolved`.
+        plain_dict: AtomicU8,
         descriptors: [AtomicPtr<ffi::PyObject>; 4],
     }
 
     /// Establish how instances of (exactly) `tp` can be accessed right now: the access, the descriptors, and the
     /// version tag of `tp` this holds under (0 if it can't be remembered).
     #[cold]
-    unsafe fn resolve(py: Python<'_>, tp: *mut ffi::PyTypeObject) -> (Access, Descriptors, u32) {
+    unsafe fn resolve(py: Python<'_>, tp: *mut ffi::PyTypeObject) -> (Resolved, u32) {
         unsafe {
             // (all five lookups as one consistent view of the class, or nothing to remember -- see the function)
             let Some(([getattribute, found @ ..], tag)) = consistent_lookups(
@@ -135,7 +141,7 @@ mod implementation {
                     InstanceAttribute::FieldsSet.name(py).as_ptr(),
                 ],
             ) else {
-                return (GENERIC.0, GENERIC.1, 0);
+                return (GENERIC, 0);
             };
             let mut descriptors = [std::ptr::null_mut(); 4];
             let mut access = Access::DirectSet;
@@ -186,8 +192,72 @@ mod implementation {
                     access = Access::Direct;
                 }
             }
-            (access, descriptors, tag)
+            // (`plain_dict_setter()` only reads the descriptor and type flags: nothing runs)
+            let plain_dict =
+                access != Access::Generic && plain_dict_setter(tp, descriptors[InstanceAttribute::Dict as usize]);
+            ((access, descriptors, plain_dict), tag)
         }
+    }
+
+    /// Whether setting `__dict__` to a dict on an instance of (exactly) `tp` through `descriptor` -- the getset
+    /// descriptor that name resolves to -- comes down to swapping the pointer `_PyObject_GetDictPtr()` gives (new
+    /// reference in, old one released): the descriptor's setter is one of the interpreter's own `__dict__` setters
+    /// (`subtype_setdict()` given by `type.__new__()`, or `PyObject_GenericSetDict()`; identified by the getset
+    /// definition living in the interpreter's image), all of which do that for a dict value unless the instance
+    /// keeps its attributes as inline values (3.13+; excluded here, as `_PyObject_GetDictPtr()` would materialize
+    /// a dict for those first).
+    unsafe fn plain_dict_setter(tp: *mut ffi::PyTypeObject, descriptor: *mut ffi::PyObject) -> bool {
+        // (established -- and exercised -- for the managed dicts of 3.12+; the descriptor call before that)
+        #[cfg(not(Py_3_12))]
+        {
+            let _ = (tp, descriptor);
+            false
+        }
+        #[cfg(Py_3_12)]
+        unsafe {
+            #[cfg(Py_3_13)]
+            if ffi::PyType_GetFlags(tp) & TPFLAGS_INLINE_VALUES != 0 {
+                return false;
+            }
+            #[cfg(not(Py_3_13))]
+            let _ = tp;
+            let getset = (*descriptor.cast::<ffi::PyGetSetDescrObject>()).d_getset;
+            !getset.is_null()
+                && (*getset).set.is_some()
+                && !(*getset).name.is_null()
+                && std::ffi::CStr::from_ptr((*getset).name) == c"__dict__"
+                && in_interpreter_image(getset.cast::<c_void>().cast_const())
+        }
+    }
+
+    /// Whether `address` lies within the loaded image (shared library or executable) of the interpreter itself.
+    #[cfg(unix)]
+    #[cfg_attr(not(Py_3_12), allow(dead_code))]
+    fn in_interpreter_image(address: *const c_void) -> bool {
+        #[repr(C)]
+        #[allow(clippy::struct_field_names)]
+        struct DlInfo {
+            dli_fname: *const std::ffi::c_char,
+            dli_fbase: *mut c_void,
+            dli_sname: *const std::ffi::c_char,
+            dli_saddr: *mut c_void,
+        }
+        unsafe extern "C" {
+            fn dladdr(address: *const c_void, info: *mut DlInfo) -> c_int;
+        }
+        let locate = |address: *const c_void| {
+            let mut info = std::mem::MaybeUninit::<DlInfo>::zeroed();
+            // SAFETY: `dladdr()` only writes `info`, for any address
+            unsafe { (dladdr(address, info.as_mut_ptr()) != 0).then(|| info.assume_init().dli_fbase) }
+        };
+        let anchor = std::ptr::addr_of!(ffi::PyBaseObject_Type).cast::<c_void>();
+        matches!((locate(address), locate(anchor)), (Some(a), Some(b)) if !a.is_null() && a == b)
+    }
+
+    #[cfg(not(unix))]
+    #[cfg_attr(not(Py_3_12), allow(dead_code))]
+    fn in_interpreter_image(_address: *const c_void) -> bool {
+        false
     }
 
     impl Entry {
@@ -199,6 +269,7 @@ mod implementation {
                 class: AtomicPtr::new(std::ptr::null_mut()),
                 tag: AtomicU32::new(0),
                 access: AtomicU8::new(Access::Generic as u8),
+                plain_dict: AtomicU8::new(0),
                 descriptors: [
                     AtomicPtr::new(std::ptr::null_mut()),
                     AtomicPtr::new(std::ptr::null_mut()),
@@ -211,7 +282,7 @@ mod implementation {
         /// How instances of (exactly) `tp` can be accessed right now, from this entry if it is about `tp` under its
         /// current version tag, established (and stored in this entry) otherwise.
         #[inline]
-        unsafe fn access(&self, py: Python<'_>, tp: *mut ffi::PyTypeObject) -> (Access, Descriptors) {
+        unsafe fn access(&self, py: Python<'_>, tp: *mut ffi::PyTypeObject) -> Resolved {
             unsafe {
                 let tag = version_tag(tp);
                 if tag != 0 && tag == self.tag.load(Ordering::Acquire) && tp == self.class.load(Ordering::Relaxed) {
@@ -223,6 +294,7 @@ mod implementation {
                     return (
                         access,
                         std::array::from_fn(|i| self.descriptors[i].load(Ordering::Relaxed)),
+                        self.plain_dict.load(Ordering::Relaxed) != 0,
                     );
                 }
                 self.miss(py, tp)
@@ -230,9 +302,9 @@ mod implementation {
         }
 
         #[cold]
-        unsafe fn miss(&self, py: Python<'_>, tp: *mut ffi::PyTypeObject) -> (Access, Descriptors) {
+        unsafe fn miss(&self, py: Python<'_>, tp: *mut ffi::PyTypeObject) -> Resolved {
             unsafe {
-                let (access, descriptors, tag) = resolve(py, tp);
+                let ((access, descriptors, plain_dict), tag) = resolve(py, tp);
                 if tag != 0 {
                     self.tag.store(0, Ordering::Relaxed);
                     self.class.store(tp, Ordering::Relaxed);
@@ -240,18 +312,19 @@ mod implementation {
                         self.descriptors[i].store(*descriptor, Ordering::Relaxed);
                     }
                     self.access.store(access as u8, Ordering::Relaxed);
+                    self.plain_dict.store(u8::from(plain_dict), Ordering::Relaxed);
                     self.tag.store(tag, Ordering::Release);
                 }
-                (access, descriptors)
+                (access, descriptors, plain_dict)
             }
         }
     }
 
-    #[cfg(Py_3_13)]
     unsafe extern "C" {
         // Declared in `Include/cpython/object.h` (not exposed by `pyo3-ffi`): the address of the `__dict__` pointer
         // of an instance (null if it can't have one). Only creates the dictionary for the types storing attributes
-        // as inline values (excluded above; classes with `BaseModel`'s `__slots__` never are).
+        // as inline values (3.13+, excluded wherever this is used; classes with `BaseModel`'s `__slots__` never are
+        // on 3.13) or, before 3.13, still holding the values they are created with (as the `__dict__` setter does).
         fn _PyObject_GetDictPtr(obj: *mut ffi::PyObject) -> *mut *mut ffi::PyObject;
     }
 
@@ -261,7 +334,7 @@ mod implementation {
 
     /// Something establishing how the instances of a class can be accessed.
     trait AccessSource {
-        unsafe fn access(&self, py: Python<'_>, tp: *mut ffi::PyTypeObject) -> (Access, Descriptors);
+        unsafe fn access(&self, py: Python<'_>, tp: *mut ffi::PyTypeObject) -> Resolved;
     }
 
     /// `getattr(obj, name)` at the C level: a new reference, or null with an exception set.
@@ -275,7 +348,7 @@ mod implementation {
         // SAFETY (of the callers): the GIL is held; `obj` is a valid object, and see `Entry` for the descriptors.
         unsafe {
             let tp = ffi::Py_TYPE(obj);
-            if let (Access::Direct, descriptors) = source.access(py, tp) {
+            if let (Access::Direct, descriptors, _) = source.access(py, tp) {
                 let descriptor = descriptors[attribute as usize];
                 // (what `object.__getattribute__()` does with the data descriptor it finds)
                 ffi::Py_INCREF(descriptor);
@@ -310,16 +383,65 @@ mod implementation {
         // SAFETY (of the callers): as for `get_raw()`.
         unsafe {
             let tp = ffi::Py_TYPE(obj);
-            if let (Access::Direct | Access::DirectSet, descriptors) = source.access(py, tp) {
-                let descriptor = descriptors[attribute as usize];
-                // (what `PyObject_GenericSetAttr()` does with the descriptor having a `__set__()` it finds)
-                ffi::Py_INCREF(descriptor);
-                let set = (*ffi::Py_TYPE(descriptor)).tp_descr_set.unwrap();
-                let result = set(descriptor, obj, value);
-                ffi::Py_DECREF(descriptor);
-                return result;
+            if let (Access::Direct | Access::DirectSet, descriptors, plain_dict) = source.access(py, tp) {
+                return store(
+                    descriptors[attribute as usize],
+                    attribute as usize,
+                    plain_dict,
+                    obj,
+                    value,
+                );
             }
             ffi::PyObject_GenericSetAttr(obj, attribute.name(py).as_ptr(), value)
+        }
+    }
+
+    /// What `PyObject_GenericSetAttr()` does with the data descriptor it finds: call its `__set__()` -- or, for the
+    /// slot members (`__pydantic_extra__`, `__pydantic_private__`, `__pydantic_fields_set__`: a member descriptor,
+    /// as `resolve()` checked, which applies to `obj`, an instance of the class it was looked up on), what that call
+    /// (`member_set()` / `PyMember_SetOne()`) does for a value and a writable `Py_T_OBJECT_EX` member: swap the
+    /// pointer at the member offset. 0, or -1 with an exception set.
+    ///
+    /// Likewise for `__dict__` set to a dict where `plain_dict_setter()`: swap the instance's dict pointer.
+    #[inline]
+    unsafe fn store(
+        descriptor: *mut ffi::PyObject,
+        index: usize,
+        plain_dict: bool,
+        obj: *mut ffi::PyObject,
+        value: *mut ffi::PyObject,
+    ) -> c_int {
+        unsafe {
+            if index == InstanceAttribute::Dict as usize {
+                if plain_dict
+                    && !value.is_null()
+                    && ffi::PyDict_Check(value) != 0
+                    && let pointer = _PyObject_GetDictPtr(obj)
+                    && !pointer.is_null()
+                {
+                    ffi::Py_INCREF(value);
+                    let old = std::ptr::replace(pointer, value);
+                    ffi::Py_XDECREF(old);
+                    return 0;
+                }
+            } else if !value.is_null()
+                && let member = (*descriptor.cast::<ffi::PyMemberDescrObject>()).d_member
+                && (*member).type_code == ffi::Py_T_OBJECT_EX
+                && (*member).flags == 0
+            {
+                // (member offsets of object slots are pointer-aligned)
+                #[allow(clippy::cast_ptr_alignment)]
+                let slot = obj.cast::<u8>().offset((*member).offset).cast::<*mut ffi::PyObject>();
+                ffi::Py_INCREF(value);
+                let old = std::ptr::replace(slot, value);
+                ffi::Py_XDECREF(old);
+                return 0;
+            }
+            ffi::Py_INCREF(descriptor);
+            let set = (*ffi::Py_TYPE(descriptor)).tp_descr_set.unwrap();
+            let result = set(descriptor, obj, value);
+            ffi::Py_DECREF(descriptor);
+            result
         }
     }
 
@@ -351,6 +473,38 @@ mod implementation {
         }
     }
 
+    /// `object.__setattr__(obj, name, value)` for the four attributes in `InstanceAttribute` order, stopping at the
+    /// first failure (the accesses established once for the four).
+    #[inline]
+    fn set_all(source: &impl AccessSource, obj: &Bound<'_, PyAny>, values: [&Bound<'_, PyAny>; 4]) -> PyResult<()> {
+        let py = obj.py();
+        // SAFETY: valid objects, GIL held; see `Entry` for the descriptors.
+        unsafe {
+            let raw = obj.as_ptr();
+            let tp = ffi::Py_TYPE(raw);
+            let (access, descriptors, plain_dict) = source.access(py, tp);
+            for (index, value) in values.into_iter().enumerate() {
+                let value = value.as_ptr();
+                let result = match access {
+                    Access::Direct | Access::DirectSet => store(descriptors[index], index, plain_dict, raw, value),
+                    Access::Generic => ffi::PyObject_GenericSetAttr(raw, ATTRIBUTES[index].name(py).as_ptr(), value),
+                };
+                if result != 0 {
+                    return Err(PyErr::fetch(py));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// The four attributes, in order.
+    const ATTRIBUTES: [InstanceAttribute; 4] = [
+        InstanceAttribute::Dict,
+        InstanceAttribute::Extra,
+        InstanceAttribute::Private,
+        InstanceAttribute::FieldsSet,
+    ];
+
     /// The accessors of a model validator or serializer, giving the direct accesses to the (exact) instances of
     /// its class only. See the module documentation.
     pub struct InstanceAttributes {
@@ -366,7 +520,7 @@ mod implementation {
 
     impl AccessSource for InstanceAttributes {
         #[inline]
-        unsafe fn access(&self, py: Python<'_>, tp: *mut ffi::PyTypeObject) -> (Access, Descriptors) {
+        unsafe fn access(&self, py: Python<'_>, tp: *mut ffi::PyTypeObject) -> Resolved {
             if tp == self.class {
                 unsafe { self.entry.access(py, tp) }
             } else {
@@ -410,6 +564,12 @@ mod implementation {
         ) -> PyResult<()> {
             set(self, obj, attribute, value)
         }
+
+        /// `object.__setattr__()` of `__dict__`, `__pydantic_extra__`, `__pydantic_private__` and
+        /// `__pydantic_fields_set__` (in that order) to these `values`, stopping at the first failure.
+        pub fn set_all(&self, obj: &Bound<'_, PyAny>, values: [&Bound<'_, PyAny>; 4]) -> PyResult<()> {
+            set_all(self, obj, values)
+        }
     }
 
     /// Accessors for the instances of any class, remembering `N` classes (in entries indexed by class address:
@@ -420,7 +580,7 @@ mod implementation {
 
     impl<const N: usize> AccessSource for TypeCache<N> {
         #[inline]
-        unsafe fn access(&self, py: Python<'_>, tp: *mut ffi::PyTypeObject) -> (Access, Descriptors) {
+        unsafe fn access(&self, py: Python<'_>, tp: *mut ffi::PyTypeObject) -> Resolved {
             // (type objects are at least 16-bytes aligned and hundreds of bytes long)
             unsafe { self.entries[(tp as usize >> 5) % N].access(py, tp) }
         }
@@ -596,6 +756,23 @@ mod implementation {
             value: &Bound<'_, PyAny>,
         ) -> PyResult<()> {
             generic_setattr(obj, attribute.name(obj.py()), value)
+        }
+
+        /// `object.__setattr__()` of `__dict__`, `__pydantic_extra__`, `__pydantic_private__` and
+        /// `__pydantic_fields_set__` (in that order) to these `values`, stopping at the first failure.
+        pub fn set_all(&self, obj: &Bound<'_, PyAny>, values: [&Bound<'_, PyAny>; 4]) -> PyResult<()> {
+            for (attribute, value) in [
+                InstanceAttribute::Dict,
+                InstanceAttribute::Extra,
+                InstanceAttribute::Private,
+                InstanceAttribute::FieldsSet,
+            ]
+            .into_iter()
+            .zip(values)
+            {
+                self.set(obj, attribute, value)?;
+            }
+            Ok(())
         }
     }
 }

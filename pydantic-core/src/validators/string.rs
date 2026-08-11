@@ -91,6 +91,11 @@ impl Validator for StrValidator {
             })
     }
 
+    // (nothing from the schema gets called)
+    fn is_inert(&self, _visit: &mut super::InertVisit) -> bool {
+        true
+    }
+
     fn get_name(&self) -> &str {
         Self::EXPECTED_TYPE
     }
@@ -182,6 +187,11 @@ impl Validator for StrConstrainedValidator {
             either_str.as_py_string(py, state.cache_str())
         };
         Ok(py_string.into_py_any(py)?)
+    }
+
+    // (nothing from the schema gets called)
+    fn is_inert(&self, _visit: &mut super::InertVisit) -> bool {
+        true
     }
 
     fn get_name(&self) -> &'static str {

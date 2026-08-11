@@ -186,6 +186,12 @@ impl<T: Debug> LiteralLookup<T> {
         Ok(None)
     }
 
+    /// Whether only `bool` / `int` / `str` values are expected, i.e. `validate()` involves nothing but the hashing and
+    /// comparisons of these types and of the input (as opposed to those of arbitrary expected objects).
+    pub fn expects_only_primitives(&self) -> bool {
+        self.expected_py_dict.is_none() && self.expected_py_values.is_none()
+    }
+
     /// Used by int enums
     pub fn validate_int<'a, 'py, I: Input<'py> + ?Sized>(
         &self,
@@ -294,6 +300,11 @@ impl Validator for LiteralValidator {
                 input,
             )),
         }
+    }
+
+    // (arbitrary expected objects get compared with the input, `bool` / `int` / `str` ones just that)
+    fn is_inert(&self, _visit: &mut super::InertVisit) -> bool {
+        self.lookup.expects_only_primitives()
     }
 
     fn get_name(&self) -> &str {

@@ -124,6 +124,13 @@ impl Validator for DefinitionRefValidator {
         })
     }
 
+    fn is_inert(&self, visit: &mut super::InertVisit) -> bool {
+        visit.through_definition(self.definition.id(), |visit| {
+            self.definition
+                .read(|validator| validator.is_some_and(|validator| validator.is_inert(visit)))
+        })
+    }
+
     fn get_name(&self) -> &str {
         self.definition.get_or_init_name(|v| v.get_name().into())
     }

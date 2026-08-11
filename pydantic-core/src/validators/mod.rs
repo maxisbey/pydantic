@@ -1129,6 +1129,36 @@ pub enum CombinedValidator {
     Prebuilt(prebuilt::PrebuiltValidator),
 }
 
+/// Book-keeping for `Validator::is_inert()` over recursive schemas: the definitions currently being looked through.
+#[derive(Default)]
+pub struct InertVisit {
+    definitions: smallvec::SmallVec<[usize; 8]>,
+}
+
+impl InertVisit {
+    /// Looks through the definition `definition_id` with `f`, assuming it inert if it is already being looked through
+    /// (a cycle can't make a validation less inert than its members).
+    pub fn through_definition(&mut self, definition_id: usize, f: impl FnOnce(&mut Self) -> bool) -> bool {
+        if self.definitions.contains(&definition_id) {
+            return true;
+        }
+        self.definitions.push(definition_id);
+        let inert = f(self);
+        self.definitions.pop();
+        inert
+    }
+
+    /// Whether a result obtained now is unconditional (see `Validator::is_inert()`), i.e. can be cached.
+    pub fn is_definitive(&self) -> bool {
+        self.definitions.is_empty()
+    }
+}
+
+/// Whether all of these validators are inert (see `Validator::is_inert()`).
+pub fn all_inert<'a>(validators: impl IntoIterator<Item = &'a Arc<CombinedValidator>>, visit: &mut InertVisit) -> bool {
+    validators.into_iter().all(|v| v.is_inert(visit))
+}
+
 /// This trait must be implemented by all validators, it allows various validators to be accessed consistently,
 /// validators defined in `build_validator` also need `EXPECTED_TYPE` as a const, but that can't be part of the trait
 #[enum_dispatch(CombinedValidator)]
@@ -1149,6 +1179,18 @@ pub trait Validator: Send + Sync + Debug {
         _state: &mut ValidationState<'_, 'py>,
     ) -> ValResult<Option<Py<PyAny>>> {
         Ok(None)
+    }
+
+    /// Whether a validation by this validator -- whatever the input and the outcome -- never calls back into Python
+    /// code supplied through the schema: validator functions, default factories, class instantiation and its hooks
+    /// (`__new__`, `__init__`, `__post_init__`, `model_post_init`, `__del__`), `isinstance()` hooks, enum classes...
+    /// so that work of such a validation can be left out or done differently where the outcome is known to be the
+    /// same without that being observable.
+    ///
+    /// Conservative: `false` unless established. `visit` keeps track of the (possibly recursive) definitions being
+    /// looked through: a result obtained while it is not empty rests on assumptions about them and must not be cached.
+    fn is_inert(&self, _visit: &mut InertVisit) -> bool {
+        false
     }
 
     /// Validate assignment to a field of a model
@@ -1190,6 +1232,10 @@ impl<T: Validator> Validator for Box<T> {
         state: &mut ValidationState<'_, 'py>,
     ) -> ValResult<Option<Py<PyAny>>> {
         (**self).default_value(py, outer_loc, state)
+    }
+
+    fn is_inert(&self, visit: &mut InertVisit) -> bool {
+        (**self).is_inert(visit)
     }
 
     fn validate_assignment<'py>(
