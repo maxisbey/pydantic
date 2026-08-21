@@ -358,6 +358,8 @@ pub(crate) fn infer_to_python_known<'py>(
                 infer_to_python(&v, state)?
             }
             ObType::Generator => {
+                // (gets iterated)
+                state.user_code_ahead()?;
                 let py_seq = value.cast::<PyIterator>()?;
                 let mut items = Vec::new();
                 let filter = AnyFilter::new();
@@ -378,6 +380,8 @@ pub(crate) fn infer_to_python_known<'py>(
             }
             ObType::Pattern => serialize_pattern(value, serialize_to_python(py))?,
             ObType::Unknown => {
+                // (`fallback` or `str()` gets called)
+                state.user_code_ahead()?;
                 if let Some(fallback) = &state.extra.fallback {
                     let next_value = fallback.call1((value,))?;
                     let next_result = infer_to_python(&next_value, state);
@@ -424,6 +428,8 @@ pub(crate) fn infer_to_python_known<'py>(
             ObType::PydanticSerializable => serialize_pydantic_serializable(value, state, serialize_to_python(py))?,
             ObType::Dataclass => infer_serialize_dataclass(value, state, serialize_to_python(py))?,
             ObType::Generator => {
+                // (gets iterated, later)
+                state.user_code_ahead()?;
                 let iter = super::type_serializers::generator::SerializationIterator::new(
                     value.cast()?,
                     super::type_serializers::any::AnySerializer::get(),
@@ -438,6 +444,8 @@ pub(crate) fn infer_to_python_known<'py>(
             }
             ObType::Fraction => value.to_string().into_py_any(py)?,
             ObType::Unknown => {
+                // (`fallback` or `str()` gets called)
+                state.user_code_ahead()?;
                 if let Some(fallback) = &state.extra.fallback {
                     let next_value = fallback.call1((value,))?;
                     let next_result = infer_to_python(&next_value, state);
@@ -747,6 +755,8 @@ pub(crate) fn infer_serialize_known<'py, S: Serializer>(
             infer_serialize(&v, serializer, state)
         }
         ObType::Generator => {
+            // (gets iterated)
+            state.user_code_ahead().map_err(py_err_se_err)?;
             let py_seq = value.cast::<PyIterator>().map_err(py_err_se_err)?;
             let mut seq = serializer.serialize_seq(None)?;
             let filter = AnyFilter::new();
@@ -763,6 +773,8 @@ pub(crate) fn infer_serialize_known<'py, S: Serializer>(
         }
         ObType::Pattern => serialize_pattern(value, serialize_to_json(serializer)).map_err(unwrap_ser_error),
         ObType::Unknown => {
+            // (`fallback` or `str()` gets called)
+            state.user_code_ahead().map_err(py_err_se_err)?;
             if let Some(fallback) = &state.extra.fallback {
                 let next_value = fallback.call1((value,)).map_err(py_err_se_err)?;
                 infer_serialize(&next_value, serializer, state)
@@ -947,6 +959,8 @@ pub(crate) fn infer_json_key_known<'a, 'py>(
                 .into_owned(),
         )),
         ObType::Unknown => {
+            // (`fallback` or `str()` gets called)
+            state.user_code_ahead()?;
             if let Some(fallback) = &state.extra.fallback {
                 let next_key = fallback.call1((key,))?;
                 infer_json_key(&next_key, state).map(|cow| Cow::Owned(cow.into_owned()))

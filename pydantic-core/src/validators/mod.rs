@@ -1159,6 +1159,15 @@ pub fn all_inert<'a>(validators: impl IntoIterator<Item = &'a Arc<CombinedValida
     validators.into_iter().all(|v| v.is_inert(visit))
 }
 
+impl CombinedValidator {
+    /// Whether `default_value()` is known to always be `Ok(None)` ("no default: a missing field is an error"): the
+    /// case of every validator but `WithDefaultValidator` -- the only one having defaults -- and the ones delegating
+    /// `default_value()` to another validator (`DefinitionRefValidator`).
+    pub fn never_has_default(&self) -> bool {
+        !matches!(self, Self::WithDefault(_) | Self::DefinitionRef(_))
+    }
+}
+
 /// This trait must be implemented by all validators, it allows various validators to be accessed consistently,
 /// validators defined in `build_validator` also need `EXPECTED_TYPE` as a const, but that can't be part of the trait
 #[enum_dispatch(CombinedValidator)]
@@ -1184,13 +1193,36 @@ pub trait Validator: Send + Sync + Debug {
     /// Whether a validation by this validator -- whatever the input and the outcome -- never calls back into Python
     /// code supplied through the schema: validator functions, default factories, class instantiation and its hooks
     /// (`__new__`, `__init__`, `__post_init__`, `model_post_init`, `__del__`), `isinstance()` hooks, enum classes...
-    /// so that work of such a validation can be left out or done differently where the outcome is known to be the
-    /// same without that being observable.
+    /// so that not doing a validation whose failure is known in advance (see `quick_reject()`) is unobservable.
     ///
     /// Conservative: `false` unless established. `visit` keeps track of the (possibly recursive) definitions being
     /// looked through: a result obtained while it is not empty rests on assumptions about them and must not be cached.
     fn is_inert(&self, _visit: &mut InertVisit) -> bool {
         false
+    }
+
+    /// Union member pre-selection: `true` if it is certain -- from a look at `input` alone, running no Python code --
+    /// that `self.validate(py, input, state)` would fail with line errors, and that doing that validation would have
+    /// no effect observable from Python (it `is_inert()`). `state` is then left as that failed validation would have
+    /// left it (up to `exactness`, which only matters for successes); otherwise (`false`: "can't tell"), untouched.
+    fn quick_reject<'py>(&self, _input: &(impl Input<'py> + ?Sized), _state: &mut ValidationState<'_, 'py>) -> bool {
+        false
+    }
+
+    /// Whether `quick_reject()` may ever return `true` (implemented along with it), for callers to spare the call.
+    fn may_quick_reject(&self) -> bool {
+        false
+    }
+
+    /// For a union's `TagIndex`: the model validator this one's `quick_reject()` is that of, if any.
+    fn tag_model(&self) -> Option<&model::ModelValidator> {
+        None
+    }
+
+    /// Whether a validation by this validator may add to `state.fields_set_count` (as those of models, dataclasses
+    /// and typed dicts do, wherever nested). Conservative: `true` unless established.
+    fn adds_fields_set(&self) -> bool {
+        true
     }
 
     /// Validate assignment to a field of a model
@@ -1236,6 +1268,22 @@ impl<T: Validator> Validator for Box<T> {
 
     fn is_inert(&self, visit: &mut InertVisit) -> bool {
         (**self).is_inert(visit)
+    }
+
+    fn quick_reject<'py>(&self, input: &(impl Input<'py> + ?Sized), state: &mut ValidationState<'_, 'py>) -> bool {
+        (**self).quick_reject(input, state)
+    }
+
+    fn may_quick_reject(&self) -> bool {
+        (**self).may_quick_reject()
+    }
+
+    fn tag_model(&self) -> Option<&model::ModelValidator> {
+        (**self).tag_model()
+    }
+
+    fn adds_fields_set(&self) -> bool {
+        (**self).adds_fields_set()
     }
 
     fn validate_assignment<'py>(

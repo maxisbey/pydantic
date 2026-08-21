@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::convert::Infallible;
 use std::ffi::CString;
 use std::fmt;
@@ -33,7 +34,67 @@ pub(crate) struct SerializationState<'py> {
     pub include_exclude: IncludeExclude<'py>,
     /// Global settings for the serialization process
     pub extra: Extra<'py>,
+    /// JSON output currently being written, in a form that a fragment can be written for on the side (see
+    /// `JsonTrial`), if so
+    pub json_form: JsonForm,
+    /// State of the JSON trials (of union choices) currently underway, see there
+    pub json_trial: JsonTrial,
 }
+
+/// The kind of JSON output being written by `to_json` & co.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum JsonForm {
+    /// none, or one that a separately written fragment couldn't simply be pasted into (indented output)
+    #[default]
+    Off,
+    /// compact
+    Compact,
+    /// compact, non-ASCII escaped
+    EscapeNonAscii,
+}
+
+/// Union choices that only accept direct instances of one class get to write such a value out as JSON on the
+/// side first - a *trial*, taken over verbatim if it completes - rather than being tried in Python mode (for
+/// the outcome to then be written out by inference). A trial is called off the moment it would run any user
+/// code (a serializer function, a computed field, a `fallback`, ...), and doesn't count if it fails otherwise:
+/// the choice is then tried the established way, as if nothing had happened (nothing observable has).
+#[derive(Debug, Default)]
+pub(crate) struct JsonTrial {
+    /// nesting depth of the trials underway (a choice under trial can hold unions of its own)
+    depth: u32,
+    /// whether the innermost trial has been called off
+    called_off: Cell<bool>,
+    /// the buffer trials are written to (taken out while in use)
+    pub scratch: Vec<u8>,
+}
+
+impl JsonTrial {
+    pub fn active(&self) -> bool {
+        self.depth != 0
+    }
+
+    /// Enters a trial; hands back what to pass `leave()`.
+    pub fn enter(&mut self) -> bool {
+        self.depth += 1;
+        self.called_off.replace(false)
+    }
+
+    /// Leaves the innermost trial; whether it was called off.
+    pub fn leave(&mut self, outer_called_off: bool) -> bool {
+        self.depth -= 1;
+        self.called_off.replace(outer_called_off)
+    }
+
+    /// Calls the innermost trial off; the error to propagate for that.
+    #[cold]
+    fn call_off(&self) -> PyErr {
+        self.called_off.set(true);
+        PydanticSerializationError::new_err(JSON_TRIAL_CALLED_OFF)
+    }
+}
+
+/// The message of the (internal, never surfacing) error by which a JSON trial is called off
+pub(crate) const JSON_TRIAL_CALLED_OFF: &str = "__PydanticSerializer_JsonTrialCalledOff__";
 
 /// Values of include/exclude parameters passed to serialization functions
 #[derive(Clone)]
@@ -74,12 +135,25 @@ impl<'py> SerializationState<'py> {
             check: SerCheck::None,
             include_exclude: IncludeExclude { include, exclude },
             extra,
+            json_form: JsonForm::Off,
+            json_trial: JsonTrial::default(),
         })
     }
 
     #[inline]
     pub fn py(&self) -> Python<'py> {
         self.extra.py
+    }
+
+    /// To be called ahead of running any user code: inside a JSON trial (see there) that doesn't happen, the
+    /// trial is called off instead - by the error this gives then, which is to be propagated.
+    #[inline]
+    pub fn user_code_ahead(&self) -> PyResult<()> {
+        if self.json_trial.active() {
+            Err(self.json_trial.call_off())
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -353,6 +427,8 @@ impl ExtraOwned {
                 include: self.include.as_ref().map(|m| m.bind(py).clone()),
                 exclude: self.exclude.as_ref().map(|m| m.bind(py).clone()),
             },
+            json_form: JsonForm::Off,
+            json_trial: JsonTrial::default(),
             extra,
         }
     }
@@ -454,6 +530,16 @@ impl CollectWarnings {
             mode,
             warnings: Vec::new(),
         }
+    }
+
+    /// The number of warnings collected so far ...
+    pub fn len(&self) -> usize {
+        self.warnings.len()
+    }
+
+    /// ... to get back to.
+    pub fn truncate(&mut self, len: usize) {
+        self.warnings.truncate(len);
     }
 
     pub fn register_warning(&mut self, warning: PydanticSerializationUnexpectedValue) {

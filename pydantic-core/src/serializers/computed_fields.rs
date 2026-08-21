@@ -50,6 +50,10 @@ impl ComputedFields {
         if state.extra.round_trip || state.extra.exclude_computed_fields {
             return Ok(());
         }
+        if !self.0.is_empty() {
+            // (property getters)
+            state.user_code_ahead()?;
+        }
 
         for computed_field in &self.0 {
             let property_name_py = computed_field.property_name.as_py_str().bind(state.py()).clone();

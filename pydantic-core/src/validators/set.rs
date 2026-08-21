@@ -84,6 +84,10 @@ impl Validator for SetValidator {
         self.item_validator.is_inert(visit)
     }
 
+    fn adds_fields_set(&self) -> bool {
+        self.item_validator.adds_fields_set()
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }

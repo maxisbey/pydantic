@@ -109,6 +109,10 @@ impl Validator for DateValidator {
         true
     }
 
+    fn adds_fields_set(&self) -> bool {
+        false
+    }
+
     fn get_name(&self) -> &str {
         Self::EXPECTED_TYPE
     }

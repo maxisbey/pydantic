@@ -56,6 +56,22 @@ impl Validator for PrebuiltValidator {
         self.schema_validator.get().validator.is_inert(visit)
     }
 
+    fn may_quick_reject(&self) -> bool {
+        self.schema_validator.get().validator.may_quick_reject()
+    }
+
+    fn quick_reject<'py>(&self, input: &(impl Input<'py> + ?Sized), state: &mut ValidationState<'_, 'py>) -> bool {
+        self.schema_validator.get().validator.quick_reject(input, state)
+    }
+
+    fn tag_model(&self) -> Option<&super::model::ModelValidator> {
+        self.schema_validator.get().validator.tag_model()
+    }
+
+    fn adds_fields_set(&self) -> bool {
+        self.schema_validator.get().validator.adds_fields_set()
+    }
+
     fn get_name(&self) -> &str {
         self.schema_validator.get().validator.get_name()
     }

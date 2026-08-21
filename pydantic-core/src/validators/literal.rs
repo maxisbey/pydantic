@@ -4,8 +4,9 @@ use core::fmt::Debug;
 use std::cell::OnceCell;
 use std::sync::Arc;
 
+use jiter::JsonValue;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyString};
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
 use pyo3::{PyTraverseError, PyVisit, intern};
 
 use crate::build_tools::{py_schema_err, py_schema_error_type};
@@ -259,6 +260,41 @@ impl<T: Debug> LiteralLookup<T> {
         self.expected_py_dict.is_none() && self.expected_py_values.is_none()
     }
 
+    /// Whether only strings are expected, i.e. `validate()` comes down to looking up an exact (Python) / any (JSON)
+    /// string input in `expected_str`, and anything else in `expected_py_primitives` (a dict with these strings as
+    /// keys), by hash and equality.
+    pub fn expects_only_strings(&self) -> bool {
+        self.expected_str.is_some()
+            && self.expected_bool.is_none()
+            && self.expected_int.is_none()
+            && self.expects_only_primitives()
+    }
+
+    /// Union member pre-selection support (see `Validator::quick_reject()`): whether `validate()` certainly finds no
+    /// match for this Python input, established without running any Python code (`false`: it may, or can't tell so).
+    pub fn certainly_no_match_py(&self, input: &Bound<'_, PyAny>) -> bool {
+        self.expects_only_strings() && self.certainly_no_match(StringsLiteralInput::py(input))
+    }
+
+    /// `certainly_no_match_py()` for a JSON input.
+    pub fn certainly_no_match_json(&self, input: &JsonValue<'_>) -> bool {
+        self.expects_only_strings() && self.certainly_no_match(StringsLiteralInput::json(input))
+    }
+
+    /// `certainly_no_match_py()` / `_json()` of an `expects_only_strings()` lookup by `StringsLiteralInput`.
+    pub fn certainly_no_match(&self, input: StringsLiteralInput<'_>) -> bool {
+        match input {
+            StringsLiteralInput::Str(s) => !self.expected_str.as_ref().unwrap().contains_key(s),
+            StringsLiteralInput::NoMatch => true,
+            StringsLiteralInput::Unknown => false,
+        }
+    }
+
+    /// The expected strings of an `expects_only_strings()` lookup.
+    pub fn expected_strings(&self) -> impl Iterator<Item = &str> {
+        self.expected_str.iter().flat_map(|map| map.keys().map(String::as_str))
+    }
+
     /// Used by int enums
     pub fn validate_int<'a, 'py, I: Input<'py> + ?Sized>(
         &self,
@@ -301,6 +337,44 @@ impl<T: Debug> LiteralLookup<T> {
             return Ok(Some(&self.values[id]));
         }
         Ok(None)
+    }
+}
+
+/// An input to the `validate()` of an `expects_only_strings()` lookup, as far as can be told running nothing.
+pub enum StringsLiteralInput<'a> {
+    /// an exact `str` (Python) / a string (JSON): a match if among `expected_str`
+    Str(&'a str),
+    /// never a match: (Python) for these exact types, the hashing and the comparisons with the `str` keys of
+    /// `expected_py_primitives` are their own -- running nothing else -- and never a match (or a failure, for the
+    /// unhashable ones); (JSON) strict string validation fails, and that lookup goes as for Python
+    NoMatch,
+    /// can't tell (say a `str` subclass, compared by the methods of its own)
+    Unknown,
+}
+
+impl<'a> StringsLiteralInput<'a> {
+    pub fn py(input: &'a Bound<'_, PyAny>) -> Self {
+        if let Ok(py_str) = input.cast_exact::<PyString>() {
+            // (an undecodable one gets looked up as an object: no telling)
+            py_str.to_str().map_or(Self::Unknown, Self::Str)
+        } else if input.is_exact_instance_of::<PyInt>()
+            || input.is_exact_instance_of::<PyBool>()
+            || input.is_exact_instance_of::<PyFloat>()
+            || PyAnyMethods::is_none(input)
+            || input.is_exact_instance_of::<PyDict>()
+            || input.is_exact_instance_of::<PyList>()
+        {
+            Self::NoMatch
+        } else {
+            Self::Unknown
+        }
+    }
+
+    pub fn json(input: &'a JsonValue<'_>) -> Self {
+        match input {
+            JsonValue::Str(s) => Self::Str(s.as_ref()),
+            _ => Self::NoMatch,
+        }
     }
 }
 
@@ -374,8 +448,37 @@ impl Validator for LiteralValidator {
         self.lookup.expects_only_primitives()
     }
 
+    fn may_quick_reject(&self) -> bool {
+        self.lookup.expects_only_strings()
+    }
+
+    fn quick_reject<'py>(&self, input: &(impl Input<'py> + ?Sized), _state: &mut ValidationState<'_, 'py>) -> bool {
+        if let Some(py_input) = input.as_python() {
+            self.lookup.certainly_no_match_py(py_input)
+        } else if let Some(json_input) = input.as_json() {
+            self.lookup.certainly_no_match_json(json_input)
+        } else {
+            false
+        }
+    }
+
+    fn adds_fields_set(&self) -> bool {
+        false
+    }
+
     fn get_name(&self) -> &str {
         &self.name
+    }
+}
+
+impl LiteralValidator {
+    /// Whether this is a literal of strings only (see `LiteralLookup::expects_only_strings()`).
+    pub fn expects_only_strings(&self) -> bool {
+        self.lookup.expects_only_strings()
+    }
+
+    pub fn lookup(&self) -> &LiteralLookup<Py<PyAny>> {
+        &self.lookup
     }
 }
 

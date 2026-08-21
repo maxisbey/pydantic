@@ -84,6 +84,10 @@ impl Validator for LaxOrStrictValidator {
         self.lax_validator.is_inert(visit) && self.strict_validator.is_inert(visit)
     }
 
+    fn adds_fields_set(&self) -> bool {
+        self.lax_validator.adds_fields_set() || self.strict_validator.adds_fields_set()
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }

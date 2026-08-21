@@ -97,6 +97,24 @@ impl LookupPath {
         self.get_impl(dict, PyDictMethods::get_item, |d, loc| Ok(loc.py_get_item(&d)))
     }
 
+    /// `py_get_dict_item()` for a path that is a plain key (no `rest`), as a borrowed reference (valid as long as
+    /// the dict isn't modified): the same lookup, minus the reference counting.
+    #[cfg(not(Py_GIL_DISABLED))]
+    pub fn py_dict_plain_item<'a, 'py>(
+        &self,
+        dict: &'a Bound<'py, PyDict>,
+    ) -> PyResult<Option<Borrowed<'a, 'py, PyAny>>> {
+        debug_assert!(self.rest.is_empty());
+        dict_item_borrowed(dict, self.first_item.0.as_py_str().bind(dict.py()))
+    }
+
+    /// (an owned reference where other threads may modify the dict meanwhile)
+    #[cfg(Py_GIL_DISABLED)]
+    pub fn py_dict_plain_item<'py>(&self, dict: &Bound<'py, PyDict>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        debug_assert!(self.rest.is_empty());
+        self.py_get_dict_item(dict)
+    }
+
     pub fn py_get_string_mapping_item<'py>(&self, dict: &Bound<'py, PyDict>) -> ValResult<Option<StringMapping<'py>>> {
         if let Some(py_any) = self.py_get_dict_item(dict)? {
             let value = StringMapping::new_value(py_any)?;
@@ -411,6 +429,12 @@ impl LookupPathCollection {
         })
     }
 
+    /// See the field.
+    #[inline]
+    pub fn alias_is_name(&self) -> bool {
+        self.alias_is_name
+    }
+
     /// Looks the field up in `dict` along `lookup_paths(lookup_type)`: the first path present, with its item (or
     /// the error getting it gave), if any.
     ///
@@ -528,4 +552,34 @@ where
             }
         }
     }
+}
+
+/// `dict[key]` if any, as a borrowed reference (valid as long as the dict isn't modified): `PyDict::get_item()` minus
+/// the reference counting.
+#[cfg(not(Py_GIL_DISABLED))]
+pub fn dict_item_borrowed<'a, 'py>(
+    dict: &'a Bound<'py, PyDict>,
+    key: &Bound<'py, PyString>,
+) -> PyResult<Option<Borrowed<'a, 'py, PyAny>>> {
+    // SAFETY: valid dict and key objects; a borrowed reference or null (with an exception set on error) is returned
+    unsafe {
+        let item = pyo3::ffi::PyDict_GetItemWithError(dict.as_ptr(), key.as_ptr());
+        if item.is_null() {
+            match PyErr::take(dict.py()) {
+                Some(err) => Err(err),
+                None => Ok(None),
+            }
+        } else {
+            Ok(Some(Borrowed::from_ptr(dict.py(), item)))
+        }
+    }
+}
+
+/// (`dict_item_borrowed()` where other threads may modify the dict meanwhile: an owned reference)
+#[cfg(Py_GIL_DISABLED)]
+pub fn dict_item_borrowed<'py>(
+    dict: &Bound<'py, PyDict>,
+    key: &Bound<'py, PyString>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    dict.get_item(key)
 }

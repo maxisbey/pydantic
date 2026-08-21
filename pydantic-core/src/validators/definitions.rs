@@ -131,6 +131,33 @@ impl Validator for DefinitionRefValidator {
         })
     }
 
+    fn may_quick_reject(&self) -> bool {
+        true
+    }
+
+    fn quick_reject<'py>(&self, input: &(impl Input<'py> + ?Sized), state: &mut ValidationState<'_, 'py>) -> bool {
+        // Going by `validate()` (recursion guard included, for the same protection): a validation stopped by the
+        // recursion guard is one failing with a line error without running anything, and past it, one known to fail
+        // fails through this validator too; the state is left the same in both cases.
+        let reject = self.definition.read(|validator| {
+            let Some(validator) = validator else {
+                return false;
+            };
+            if let Some(id) = input.as_python().map(py_identity) {
+                let Ok(mut guard) = RecursionGuard::new(state, id, self.definition.id()) else {
+                    return true;
+                };
+                validator.quick_reject(input, guard.state())
+            } else {
+                validator.quick_reject(input, state)
+            }
+        });
+        if reject {
+            state.allow_partial = false.into();
+        }
+        reject
+    }
+
     fn get_name(&self) -> &str {
         self.definition.get_or_init_name(|v| v.get_name().into())
     }

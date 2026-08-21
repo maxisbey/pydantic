@@ -190,6 +190,10 @@ impl Validator for ListValidator {
         self.item_validator.as_ref().is_none_or(|v| v.is_inert(visit))
     }
 
+    fn adds_fields_set(&self) -> bool {
+        self.item_validator.as_ref().is_some_and(|v| v.adds_fields_set())
+    }
+
     fn get_name(&self) -> &str {
         // The logic here is a little janky, it's done to try to cache the formatted name
         // while also trying to render definitions correctly when possible.

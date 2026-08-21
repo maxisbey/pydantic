@@ -4,6 +4,7 @@ use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyDict, PyList, PyString, PyType};
 use std::borrow::Cow;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use crate::build_tools::{ExtraBehavior, py_schema_error_type};
 use crate::definitions::DefinitionsBuilder;
@@ -76,12 +77,26 @@ impl BuildSerializer for DataclassArgsBuilder {
     }
 }
 
-#[derive(Debug)]
 pub struct DataclassSerializer {
     class: Py<PyType>,
     serializer: Arc<CombinedSerializer>,
     fields: Vec<Py<PyString>>,
     name: String,
+    /// Whether a JSON trial (see there) of this serializer once had to be called off (so that it isn't tried again)
+    json_trial_futile: AtomicBool,
+}
+
+// (what `#[derive(Debug)]` would produce, minus the `json_trial_futile` flag)
+#[allow(clippy::missing_fields_in_debug)]
+impl std::fmt::Debug for DataclassSerializer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DataclassSerializer")
+            .field("class", &self.class)
+            .field("serializer", &self.serializer)
+            .field("fields", &self.fields)
+            .field("name", &self.name)
+            .finish()
+    }
 }
 
 impl BuildSerializer for DataclassSerializer {
@@ -112,6 +127,7 @@ impl BuildSerializer for DataclassSerializer {
             serializer,
             fields,
             name: class.getattr(intern!(py, "__name__"))?.extract()?,
+            json_trial_futile: AtomicBool::new(false),
         })
         .into())
     }
@@ -119,6 +135,10 @@ impl BuildSerializer for DataclassSerializer {
 
 impl DataclassSerializer {
     /// The dataclass type
+    pub(crate) fn json_trial_futile(&self) -> &AtomicBool {
+        &self.json_trial_futile
+    }
+
     pub(crate) fn class(&self) -> &Py<PyType> {
         &self.class
     }

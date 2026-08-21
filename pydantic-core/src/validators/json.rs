@@ -88,6 +88,10 @@ impl Validator for JsonValidator {
         self.validator.as_ref().is_none_or(|v| v.is_inert(visit))
     }
 
+    fn adds_fields_set(&self) -> bool {
+        self.validator.as_ref().is_some_and(|v| v.adds_fields_set())
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }

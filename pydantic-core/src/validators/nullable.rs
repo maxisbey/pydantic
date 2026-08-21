@@ -52,6 +52,19 @@ impl Validator for NullableValidator {
         self.validator.is_inert(visit)
     }
 
+    fn may_quick_reject(&self) -> bool {
+        self.validator.may_quick_reject()
+    }
+
+    fn quick_reject<'py>(&self, input: &(impl Input<'py> + ?Sized), state: &mut ValidationState<'_, 'py>) -> bool {
+        // (`None` validates)
+        !input.is_none() && self.validator.quick_reject(input, state)
+    }
+
+    fn adds_fields_set(&self) -> bool {
+        self.validator.adds_fields_set()
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }

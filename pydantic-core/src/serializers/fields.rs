@@ -74,8 +74,14 @@ impl SerField {
     }
 }
 
-fn serialization_exclude_if(exclude_if_callable: Option<&Py<PyAny>>, value: &Bound<'_, PyAny>) -> PyResult<bool> {
+fn serialization_exclude_if(
+    exclude_if_callable: Option<&Py<PyAny>>,
+    value: &Bound<'_, PyAny>,
+    state: &SerializationState<'_>,
+) -> PyResult<bool> {
     if let Some(exclude_if_callable) = exclude_if_callable {
+        // (user code about to run: see `JsonTrial`)
+        state.user_code_ahead()?;
         let py = value.py();
         let result = exclude_if_callable.call1(py, (value,))?;
         let exclude = result.extract::<bool>(py)?;
@@ -361,7 +367,7 @@ impl GeneralFieldsSerializer {
         value_serializer: &'s Arc<CombinedSerializer>,
         state: &SerializationState<'py>,
     ) -> PyResult<Option<&'s Arc<CombinedSerializer>>> {
-        if serialization_exclude_if(field.serialization_exclude_if.as_ref(), value)?
+        if serialization_exclude_if(field.serialization_exclude_if.as_ref(), value, state)?
             || exclude_default(value, &state.extra, serializer)?
         {
             return Ok(None);
@@ -432,7 +438,7 @@ pub fn exclude_field_by_value<'py>(
         return Ok(true);
     }
 
-    if serialization_exclude_if(exclude_if_callable, value)? {
+    if serialization_exclude_if(exclude_if_callable, value, state)? {
         return Ok(true);
     }
 

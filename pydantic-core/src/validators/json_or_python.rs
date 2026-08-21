@@ -62,6 +62,21 @@ impl Validator for JsonOrPython {
         self.json.is_inert(visit) && self.python.is_inert(visit)
     }
 
+    fn may_quick_reject(&self) -> bool {
+        self.json.may_quick_reject() || self.python.may_quick_reject()
+    }
+
+    fn quick_reject<'py>(&self, input: &(impl Input<'py> + ?Sized), state: &mut ValidationState<'_, 'py>) -> bool {
+        match state.extra().input_type {
+            InputType::Python => self.python.quick_reject(input, state),
+            _ => self.json.quick_reject(input, state),
+        }
+    }
+
+    fn adds_fields_set(&self) -> bool {
+        self.json.adds_fields_set() || self.python.adds_fields_set()
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }

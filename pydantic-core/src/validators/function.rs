@@ -178,6 +178,10 @@ impl Validator for FunctionBeforeValidator {
         self._validate(validate, py, obj, state)
     }
 
+    fn adds_fields_set(&self) -> bool {
+        self.validator.adds_fields_set()
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }
@@ -249,6 +253,19 @@ impl Validator for FunctionAfterValidator {
         };
         #[allow(clippy::used_underscore_items)]
         self._validate(validate, py, obj, state)
+    }
+
+    fn may_quick_reject(&self) -> bool {
+        self.validator.may_quick_reject()
+    }
+
+    fn quick_reject<'py>(&self, input: &(impl Input<'py> + ?Sized), state: &mut ValidationState<'_, 'py>) -> bool {
+        // the function only gets called after a successful inner validation
+        self.validator.quick_reject(input, state)
+    }
+
+    fn adds_fields_set(&self) -> bool {
+        self.validator.adds_fields_set()
     }
 
     fn get_name(&self) -> &str {
@@ -464,6 +481,10 @@ impl Validator for FunctionWrapValidator {
 
     fn is_inert(&self, visit: &mut super::InertVisit) -> bool {
         self.inert_function && self.validator.is_inert(visit)
+    }
+
+    fn adds_fields_set(&self) -> bool {
+        self.validator.adds_fields_set()
     }
 
     fn get_name(&self) -> &str {
