@@ -9,6 +9,7 @@ use pyo3::{PyTypeInfo, intern};
 use strum::Display;
 use strum_macros::EnumString;
 
+use crate::isinstance::isinstance;
 use crate::url::{PyMultiHostUrl, PyUrl};
 
 #[derive(Debug, Clone)]
@@ -60,6 +61,20 @@ pub struct ObTypeLookup {
 
 static TYPE_LOOKUP: PyOnceLock<ObTypeLookup> = PyOnceLock::new();
 
+/// The exact JSON-native Python types, see `ObTypeLookup::native_type()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeType {
+    Str,
+    Int,
+    Bool,
+    None,
+    Float,
+    List,
+    Dict,
+    /// anything else, subclasses of those included
+    Other,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IsType {
     Exact,
@@ -107,10 +122,70 @@ impl ObTypeLookup {
         TYPE_LOOKUP.get_or_init(py, || Self::new(py))
     }
 
+    /// Which of the JSON-native Python types `value` is a direct instance of, if any - what `get_type()`
+    /// reports as `Str` / `Int` / `Bool` / `None` / `Float` / `List` / `Dict` for such a value (subclass
+    /// instances, which it tells apart by more than the type pointer, are `Other` here).
+    #[inline]
+    pub fn native_type(&self, value: &Bound<'_, PyAny>) -> NativeType {
+        // SAFETY: `value` is a valid object
+        unsafe { self.native_type_ptr(value.as_ptr()) }
+    }
+
+    /// Whether `value` is a direct instance of the given JSON-native type (never for `Other`).
+    #[inline]
+    pub fn is_native(&self, value: &Bound<'_, PyAny>, native_type: NativeType) -> bool {
+        let expected = match native_type {
+            NativeType::Str => self.string,
+            NativeType::Int => self.int,
+            NativeType::Bool => self.bool,
+            NativeType::None => self.none,
+            NativeType::Float => self.float,
+            NativeType::List => self.list,
+            NativeType::Dict => self.dict,
+            NativeType::Other => return false,
+        };
+        // SAFETY: `value` is a valid object; only the address of its type is looked at
+        unsafe { pyo3::ffi::Py_TYPE(value.as_ptr()) as usize == expected }
+    }
+
+    /// `native_type()` of a raw object pointer.
+    ///
+    /// # Safety
+    ///
+    /// `value` must point to a valid object (only the address of its type is looked at).
+    #[inline]
+    pub unsafe fn native_type_ptr(&self, value: *mut pyo3::ffi::PyObject) -> NativeType {
+        // SAFETY: caller contract
+        let ob_type = unsafe { pyo3::ffi::Py_TYPE(value) } as usize;
+        if ob_type == self.string {
+            NativeType::Str
+        } else if ob_type == self.int {
+            NativeType::Int
+        } else if ob_type == self.none {
+            NativeType::None
+        } else if ob_type == self.bool {
+            NativeType::Bool
+        } else if ob_type == self.dict {
+            NativeType::Dict
+        } else if ob_type == self.list {
+            NativeType::List
+        } else if ob_type == self.float {
+            NativeType::Float
+        } else {
+            NativeType::Other
+        }
+    }
+
     pub fn is_type(&self, value: &Bound<'_, PyAny>, expected_ob_type: ObType) -> IsType {
+        if matches!(expected_ob_type, ObType::None) {
+            // `NoneType` can't be subclassed, so this is exact or nothing; and `fallback_isinstance` never
+            // reports `None`, so there is no point walking the base types or the isinstance chain (which is
+            // by far the most common outcome here: a nullable field holding an actual value)
+            return if value.is_none() { IsType::Exact } else { IsType::False };
+        }
         match self.ob_type_is_expected(Some(value), &value.get_type(), &expected_ob_type) {
             IsType::False => {
-                if expected_ob_type == self.fallback_isinstance(value) {
+                if self.fallback_isinstance_is(value, expected_ob_type) {
                     IsType::Subclass
                 } else {
                     IsType::False
@@ -205,26 +280,27 @@ impl ObTypeLookup {
     fn lookup_by_ob_type(&self, op_value: Option<&Bound<'_, PyAny>>, py_type: &Bound<'_, PyType>) -> ObType {
         let ob_type = py_type.as_ptr() as usize;
         // this should be pretty fast, but still order is a bit important, so the most common types should come first
-        // thus we don't follow the order of ObType
-        if ob_type == self.none {
-            ObType::None
-        } else if ob_type == self.int {
+        // thus we don't follow the order of ObType (these being distinct type objects, the order of the identity
+        // checks doesn't affect the outcome)
+        if ob_type == self.string {
             // op_value is None on recursive calls, e.g. hence the original value would be a subclass
+            match op_value {
+                Some(_) => ObType::Str,
+                None => ObType::StrSubclass,
+            }
+        } else if ob_type == self.int {
             match op_value {
                 Some(_) => ObType::Int,
                 None => ObType::IntSubclass,
             }
+        } else if ob_type == self.none {
+            ObType::None
         } else if ob_type == self.bool {
             ObType::Bool
         } else if ob_type == self.float {
             match op_value {
                 Some(_) => ObType::Float,
                 None => ObType::FloatSubclass,
-            }
-        } else if ob_type == self.string {
-            match op_value {
-                Some(_) => ObType::Str,
-                None => ObType::StrSubclass,
             }
         } else if ob_type == self.list {
             ObType::List
@@ -299,80 +375,109 @@ impl ObTypeLookup {
     }
 
     /// If our logic for finding types by recursively checking `tp_base` fails, we fallback to this which
-    /// uses `isinstance` thus supporting both mixins and classes that implement `__instancecheck__`.
-    /// We care about order here since:
-    /// 1. we pay a price for each `isinstance` call
-    /// 2. some types are subclasses of others, e.g. `bool` is a subclass of `int`
-    ///    hence we put common types first
-    ///
-    /// In addition, some types have inheritance set as a bitflag on the type object:
-    /// https://github.com/python/cpython/blob/v3.12.0rc1/Include/object.h#L546-L553
-    /// Hence they come first
+    /// uses `isinstance` thus supporting both mixins and classes that implement `__instancecheck__`:
+    /// the type of the first matching entry of `FALLBACK_ISINSTANCE_CHAIN`, or `ObType::Unknown`.
     fn fallback_isinstance(&self, value: &Bound<'_, PyAny>) -> ObType {
-        let py = value.py();
-        if value.is_instance_of::<PyInt>() {
-            ObType::IntSubclass
-        } else if value.is_instance_of::<PyString>() {
-            ObType::StrSubclass
-        } else if value.is_instance_of::<PyBytes>() {
-            ObType::Bytes
-        } else if value.is_instance_of::<PyList>() {
-            ObType::List
-        } else if value.is_instance_of::<PyTuple>() {
-            ObType::Tuple
-        } else if value.is_instance_of::<PyDict>() {
-            ObType::Dict
-        } else if value.is_instance_of::<PyBool>() {
-            ObType::Bool
-        } else if value.is_instance_of::<PyFloat>() {
-            ObType::FloatSubclass
-        } else if value.is_instance_of::<PyByteArray>() {
-            ObType::Bytearray
-        } else if value.is_instance_of::<PySet>() {
-            ObType::Set
-        } else if value.is_instance_of::<PyFrozenSet>() {
-            ObType::Frozenset
-        } else if value.is_instance_of::<PyDateTime>() {
-            ObType::Datetime
-        } else if value.is_instance_of::<PyDate>() {
-            ObType::Date
-        } else if value.is_instance_of::<PyTime>() {
-            ObType::Time
-        } else if value.is_instance_of::<PyDelta>() {
-            ObType::Timedelta
-        } else if value.is_instance_of::<PyUrl>() {
-            ObType::Url
-        } else if value.is_instance_of::<PyMultiHostUrl>() {
-            ObType::MultiHostUrl
-        } else if value.is_instance(self.decimal_object.bind(py)).unwrap_or(false) {
-            ObType::Decimal
-        } else if value.is_instance(self.fraction_object.bind(py)).unwrap_or(false) {
-            ObType::Fraction
-        } else if value.is_instance(self.uuid_object.bind(py)).unwrap_or(false) {
-            ObType::Uuid
-        } else if value.is_instance(self.enum_object.bind(py)).unwrap_or(false) {
-            ObType::Enum
-        } else if value.is_instance(self.generator_object.bind(py)).unwrap_or(false) {
-            ObType::Generator
-        } else if value.is_instance(self.path_object.bind(py)).unwrap_or(false) {
-            ObType::Path
-        } else if value.is_instance(self.pattern_object.bind(py)).unwrap_or(false) {
-            ObType::Pattern
-        } else if value.is_instance_of::<PyComplex>() {
-            ObType::Complex
-        } else if value.is_instance(self.ipv4_address.bind(py)).unwrap_or(false) {
-            ObType::Ipv4Address
-        } else if value.is_instance(self.ipv6_address.bind(py)).unwrap_or(false) {
-            ObType::Ipv6Address
-        } else if value.is_instance(self.ipv4_network.bind(py)).unwrap_or(false) {
-            ObType::Ipv4Network
-        } else if value.is_instance(self.ipv6_network.bind(py)).unwrap_or(false) {
-            ObType::Ipv6Network
-        } else {
-            ObType::Unknown
+        for (ob_type, check) in FALLBACK_ISINSTANCE_CHAIN {
+            if check(self, value) {
+                return *ob_type;
+            }
         }
+        ObType::Unknown
+    }
+
+    /// Whether `self.fallback_isinstance(value)` would return a type equal to `expected_ob_type`, evaluating
+    /// only as much of the chain as needed to know: the checks are made in the same order and stop at the
+    /// first matching entry as in `fallback_isinstance()`, but also at the only entry that can compare equal
+    /// to `expected_ob_type` -- and none is made if no entry can (e.g. for `ObType::None`, by far the most
+    /// common query, from nullable serializers given a value other than `None`).
+    fn fallback_isinstance_is(&self, value: &Bound<'_, PyAny>, expected_ob_type: ObType) -> bool {
+        // (`ObType` equality is reflexive except for `Unknown`, and relates `Int`/`Str`/`Float` to their
+        // `*Subclass` variants; each variant appears at most once in the chain)
+        let Some(index) = FALLBACK_ISINSTANCE_CHAIN
+            .iter()
+            .position(|(ob_type, _)| *ob_type == expected_ob_type)
+        else {
+            return false;
+        };
+        for (position, (_, check)) in FALLBACK_ISINSTANCE_CHAIN[..=index].iter().enumerate() {
+            if check(self, value) {
+                return position == index;
+            }
+        }
+        false
     }
 }
+
+/// An `isinstance()` check of `ObTypeLookup::fallback_isinstance()`.
+type FallbackIsInstanceCheck = fn(&ObTypeLookup, &Bound<'_, PyAny>) -> bool;
+
+/// The ordered `isinstance()` checks of `ObTypeLookup::fallback_isinstance()`, with the type reported for the
+/// first matching one.
+///
+/// We care about order here since:
+/// 1. we pay a price for each `isinstance` call
+/// 2. some types are subclasses of others, e.g. `bool` is a subclass of `int`
+///    hence we put common types first
+///
+/// In addition, some types have inheritance set as a bitflag on the type object:
+/// https://github.com/python/cpython/blob/v3.12.0rc1/Include/object.h#L546-L553
+/// Hence they come first
+static FALLBACK_ISINSTANCE_CHAIN: &[(ObType, FallbackIsInstanceCheck)] = &[
+    (ObType::IntSubclass, |_, value| value.is_instance_of::<PyInt>()),
+    (ObType::StrSubclass, |_, value| value.is_instance_of::<PyString>()),
+    (ObType::Bytes, |_, value| value.is_instance_of::<PyBytes>()),
+    (ObType::List, |_, value| value.is_instance_of::<PyList>()),
+    (ObType::Tuple, |_, value| value.is_instance_of::<PyTuple>()),
+    (ObType::Dict, |_, value| value.is_instance_of::<PyDict>()),
+    (ObType::Bool, |_, value| value.is_instance_of::<PyBool>()),
+    (ObType::FloatSubclass, |_, value| value.is_instance_of::<PyFloat>()),
+    (ObType::Bytearray, |_, value| value.is_instance_of::<PyByteArray>()),
+    (ObType::Set, |_, value| value.is_instance_of::<PySet>()),
+    (ObType::Frozenset, |_, value| value.is_instance_of::<PyFrozenSet>()),
+    (ObType::Datetime, |_, value| value.is_instance_of::<PyDateTime>()),
+    (ObType::Date, |_, value| value.is_instance_of::<PyDate>()),
+    (ObType::Time, |_, value| value.is_instance_of::<PyTime>()),
+    (ObType::Timedelta, |_, value| value.is_instance_of::<PyDelta>()),
+    (ObType::Url, |_, value| value.is_instance_of::<PyUrl>()),
+    (ObType::MultiHostUrl, |_, value| {
+        value.is_instance_of::<PyMultiHostUrl>()
+    }),
+    (ObType::Decimal, |lookup, value| {
+        isinstance(value, lookup.decimal_object.bind(value.py())).unwrap_or(false)
+    }),
+    (ObType::Fraction, |lookup, value| {
+        isinstance(value, lookup.fraction_object.bind(value.py())).unwrap_or(false)
+    }),
+    (ObType::Uuid, |lookup, value| {
+        isinstance(value, lookup.uuid_object.bind(value.py())).unwrap_or(false)
+    }),
+    (ObType::Enum, |lookup, value| {
+        isinstance(value, lookup.enum_object.bind(value.py())).unwrap_or(false)
+    }),
+    (ObType::Generator, |lookup, value| {
+        isinstance(value, lookup.generator_object.bind(value.py())).unwrap_or(false)
+    }),
+    (ObType::Path, |lookup, value| {
+        isinstance(value, lookup.path_object.bind(value.py())).unwrap_or(false)
+    }),
+    (ObType::Pattern, |lookup, value| {
+        isinstance(value, lookup.pattern_object.bind(value.py())).unwrap_or(false)
+    }),
+    (ObType::Complex, |_, value| value.is_instance_of::<PyComplex>()),
+    (ObType::Ipv4Address, |lookup, value| {
+        isinstance(value, lookup.ipv4_address.bind(value.py())).unwrap_or(false)
+    }),
+    (ObType::Ipv6Address, |lookup, value| {
+        isinstance(value, lookup.ipv6_address.bind(value.py())).unwrap_or(false)
+    }),
+    (ObType::Ipv4Network, |lookup, value| {
+        isinstance(value, lookup.ipv4_network.bind(value.py())).unwrap_or(false)
+    }),
+    (ObType::Ipv6Network, |lookup, value| {
+        isinstance(value, lookup.ipv6_network.bind(value.py())).unwrap_or(false)
+    }),
+];
 
 fn is_dataclass(op_value: Option<&Bound<'_, PyAny>>) -> bool {
     if let Some(value) = op_value {
@@ -387,10 +492,7 @@ fn is_dataclass(op_value: Option<&Bound<'_, PyAny>>) -> bool {
 
 fn is_pydantic_serializable(op_value: Option<&Bound<'_, PyAny>>) -> bool {
     if let Some(value) = op_value {
-        value
-            .hasattr(intern!(value.py(), "__pydantic_serializer__"))
-            .unwrap_or(false)
-            && !value.is_instance_of::<PyType>()
+        crate::serializers::infer::has_pydantic_serializer(value) && !value.is_instance_of::<PyType>()
     } else {
         false
     }

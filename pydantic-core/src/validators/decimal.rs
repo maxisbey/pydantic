@@ -46,7 +46,7 @@ fn validate_as_decimal(
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DecimalValidator {
     strict: bool,
     allow_inf_nan: bool,
@@ -58,6 +58,28 @@ pub struct DecimalValidator {
     gt: Option<Py<PyAny>>,
     max_digits: Option<u64>,
     decimal_places: Option<u64>,
+    /// see `is_inert()` (derived from the above at build)
+    inert: bool,
+}
+
+// (what `#[derive(Debug)]` produced before the derived `inert`, which is left out: the representation is that of
+// the schema)
+#[allow(clippy::missing_fields_in_debug)]
+impl std::fmt::Debug for DecimalValidator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecimalValidator")
+            .field("strict", &self.strict)
+            .field("allow_inf_nan", &self.allow_inf_nan)
+            .field("check_digits", &self.check_digits)
+            .field("multiple_of", &self.multiple_of)
+            .field("le", &self.le)
+            .field("lt", &self.lt)
+            .field("ge", &self.ge)
+            .field("gt", &self.gt)
+            .field("max_digits", &self.max_digits)
+            .field("decimal_places", &self.decimal_places)
+            .finish()
+    }
 }
 
 impl BuildValidator for DecimalValidator {
@@ -78,17 +100,30 @@ impl BuildValidator for DecimalValidator {
             ));
         }
 
+        let multiple_of = validate_as_decimal(py, schema, intern!(py, "multiple_of"))?;
+        let le = validate_as_decimal(py, schema, intern!(py, "le"))?;
+        let lt = validate_as_decimal(py, schema, intern!(py, "lt"))?;
+        let ge = validate_as_decimal(py, schema, intern!(py, "ge"))?;
+        let gt = validate_as_decimal(py, schema, intern!(py, "gt"))?;
+        // (see `is_inert()`)
+        let mut inert = multiple_of.is_none();
+        for bound in [&le, &lt, &ge, &gt].into_iter().flatten() {
+            if bound.bind(py).call_method0(intern!(py, "is_nan"))?.extract::<bool>()? {
+                inert = false;
+            }
+        }
         Ok(CombinedValidator::Decimal(Self {
             strict: is_strict(schema, config)?,
             allow_inf_nan,
             check_digits: decimal_places.is_some() || max_digits.is_some(),
             decimal_places,
-            multiple_of: validate_as_decimal(py, schema, intern!(py, "multiple_of"))?,
-            le: validate_as_decimal(py, schema, intern!(py, "le"))?,
-            lt: validate_as_decimal(py, schema, intern!(py, "lt"))?,
-            ge: validate_as_decimal(py, schema, intern!(py, "ge"))?,
-            gt: validate_as_decimal(py, schema, intern!(py, "gt"))?,
+            multiple_of,
+            le,
+            lt,
+            ge,
+            gt,
             max_digits,
+            inert,
         })
         .into())
     }
@@ -272,6 +307,18 @@ impl Validator for DecimalValidator {
         }
 
         Ok(decimal.into())
+    }
+
+    // Nothing from the schema gets called... but this validation is arithmetic in the thread's current `decimal`
+    // context, some of which *signals* conditions that raise as exceptions of their own -- not validation errors --
+    // when their trap is set: the division and remainder of `multiple_of` (`InvalidOperation` for an infinite or
+    // huge value and `DivisionByZero`, both trapped by default; `Inexact` / `Rounded` for most values, `Overflow`,
+    // ..., which can be) and comparisons with a bound that is NaN (`InvalidOperation`, always). A validation that
+    // may raise like that isn't one to skip. Everything else here either can't signal or has what it signals turned
+    // into a validation error (parsing) or dropped (`normalize()`), whatever the traps -- what is left of it then is
+    // the flags of the context, disregarded like the other interpreter-level bookkeeping a validation leaves behind.
+    fn is_inert(&self, _visit: &mut super::InertVisit) -> bool {
+        self.inert
     }
 
     fn get_name(&self) -> &str {

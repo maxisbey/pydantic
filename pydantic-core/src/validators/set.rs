@@ -80,6 +80,10 @@ impl Validator for SetValidator {
         Ok(set.into_py_any(py)?)
     }
 
+    fn is_inert(&self, visit: &mut super::InertVisit) -> bool {
+        self.item_validator.is_inert(visit)
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }

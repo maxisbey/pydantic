@@ -21,10 +21,16 @@ mod definitions;
 #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
 mod dict_not_none;
 mod errors;
+#[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+mod fast_kwargs;
 mod input;
+mod isinstance;
 mod lookup_key;
+#[cfg(all(Py_3_12, not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
+pub(crate) mod model_class_call;
 #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
 mod model_class_lookup;
+mod model_instance;
 #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
 mod model_namespace_dict;
 mod recursion_guard;
@@ -34,6 +40,7 @@ mod schema_keys;
 mod serializers;
 #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
 mod slots_object;
+mod string_cache;
 mod tools;
 mod url;
 mod validators;
@@ -155,8 +162,17 @@ pub mod _pydantic_core {
             )?;
             m.add("_copy_slots_object", slots_object::make_copy_slots_object(m)?)?;
         }
+        #[cfg(all(Py_3_12, not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
+        {
+            model_class_call::init_statics(m.py())?;
+        }
         #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
         m.add_class::<model_namespace_dict::ModelNamespaceDict>()?;
+        #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+        {
+            validators::install_fast_methods(m.py())?;
+            serializers::install_fast_methods(m.py())?;
+        }
         Ok(())
     }
 }

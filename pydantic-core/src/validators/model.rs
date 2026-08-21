@@ -16,13 +16,10 @@ use crate::PydanticUndefinedType;
 use crate::build_tools::py_schema_err;
 use crate::errors::{ErrorType, ErrorTypeDefaults, ValError, ValResult};
 use crate::input::{Input, input_as_python_instance, py_error_on_minusone};
+use crate::isinstance::has_plain_instancecheck;
+use crate::model_instance::{InstanceAttribute, InstanceAttributes};
 use crate::schema_keys::{BuildConfig, ConfigKey, SchemaKeys};
 use crate::tools::{ROOT_FIELD, SchemaDict, py_err, root_field_py_str};
-
-const DUNDER_DICT: &str = "__dict__";
-const DUNDER_FIELDS_SET_KEY: &str = "__pydantic_fields_set__";
-const DUNDER_MODEL_EXTRA_KEY: &str = "__pydantic_extra__";
-const DUNDER_MODEL_PRIVATE_KEY: &str = "__pydantic_private__";
 
 #[derive(Debug, Clone)]
 pub(super) enum Revalidate {
@@ -50,11 +47,12 @@ impl Revalidate {
     }
 }
 
-#[derive(Debug)]
 pub struct ModelValidator {
     revalidate: Revalidate,
     validator: Arc<CombinedValidator>,
     class: Py<PyType>,
+    /// The accessors of the per-instance attributes of (exact) instances of `class`.
+    instance_attributes: InstanceAttributes,
     generic_origin: Option<Py<PyType>>,
     post_init: Option<Py<PyString>>,
     frozen: bool,
@@ -62,6 +60,29 @@ pub struct ModelValidator {
     root_model: bool,
     undefined: Py<PyAny>,
     name: String,
+}
+
+// (what `#[derive(Debug)]` would produce, minus the `instance_attributes` cache)
+#[allow(clippy::missing_fields_in_debug)]
+impl std::fmt::Debug for ModelValidator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        crate::tools::debug_struct(
+            f,
+            "ModelValidator",
+            &[
+                ("revalidate", &self.revalidate),
+                ("validator", &self.validator),
+                ("class", &self.class),
+                ("generic_origin", &self.generic_origin),
+                ("post_init", &self.post_init),
+                ("frozen", &self.frozen),
+                ("custom_init", &self.custom_init),
+                ("root_model", &self.root_model),
+                ("undefined", &self.undefined),
+                ("name", &self.name),
+            ],
+        )
+    }
 }
 
 impl BuildValidator for ModelValidator {
@@ -90,6 +111,8 @@ impl BuildValidator for ModelValidator {
         let sub_schema = SchemaKeys::required(sub_schema, intern!(py, "schema"))?;
         let validator = build_validator(&sub_schema, config_dict.as_ref(), definitions)?;
         let name = class.getattr(intern!(py, "__name__"))?.extract()?;
+        #[cfg(all(Py_3_12, not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
+        crate::model_class_call::install(&class);
 
         Ok(CombinedValidator::Model(Self {
             revalidate: Revalidate::from_str(
@@ -104,6 +127,7 @@ impl BuildValidator for ModelValidator {
                     .transpose()?,
             )?,
             validator,
+            instance_attributes: InstanceAttributes::new(class.as_unbound()),
             class: class.into(),
             generic_origin: generic_origin.map(std::convert::Into::into),
             post_init: schema.get_as(intern!(py, "post_init"))?,
@@ -163,14 +187,14 @@ impl Validator for ModelValidator {
 
         if let Some(py_input) = py_instance_input {
             if self.revalidate.should_revalidate(py_input, class) || force_revalidate {
-                let fields_set = py_input.getattr(intern!(py, DUNDER_FIELDS_SET_KEY))?;
+                let fields_set = self.instance_attributes.get(py_input, InstanceAttribute::FieldsSet)?;
                 if self.root_model {
                     let inner_input = py_input.getattr(root_field_py_str(py))?;
                     self.validate_construct(py, &inner_input, Some(&fields_set), state)
                 } else {
                     // get dict here so from_attributes logic doesn't apply
-                    let dict = py_input.getattr(intern!(py, DUNDER_DICT))?;
-                    let model_extra = py_input.getattr(intern!(py, DUNDER_MODEL_EXTRA_KEY))?;
+                    let dict = self.instance_attributes.get(py_input, InstanceAttribute::Dict)?;
+                    let model_extra = self.instance_attributes.get(py_input, InstanceAttribute::Extra)?;
 
                     let inner_input = if PyAnyMethods::is_none(&model_extra) {
                         dict
@@ -182,7 +206,7 @@ impl Validator for ModelValidator {
                     self.validate_construct(py, &inner_input, Some(&fields_set), state)
                 }
             } else {
-                Ok(input.to_object(py)?.unbind())
+                Ok(input.to_object_cached(py, state.cache_str())?.unbind())
             }
         } else {
             // Having to construct a new model is not an exact match
@@ -219,10 +243,17 @@ impl Validator for ModelValidator {
             force_setattr(py, model, root_field, output)?;
             return Ok(model.into_py_any(py)?);
         }
-        let old_dict = model.getattr(intern!(py, DUNDER_DICT))?.cast_into::<PyDict>()?;
+        let old_dict = self
+            .instance_attributes
+            .get(model, InstanceAttribute::Dict)?
+            .cast_into::<PyDict>()?;
 
         let input_dict = old_dict.copy()?;
-        if let Ok(old_extra) = model.getattr(intern!(py, DUNDER_MODEL_EXTRA_KEY))?.cast::<PyDict>() {
+        if let Ok(old_extra) = self
+            .instance_attributes
+            .get(model, InstanceAttribute::Extra)?
+            .cast::<PyDict>()
+        {
             input_dict.update(old_extra.as_mapping())?;
         }
         input_dict.set_item(field_name, field_value)?;
@@ -237,16 +268,28 @@ impl Validator for ModelValidator {
             Bound<'_, PySet>,
         ) = output.extract(py)?;
 
-        if let Ok(fields_set) = model.getattr(intern!(py, DUNDER_FIELDS_SET_KEY)) {
+        if let Ok(fields_set) = self.instance_attributes.get(model, InstanceAttribute::FieldsSet) {
             let fields_set = fields_set.cast::<PySet>()?;
             for field_name in validated_fields_set {
                 fields_set.add(field_name)?;
             }
         }
 
-        force_setattr(py, model, intern!(py, DUNDER_DICT), validated_dict)?;
-        force_setattr(py, model, intern!(py, DUNDER_MODEL_EXTRA_KEY), validated_extra)?;
+        self.instance_attributes
+            .set(model, InstanceAttribute::Dict, validated_dict.as_any())?;
+        self.instance_attributes
+            .set(model, InstanceAttribute::Extra, &validated_extra)?;
         Ok(model.into_py_any(py)?)
+    }
+
+    fn is_inert(&self, visit: &mut super::InertVisit) -> bool {
+        // no hook configured, an instance given as input used as it is after a plain `isinstance()` check, a class
+        // whose instantiation (and instances disposal) runs nothing of its own, and an inert inner validation
+        !self.custom_init
+            && self.post_init.is_none()
+            && matches!(self.revalidate, Revalidate::Never)
+            && Python::attach(|py| self.class_runs_nothing(py))
+            && self.validator.is_inert(visit)
     }
 
     fn get_name(&self) -> &str {
@@ -254,7 +297,41 @@ impl Validator for ModelValidator {
     }
 }
 
+/// Whether instantiating `class` the way `create_class()` does, discarding such an instance, and checking objects
+/// against the class are known to succeed and run nothing but the interpreter's generic machinery -- as the class
+/// is right now: `__new__()` is `object`'s and the class isn't abstract (the one thing `object.__new__()` raises
+/// for, given no arguments), there is no `__del__()`, and `isinstance()` is `type.__instancecheck__()` (see
+/// `has_plain_instancecheck()`).
+#[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+fn class_runs_nothing(class: &Bound<'_, PyType>) -> bool {
+    // SAFETY: reading slots of valid type objects (with the GIL held)
+    unsafe {
+        let tp = class.as_type_ptr();
+        let object_tp = std::ptr::addr_of!(ffi::PyBaseObject_Type);
+        // (C slot functions, compared by address as the interpreter does)
+        (*tp).tp_new.map(|f| f as *const std::ffi::c_void) == (*object_tp).tp_new.map(|f| f as *const std::ffi::c_void)
+            && (*tp).tp_flags & ffi::Py_TPFLAGS_IS_ABSTRACT == 0
+            && (*tp).tp_finalize.is_none()
+            && (*tp).tp_del.is_none()
+            && has_plain_instancecheck(class)
+    }
+}
+
+#[cfg(any(PyPy, GraalPy, Py_LIMITED_API))]
+fn class_runs_nothing(_class: &Bound<'_, PyType>) -> bool {
+    false
+}
+
 impl ModelValidator {
+    /// `class_runs_nothing()` of the class (and generic origin), see there.
+    fn class_runs_nothing(&self, py: Python<'_>) -> bool {
+        class_runs_nothing(self.class.bind(py))
+            && self
+                .generic_origin
+                .as_ref()
+                .is_none_or(|go| class_runs_nothing(go.bind(py)))
+    }
+
     /// here we just call the inner validator, then set attributes on `self_instance`
     fn validate_init<'py>(
         &self,
@@ -277,14 +354,12 @@ impl ModelValidator {
             } else {
                 PySet::new(py, [root_field])?
             };
-            force_setattr(py, self_instance, intern!(py, DUNDER_FIELDS_SET_KEY), &fields_set)?;
+            self.instance_attributes
+                .set(self_instance, InstanceAttribute::FieldsSet, fields_set.as_any())?;
             force_setattr(py, self_instance, root_field, &output)?;
         } else {
-            let output = self.validator.validate(py, input, state)?;
-
-            let (model_dict, model_extra, fields_set): (Bound<PyAny>, Bound<PyAny>, Bound<PyAny>) =
-                output.extract(py)?;
-            set_model_attrs(self_instance, &model_dict, &model_extra, &fields_set)?;
+            let (model_dict, model_extra, fields_set) = self.validate_model_fields(py, input, state)?;
+            self.set_instance_attributes(self_instance, &model_dict, &model_extra, &fields_set)?;
         }
         self.call_post_init(py, self_instance.clone(), input, state.extra())
     }
@@ -323,18 +398,52 @@ impl ModelValidator {
             } else {
                 PySet::new(py, [root_field])?
             };
-            force_setattr(py, &instance, intern!(py, DUNDER_FIELDS_SET_KEY), &fields_set)?;
+            self.instance_attributes
+                .set(&instance, InstanceAttribute::FieldsSet, fields_set.as_any())?;
             force_setattr(py, &instance, root_field, output)?;
         } else {
-            let output = self.validator.validate(py, input, state)?;
-            instance = create_class(self.class.bind(py))?;
-
-            let (model_dict, model_extra, val_fields_set): (Bound<PyAny>, Bound<PyAny>, Bound<PyAny>) =
-                output.extract(py)?;
+            let (model_dict, model_extra, val_fields_set) = self.validate_model_fields(py, input, state)?;
+            instance = create_bare_instance(self.class.bind(py))?;
             let fields_set = existing_fields_set.unwrap_or(&val_fields_set);
-            set_model_attrs(&instance, &model_dict, &model_extra, fields_set)?;
+            self.set_instance_attributes(&instance, &model_dict, &model_extra, fields_set)?;
         }
         self.call_post_init(py, instance, input, state.extra())
+    }
+
+    /// `object.__setattr__()` of `__dict__`, `__pydantic_extra__`, `__pydantic_private__` (`None`) and
+    /// `__pydantic_fields_set__` on a new instance, in that order.
+    fn set_instance_attributes(
+        &self,
+        instance: &Bound<'_, PyAny>,
+        model_dict: &Bound<'_, PyAny>,
+        model_extra: &Bound<'_, PyAny>,
+        fields_set: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let none = instance.py().None().into_bound(instance.py());
+        self.instance_attributes
+            .set_all(instance, [model_dict, model_extra, &none, fields_set])
+    }
+
+    /// Runs the inner validator, which produces the `(model_dict, model_extra, fields_set)` triple: taken directly
+    /// from a `ModelFieldsValidator` (by far the most common case), or unpacked from the Python tuple any other
+    /// validator (function wrapping the fields validator, etc.) returns.
+    fn validate_model_fields<'py>(
+        &self,
+        py: Python<'py>,
+        input: &(impl Input<'py> + ?Sized),
+        state: &mut ValidationState<'_, 'py>,
+    ) -> ValResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        if let CombinedValidator::ModelFields(fields_validator) = self.validator.as_ref() {
+            let (model_dict, model_extra, fields_set) = fields_validator.validate_fields(py, input, state)?;
+            let model_extra = match model_extra {
+                Some(extra) => extra.into_any(),
+                None => py.None().into_bound(py),
+            };
+            Ok((model_dict.into_any(), model_extra, fields_set.into_any()))
+        } else {
+            let output = self.validator.validate(py, input, state)?.into_bound(py);
+            Ok(output.extract()?)
+        }
     }
 
     fn call_post_init<'py>(
@@ -351,6 +460,35 @@ impl ModelValidator {
         }
         Ok(instance.into())
     }
+}
+
+/// `create_class()` for a model instance whose `__dict__` gets set wholesale right after. The same, except on Python
+/// 3.12, where `object.__new__()` also gives the new instance of a class with a managed `__dict__` its initial (empty)
+/// inline attribute values -- an allocation which setting `__dict__` then turns into a dict, only to replace it: when
+/// `__new__` is `object`'s and the class isn't abstract (all `object_new()` checks with no arguments), allocate the
+/// instance through the `tp_alloc` slot directly, as `object_new()` then does, without those values.
+#[cfg(all(Py_3_12, not(Py_3_13), not(any(PyPy, GraalPy, Py_LIMITED_API))))]
+fn create_bare_instance<'py>(class: &Bound<'py, PyType>) -> PyResult<Bound<'py, PyAny>> {
+    // SAFETY: reading slots of valid type objects and calling the allocation slot as `object_new()` does, GIL held
+    unsafe {
+        let tp = class.as_type_ptr();
+        let object_tp = std::ptr::addr_of!(ffi::PyBaseObject_Type);
+        if (*tp).tp_new.map(|f| f as *const std::ffi::c_void)
+            == (*object_tp).tp_new.map(|f| f as *const std::ffi::c_void)
+            && (*tp).tp_flags & ffi::Py_TPFLAGS_IS_ABSTRACT == 0
+            && (*tp).tp_flags & ffi::Py_TPFLAGS_MANAGED_DICT != 0
+            && let Some(alloc) = (*tp).tp_alloc
+        {
+            return Bound::from_owned_ptr_or_err(class.py(), alloc(tp, 0));
+        }
+    }
+    create_class(class)
+}
+
+#[cfg(not(all(Py_3_12, not(Py_3_13), not(any(PyPy, GraalPy, Py_LIMITED_API)))))]
+#[inline]
+fn create_bare_instance<'py>(class: &Bound<'py, PyType>) -> PyResult<Bound<'py, PyAny>> {
+    create_class(class)
 }
 
 /// based on the following but with the second argument of new_func set to an empty tuple as required
@@ -372,20 +510,6 @@ pub(super) fn create_class<'py>(class: &Bound<'py, PyType>) -> PyResult<Bound<'p
             None => py_err!(PyTypeError; "base type without tp_new"),
         }
     }
-}
-
-fn set_model_attrs(
-    instance: &Bound<'_, PyAny>,
-    model_dict: &Bound<'_, PyAny>,
-    model_extra: &Bound<'_, PyAny>,
-    fields_set: &Bound<'_, PyAny>,
-) -> PyResult<()> {
-    let py = instance.py();
-    force_setattr(py, instance, intern!(py, DUNDER_DICT), model_dict)?;
-    force_setattr(py, instance, intern!(py, DUNDER_MODEL_EXTRA_KEY), model_extra)?;
-    force_setattr(py, instance, intern!(py, DUNDER_MODEL_PRIVATE_KEY), py.None())?;
-    force_setattr(py, instance, intern!(py, DUNDER_FIELDS_SET_KEY), fields_set)?;
-    Ok(())
 }
 
 pub(super) fn force_setattr<'py, N, V>(py: Python<'py>, obj: &Bound<'py, PyAny>, attr_name: N, value: V) -> PyResult<()>

@@ -1,9 +1,9 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+use pyo3::{ffi, intern};
 
 use pyo3::IntoPyObjectExt;
 use serde::ser::SerializeSeq;
@@ -54,15 +54,53 @@ impl BuildSerializer for ListSerializer {
 impl_py_gc_traverse!(ListSerializer { item_serializer });
 
 impl TypeSerializer for ListSerializer {
+    // (kept out of the `CombinedSerializer` dispatch, which stays a thin switch that way)
+    #[inline(never)]
     fn to_python<'py>(&self, value: &Bound<'py, PyAny>, state: &mut SerializationState<'py>) -> PyResult<Py<PyAny>> {
         match value.cast::<PyList>() {
             Ok(py_list) => {
                 let py = value.py();
                 let item_serializer = self.item_serializer.as_ref();
 
+                // (the length only matters for mapping negative include / exclude indices)
+                let filtering = state.include().is_some() || state.exclude().is_some();
+                if !filtering && self.filter.is_empty() {
+                    // Nothing to filter by (the state's include / exclude are what an item's would be scoped to
+                    // anyway then): every item goes in, straight into a list of the known length - the same
+                    // items iterating would yield, i.e. those below both the original and the current length.
+                    let len = py_list.len();
+                    // SAFETY: a new list of `len` empty slots, each filled exactly once below or else cut off
+                    unsafe {
+                        let out = Bound::from_owned_ptr_or_err(py, ffi::PyList_New(len as ffi::Py_ssize_t))?;
+                        let mut index = 0;
+                        while index < len.min(py_list.len()) {
+                            let element = py_list.get_item_unchecked(index);
+                            let item = item_serializer.to_python(&element, state)?;
+                            ffi::PyList_SET_ITEM(out.as_ptr(), index as ffi::Py_ssize_t, item.into_ptr());
+                            index += 1;
+                        }
+                        if index < len {
+                            // (the list got shorter while serializing its items)
+                            crate::input::py_error_on_minusone(
+                                py,
+                                ffi::PyList_SetSlice(
+                                    out.as_ptr(),
+                                    index as ffi::Py_ssize_t,
+                                    len as ffi::Py_ssize_t,
+                                    std::ptr::null_mut(),
+                                ),
+                            )?;
+                        }
+                        return Ok(out.unbind());
+                    }
+                }
                 let mut items = Vec::with_capacity(py_list.len());
                 for (index, element) in py_list.iter().enumerate() {
-                    let op_next = self.filter.index_filter(index, state, value.len().ok())?;
+                    let len = match filtering {
+                        true => value.len().ok(),
+                        false => None,
+                    };
+                    let op_next = self.filter.index_filter(index, state, len)?;
                     if let Some(next_include_exclude) = op_next {
                         let state = &mut state.scoped_include_exclude(next_include_exclude);
                         items.push(item_serializer.to_python(&element, state)?);
@@ -76,7 +114,6 @@ impl TypeSerializer for ListSerializer {
             }
         }
     }
-
     fn json_key<'a, 'py>(
         &self,
         key: &'a Bound<'py, PyAny>,
@@ -84,7 +121,6 @@ impl TypeSerializer for ListSerializer {
     ) -> PyResult<Cow<'a, str>> {
         self.invalid_as_json_key(key, state, Self::EXPECTED_TYPE)
     }
-
     fn serde_serialize<'py, S: serde::ser::Serializer>(
         &self,
         value: &Bound<'py, PyAny>,

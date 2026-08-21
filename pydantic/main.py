@@ -30,7 +30,7 @@ from typing import (
 
 import pydantic_core
 import typing_extensions
-from pydantic_core import PydanticUndefined, ValidationError
+from pydantic_core import MISSING, PydanticUndefined, ValidationError
 from typing_extensions import Self, TypeAlias, Unpack
 
 from . import PydanticDeprecatedSince20, PydanticDeprecatedSince211
@@ -40,6 +40,7 @@ from ._internal import (
     _fields,
     _forward_ref,
     _generics,
+    _import_utils,
     _mock_val_ser,
     _model_construction,
     _namespace_utils,
@@ -79,6 +80,7 @@ TupleGenerator: TypeAlias = Generator[tuple[str, Any], None, None]
 IncEx: TypeAlias = set[int] | set[str] | Mapping[int, Union['IncEx', bool]] | Mapping[str, Union['IncEx', bool]]
 
 _object_setattr = _model_construction.object_setattr
+_object_getattribute = object.__getattribute__
 
 _rebuild_lock = threading.RLock()
 """
@@ -112,13 +114,18 @@ def _model_field_setattr_handler(model: BaseModel, name: str, val: Any) -> None:
 
 
 def _private_setattr_handler(model: BaseModel, name: str, val: Any) -> None:
-    if getattr(model, '__pydantic_private__', None) is None:
+    try:
+        private = model.__pydantic_private__
+    except AttributeError:
+        private = None
+    if private is None:
         # While the attribute should be present at this point, this may not be the case if
         # users do unusual stuff with `model_post_init()` (which is where the  `__pydantic_private__`
         # is initialized, by wrapping the user-defined `model_post_init()`), e.g. if they mock
         # the `model_post_init()` call. Ideally we should find a better way to init private attrs.
-        object.__setattr__(model, '__pydantic_private__', {})
-    model.__pydantic_private__[name] = val  # pyright: ignore[reportOptionalSubscript]
+        private = {}
+        object.__setattr__(model, '__pydantic_private__', private)
+    private[name] = val
 
 
 _SIMPLE_SETATTR_HANDLERS: Mapping[str, Callable[[BaseModel, str, Any], None]] = {
@@ -295,7 +302,10 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
             Accessing this attribute from a model instance is deprecated, and will not work in Pydantic V3.
             Instead, you should access this attribute from the model class.
         """
-        return getattr(cls, '__pydantic_fields__', {})
+        try:
+            return cls.__pydantic_fields__
+        except AttributeError:
+            return {}
 
     @_utils.deprecated_instance_property
     @classmethod
@@ -306,7 +316,10 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
             Accessing this attribute from a model instance is deprecated, and will not work in Pydantic V3.
             Instead, you should access this attribute from the model class.
         """
-        return getattr(cls, '__pydantic_computed_fields__', {})
+        try:
+            return cls.__pydantic_computed_fields__
+        except AttributeError:
+            return {}
 
     @property
     def model_extra(self) -> dict[str, Any] | None:
@@ -353,6 +366,7 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
         m = cls.__new__(cls)
         fields_values: dict[str, Any] = {}
         fields_set = set()
+        FieldInfo = _import_utils.import_cached_field_info()
 
         for name, field in cls.__pydantic_fields__.items():
             if field.alias is not None and field.alias in values:
@@ -382,6 +396,22 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
                 if name in values:
                     fields_values[name] = values.pop(name)
                     fields_set.add(name)
+                elif type(field) is FieldInfo:
+                    # What the `is_required()` and `get_default()` calls below amount to for a plain
+                    # `FieldInfo`, minus three method calls per field:
+                    default_factory = field.default_factory
+                    if default_factory is None:
+                        if (default := field.default) is not PydanticUndefined:
+                            # `_utils.smart_deepcopy(default)` with its two leading checks inline, minus its frame:
+                            if default is not MISSING:
+                                default_type = default.__class__
+                                if default_type not in _utils.IMMUTABLE_NON_COLLECTIONS_TYPES:
+                                    default = _utils.deepcopy_mutable(default, default_type)
+                            fields_values[name] = default
+                    elif _fields.takes_validated_data_argument(default_factory):
+                        fields_values[name] = default_factory(fields_values)
+                    else:
+                        fields_values[name] = default_factory()  # pyright: ignore[reportCallIssue]
                 elif not field.is_required():
                     fields_values[name] = field.get_default(call_default_factory=True, validated_data=fields_values)
         if _fields_set is None:
@@ -1036,17 +1066,29 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
         """Returns a shallow copy of the model."""
         cls = type(self)
         m = cls.__new__(cls)
-        _object_setattr(m, '__dict__', copy(self.__dict__))
-        _object_setattr(m, '__pydantic_extra__', copy(self.__pydantic_extra__))
-        _object_setattr(m, '__pydantic_fields_set__', copy(self.__pydantic_fields_set__))
+        # `copy()` dispatches exact dicts and sets to their `copy()` method (and returns `None` as is);
+        # calling these directly for the expected types only avoids its Python-level dispatch:
+        values = self.__dict__
+        _object_setattr(m, '__dict__', values.copy() if type(values) is dict else copy(values))
+        extra = self.__pydantic_extra__
+        _object_setattr(
+            m,
+            '__pydantic_extra__',
+            None if extra is None else extra.copy() if type(extra) is dict else copy(extra),
+        )
+        fields_set = self.__pydantic_fields_set__
+        _object_setattr(
+            m, '__pydantic_fields_set__', fields_set.copy() if type(fields_set) is set else copy(fields_set)
+        )
 
-        if not hasattr(self, '__pydantic_private__') or self.__pydantic_private__ is None:
+        private = getattr(self, '__pydantic_private__', None)
+        if private is None:
             _object_setattr(m, '__pydantic_private__', None)
         else:
             _object_setattr(
                 m,
                 '__pydantic_private__',
-                {k: v for k, v in self.__pydantic_private__.items() if v is not PydanticUndefined},
+                {k: v for k, v in private.items() if v is not PydanticUndefined},
             )
 
         return m
@@ -1056,18 +1098,24 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
         cls = type(self)
         m = cls.__new__(cls)
         _object_setattr(m, '__dict__', deepcopy(self.__dict__, memo=memo))
-        _object_setattr(m, '__pydantic_extra__', deepcopy(self.__pydantic_extra__, memo=memo))
+        # (`None` is what `deepcopy()` makes of `None`, without touching the memo)
+        extra = self.__pydantic_extra__
+        _object_setattr(m, '__pydantic_extra__', None if extra is None else deepcopy(extra, memo=memo))
         # This next line doesn't need a deepcopy because __pydantic_fields_set__ is a set[str],
         # and attempting a deepcopy would be marginally slower.
-        _object_setattr(m, '__pydantic_fields_set__', copy(self.__pydantic_fields_set__))
+        fields_set = self.__pydantic_fields_set__
+        _object_setattr(
+            m, '__pydantic_fields_set__', fields_set.copy() if type(fields_set) is set else copy(fields_set)
+        )
 
-        if not hasattr(self, '__pydantic_private__') or self.__pydantic_private__ is None:
+        private = getattr(self, '__pydantic_private__', None)
+        if private is None:
             _object_setattr(m, '__pydantic_private__', None)
         else:
             _object_setattr(
                 m,
                 '__pydantic_private__',
-                deepcopy({k: v for k, v in self.__pydantic_private__.items() if v is not PydanticUndefined}, memo=memo),
+                deepcopy({k: v for k, v in private.items() if v is not PydanticUndefined}, memo=memo),
             )
 
         return m
@@ -1077,10 +1125,17 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
         # The same goes for __setattr__ and __delattr__, see: https://github.com/pydantic/pydantic/issues/8643
 
         def __getattr__(self, item: str) -> Any:
-            private_attributes = object.__getattribute__(self, '__private_attributes__')
+            private_attributes = _object_getattribute(self, '__private_attributes__')
             if item in private_attributes:
                 attribute = private_attributes[item]
-                if hasattr(attribute, '__get__'):
+                if type(attribute) is _model_construction.import_private_attr()[0]:
+                    # By far the most common case: a plain `ModelPrivateAttr` only has a `__get__()` method if
+                    # its default has one (see `ModelPrivateAttr.__getattr__()`). Checking this directly avoids,
+                    # on every private attribute access, a `__getattr__()` call raising a formatted exception:
+                    descriptor_get = getattr(attribute.default, '__get__', _utils._SENTINEL)
+                    if descriptor_get is not _utils._SENTINEL:
+                        return descriptor_get(self, type(self))
+                elif hasattr(attribute, '__get__'):
                     return attribute.__get__(self, type(self))  # type: ignore
 
                 try:
@@ -1092,7 +1147,7 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
                 # `__pydantic_extra__` can fail to be set if the model is not yet fully initialized.
                 # See `BaseModel.__repr_args__` for more details
                 try:
-                    pydantic_extra = object.__getattribute__(self, '__pydantic_extra__')
+                    pydantic_extra = _object_getattribute(self, '__pydantic_extra__')
                 except AttributeError:
                     pydantic_extra = None
 
@@ -1106,7 +1161,12 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
                         raise AttributeError(f'{type(self).__name__!r} object has no attribute {item!r}')
 
         def __setattr__(self, name: str, value: Any) -> None:
-            if (setattr_handler := self.__pydantic_setattr_handlers__.get(name)) is not None:
+            setattr_handler = self.__pydantic_setattr_handlers__.get(name)
+            # The most common memoized handler is inlined, saving a function call per field assignment:
+            if setattr_handler is _model_field_setattr_handler:
+                self.__dict__[name] = value
+                self.__pydantic_fields_set__.add(name)
+            elif setattr_handler is not None:
                 setattr_handler(self, name, value)
             # if None is returned from _setattr_handler, the attribute was set directly
             elif (setattr_handler := self._setattr_handler(name, value)) is not None:
@@ -1226,7 +1286,8 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
     if not TYPE_CHECKING:
 
         def __eq__(self, other: Any) -> bool:
-            if isinstance(other, BaseModel):
+            # (the type identity check only saves the much more expensive `isinstance()` call in the most common case)
+            if type(other) is type(self) or isinstance(other, BaseModel):
                 # When comparing instances of generic types for equality, as long as all field values are equal,
                 # only require their generic origin types to be equal, rather than exact type equality.
                 # This prevents headaches like MyGeneric(x=1) != MyGeneric[Any](x=1).
@@ -1238,8 +1299,8 @@ class BaseModel(metaclass=_model_construction.ModelMetaclass):
                     self_type is other_type
                     and getattr(self, '__pydantic_private__', None) == getattr(other, '__pydantic_private__', None)
                     # We need to assume `None` and `{}` are equivalent, because extra behavior
-                    # can be controlled at validation time:
-                    and (self.__pydantic_extra__ or {}) == (other.__pydantic_extra__ or {})
+                    # can be controlled at validation time (`or None` avoids allocating empty dicts):
+                    and (self.__pydantic_extra__ or None) == (other.__pydantic_extra__ or None)
                 ):
                     return False
 

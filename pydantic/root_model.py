@@ -101,10 +101,15 @@ class RootModel(BaseModel, Generic[RootModelRootType], metaclass=_RootModelMetac
         """Returns a shallow copy of the model."""
         cls = type(self)
         m = cls.__new__(cls)
-        new_dict = copy(self.__dict__)
-        new_dict['root'] = copy(self.__dict__['root'])  # pyright: ignore[reportIndexIssue] (https://github.com/microsoft/pyright/issues/11548)
+        # (see `BaseModel.__copy__()` about the exact type checks)
+        values = self.__dict__
+        new_dict = values.copy() if type(values) is dict else copy(values)
+        new_dict['root'] = copy(values['root'])  # pyright: ignore[reportIndexIssue] (https://github.com/microsoft/pyright/issues/11548)
         _object_setattr(m, '__dict__', new_dict)
-        _object_setattr(m, '__pydantic_fields_set__', copy(self.__pydantic_fields_set__))
+        fields_set = self.__pydantic_fields_set__
+        _object_setattr(
+            m, '__pydantic_fields_set__', fields_set.copy() if type(fields_set) is set else copy(fields_set)
+        )
         return m
 
     def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
@@ -114,7 +119,10 @@ class RootModel(BaseModel, Generic[RootModelRootType], metaclass=_RootModelMetac
         _object_setattr(m, '__dict__', deepcopy(self.__dict__, memo=memo))
         # This next line doesn't need a deepcopy because __pydantic_fields_set__ is a set[str],
         # and attempting a deepcopy would be marginally slower.
-        _object_setattr(m, '__pydantic_fields_set__', copy(self.__pydantic_fields_set__))
+        fields_set = self.__pydantic_fields_set__
+        _object_setattr(
+            m, '__pydantic_fields_set__', fields_set.copy() if type(fields_set) is set else copy(fields_set)
+        )
         return m
 
     if TYPE_CHECKING:

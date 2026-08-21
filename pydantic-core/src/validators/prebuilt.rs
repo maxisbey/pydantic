@@ -52,6 +52,10 @@ impl Validator for PrebuiltValidator {
         self.schema_validator.get().validator.validate(py, input, state)
     }
 
+    fn is_inert(&self, visit: &mut super::InertVisit) -> bool {
+        self.schema_validator.get().validator.is_inert(visit)
+    }
+
     fn get_name(&self) -> &str {
         self.schema_validator.get().validator.get_name()
     }

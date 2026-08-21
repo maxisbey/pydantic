@@ -313,6 +313,10 @@ impl Validator for TupleValidator {
         }
     }
 
+    fn is_inert(&self, visit: &mut super::InertVisit) -> bool {
+        super::all_inert(&self.validators, visit)
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }

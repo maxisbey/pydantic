@@ -13,7 +13,9 @@ use pyo3::types::{PyDict, PyMapping, PyString};
 
 use crate::PydanticUndefinedType;
 use crate::py_gc::PyGcTraverse;
-use jiter::{StringCacheMode, cached_py_string};
+use jiter::StringCacheMode;
+
+use crate::string_cache::{cached_py_string, new_py_string_uncached};
 
 /// `HashMap` / `HashSet` using aHash with the process-wide (randomly initialised) fixed keys instead of a
 /// freshly seeded `RandomState` per map. Creating one is free (no seeding), which matters because schema
@@ -21,6 +23,17 @@ use jiter::{StringCacheMode, cached_py_string};
 /// never from untrusted input.
 pub type BuildHashMap<K, V> = HashMap<K, V, BuildHasherDefault<AHasher>>;
 pub type BuildHashSet<K> = HashSet<K, BuildHasherDefault<AHasher>>;
+
+/// `f.debug_struct(name)` with these fields, exactly what a `.field()` chain (or `#[derive(Debug)]`) prints -- through
+/// one dynamic call site instead of the field types' `Debug` code inlined field by field into each such impl.
+#[inline(never)]
+pub fn debug_struct(f: &mut fmt::Formatter<'_>, name: &str, fields: &[(&str, &dyn fmt::Debug)]) -> fmt::Result {
+    let mut d = f.debug_struct(name);
+    for (field, value) in fields {
+        d.field(field, value);
+    }
+    d.finish()
+}
 
 pub fn build_map_with_capacity<K, V>(capacity: usize) -> BuildHashMap<K, V> {
     BuildHashMap::with_capacity_and_hasher(capacity, BuildHasherDefault::default())
@@ -153,11 +166,10 @@ pub fn truncate_safe_repr(v: &Bound<'_, PyAny>, max_len: Option<usize>) -> Strin
 }
 
 pub(crate) fn new_py_string<'py>(py: Python<'py>, s: &str, cache_str: StringCacheMode) -> Bound<'py, PyString> {
-    // we could use `bytecount::num_chars(s.as_bytes()) == s.len()` as orjson does, but it doesn't appear to be faster
     if matches!(cache_str, StringCacheMode::All) {
         cached_py_string(py, s)
     } else {
-        PyString::new(py, s)
+        new_py_string_uncached(py, s)
     }
 }
 
@@ -331,4 +343,24 @@ pub const ROOT_FIELD: &str = "root";
 
 pub fn root_field_py_str(py: Python<'_>) -> &'_ Bound<'_, PyString> {
     intern!(py, ROOT_FIELD)
+}
+
+/// The UTF-8 form of an ASCII-only (compact) `str` - which is its very data - straight from the object; `None`
+/// for any other, whose UTF-8 form `to_str()` & co. get (and possibly first make) the usual way (as for every
+/// `str` where the object's state bits aren't ours to read: 3.14+, other implementations).
+#[inline]
+#[cfg_attr(any(Py_3_14, PyPy, GraalPy, Py_LIMITED_API), allow(unused_variables))]
+pub(crate) fn ascii_str_data<'a>(py_str: &'a Bound<'_, PyString>) -> Option<&'a str> {
+    #[cfg(not(any(Py_3_14, PyPy, GraalPy, Py_LIMITED_API)))]
+    // SAFETY: the layout of a compact ASCII `str` object is its header followed by the (ASCII, hence UTF-8)
+    // data, which lives - immutably - as long as the object
+    unsafe {
+        let ptr = py_str.as_ptr();
+        if pyo3::ffi::PyUnicode_IS_COMPACT_ASCII(ptr) != 0 {
+            let data = ptr.cast::<pyo3::ffi::PyASCIIObject>().add(1).cast::<u8>();
+            let len = pyo3::ffi::PyUnicode_GET_LENGTH(ptr) as usize;
+            return Some(std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len)));
+        }
+    }
+    None
 }

@@ -152,7 +152,9 @@ impl SchemaValidator {
         Ok(slf)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    // (inlined into both the pyo3 generated wrapper and the `fast_methods` entry point)
+    #[allow(clippy::too_many_arguments, clippy::inline_always)]
+    #[inline(always)]
     #[pyo3(signature = (input, *, strict=None, extra=None, from_attributes=None, context=None, self_instance=None, allow_partial=PartialMode::Off, by_alias=None, by_name=None))]
     pub fn validate_python(
         &self,
@@ -188,7 +190,9 @@ impl SchemaValidator {
         .map_err(|e| self.prepare_validation_err(py, e, InputType::Python))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    // (inlined into both the pyo3 generated wrapper and the `fast_methods` entry point)
+    #[allow(clippy::too_many_arguments, clippy::inline_always)]
+    #[inline(always)]
     #[pyo3(signature = (input, *, strict=None, extra=None, from_attributes=None, context=None, self_instance=None, by_alias=None, by_name=None))]
     pub fn isinstance_python(
         &self,
@@ -228,7 +232,9 @@ impl SchemaValidator {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    // (inlined into both the pyo3 generated wrapper and the `fast_methods` entry point)
+    #[allow(clippy::too_many_arguments, clippy::inline_always)]
+    #[inline(always)]
     #[pyo3(signature = (input, *, strict=None, extra=None, context=None, self_instance=None, allow_partial=PartialMode::Off, by_alias=None, by_name=None))]
     pub fn validate_json(
         &self,
@@ -303,7 +309,9 @@ impl SchemaValidator {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    // (inlined into both the pyo3 generated wrapper and the `fast_methods` entry point)
+    #[allow(clippy::too_many_arguments, clippy::inline_always)]
+    #[inline(always)]
     #[pyo3(signature = (obj, field_name, field_value, *, strict=None, extra=None,from_attributes=None, context=None, by_alias=None, by_name=None))]
     pub fn validate_assignment(
         &self,
@@ -446,7 +454,10 @@ impl SchemaValidator {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    // (small: builds the state and dispatches to the root validator; inlined so that each entry point
+    // calls `CombinedValidator::validate` directly)
+    #[allow(clippy::too_many_arguments, clippy::inline_always)]
+    #[inline(always)]
     fn _validate<'py>(
         &self,
         py: Python<'py>,
@@ -481,7 +492,9 @@ impl SchemaValidator {
         self.validator.validate(py, input, &mut state)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    // (inlined into `validate_json`, as it is without the `fast_methods` entry point as a second caller)
+    #[allow(clippy::too_many_arguments, clippy::inline_always)]
+    #[inline(always)]
     fn _validate_json(
         &self,
         py: Python,
@@ -525,6 +538,267 @@ impl SchemaValidator {
         )
     }
 }
+
+/// Fast keyword-argument entry points of the hot methods, see `crate::fast_kwargs`.
+#[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+mod fast_methods {
+    use pyo3::prelude::*;
+    use pyo3::pybacked::PyBackedStr;
+    use pyo3::types::PyBool;
+    use pyo3::{Borrowed, ffi};
+
+    use super::SchemaValidator;
+    use crate::fast_kwargs::{
+        Fallback, FastMethod, fast_kwargs_function, object, opt_bool, opt_object, opt_str, partial_mode,
+    };
+
+    static VALIDATE_PYTHON: FastMethod<9, 1> = FastMethod::new(
+        c"validate_python",
+        [
+            "input",
+            "strict",
+            "extra",
+            "from_attributes",
+            "context",
+            "self_instance",
+            "allow_partial",
+            "by_alias",
+            "by_name",
+        ],
+    );
+    static ISINSTANCE_PYTHON: FastMethod<8, 1> = FastMethod::new(
+        c"isinstance_python",
+        [
+            "input",
+            "strict",
+            "extra",
+            "from_attributes",
+            "context",
+            "self_instance",
+            "by_alias",
+            "by_name",
+        ],
+    );
+    static VALIDATE_JSON: FastMethod<8, 1> = FastMethod::new(
+        c"validate_json",
+        [
+            "input",
+            "strict",
+            "extra",
+            "context",
+            "self_instance",
+            "allow_partial",
+            "by_alias",
+            "by_name",
+        ],
+    );
+    static VALIDATE_ASSIGNMENT: FastMethod<9, 3> = FastMethod::new(
+        c"validate_assignment",
+        [
+            "obj",
+            "field_name",
+            "field_value",
+            "strict",
+            "extra",
+            "from_attributes",
+            "context",
+            "by_alias",
+            "by_name",
+        ],
+    );
+
+    /// # Safety
+    ///
+    /// `slf` must be a `SchemaValidator` instance (guaranteed by the method descriptor).
+    #[inline]
+    unsafe fn this<'a>(py: Python<'_>, slf: *mut ffi::PyObject) -> Borrowed<'a, '_, SchemaValidator> {
+        // SAFETY: caller contract
+        unsafe { Borrowed::from_ptr(py, slf).cast_unchecked() }
+    }
+
+    unsafe fn validate_python(
+        py: Python<'_>,
+        slf: *mut ffi::PyObject,
+        args: *const *mut ffi::PyObject,
+        nargs: ffi::Py_ssize_t,
+        kwnames: *mut ffi::PyObject,
+    ) -> PyResult<*mut ffi::PyObject> {
+        // SAFETY: forwarded contract of the C call; argument pointers are borrowed for the call
+        unsafe {
+            VALIDATE_PYTHON.call(
+                py,
+                slf,
+                args,
+                nargs,
+                kwnames,
+                #[inline(always)]
+                |a| {
+                    let strict = opt_bool(a[1])?;
+                    let extra = opt_str(py, a[2])?;
+                    let from_attributes = opt_bool(a[3])?;
+                    let allow_partial = partial_mode(py, a[6])?;
+                    let by_alias = opt_bool(a[7])?;
+                    let by_name = opt_bool(a[8])?;
+                    Ok(this(py, slf)
+                        .get()
+                        .validate_python(
+                            py,
+                            &object(py, a[0]),
+                            strict,
+                            extra.as_deref(),
+                            from_attributes,
+                            opt_object(py, a[4]).as_deref(),
+                            opt_object(py, a[5]).as_deref(),
+                            allow_partial,
+                            by_alias,
+                            by_name,
+                        )
+                        .map(Py::into_ptr))
+                },
+            )
+        }
+    }
+
+    unsafe fn isinstance_python(
+        py: Python<'_>,
+        slf: *mut ffi::PyObject,
+        args: *const *mut ffi::PyObject,
+        nargs: ffi::Py_ssize_t,
+        kwnames: *mut ffi::PyObject,
+    ) -> PyResult<*mut ffi::PyObject> {
+        // SAFETY: forwarded contract of the C call; argument pointers are borrowed for the call
+        unsafe {
+            ISINSTANCE_PYTHON.call(
+                py,
+                slf,
+                args,
+                nargs,
+                kwnames,
+                #[inline(always)]
+                |a| {
+                    let strict = opt_bool(a[1])?;
+                    let extra = opt_str(py, a[2])?;
+                    let from_attributes = opt_bool(a[3])?;
+                    let by_alias = opt_bool(a[6])?;
+                    let by_name = opt_bool(a[7])?;
+                    Ok(this(py, slf)
+                        .get()
+                        .isinstance_python(
+                            py,
+                            &object(py, a[0]),
+                            strict,
+                            extra.as_deref(),
+                            from_attributes,
+                            opt_object(py, a[4]).as_deref(),
+                            opt_object(py, a[5]).as_deref(),
+                            by_alias,
+                            by_name,
+                        )
+                        .map(|r| PyBool::new(py, r).to_owned().into_ptr()))
+                },
+            )
+        }
+    }
+
+    unsafe fn validate_json(
+        py: Python<'_>,
+        slf: *mut ffi::PyObject,
+        args: *const *mut ffi::PyObject,
+        nargs: ffi::Py_ssize_t,
+        kwnames: *mut ffi::PyObject,
+    ) -> PyResult<*mut ffi::PyObject> {
+        // SAFETY: forwarded contract of the C call; argument pointers are borrowed for the call
+        unsafe {
+            VALIDATE_JSON.call(
+                py,
+                slf,
+                args,
+                nargs,
+                kwnames,
+                #[inline(always)]
+                |a| {
+                    let strict = opt_bool(a[1])?;
+                    let extra = opt_str(py, a[2])?;
+                    let allow_partial = partial_mode(py, a[5])?;
+                    let by_alias = opt_bool(a[6])?;
+                    let by_name = opt_bool(a[7])?;
+                    Ok(this(py, slf)
+                        .get()
+                        .validate_json(
+                            py,
+                            &object(py, a[0]),
+                            strict,
+                            extra.as_deref(),
+                            opt_object(py, a[3]).as_deref(),
+                            opt_object(py, a[4]).as_deref(),
+                            allow_partial,
+                            by_alias,
+                            by_name,
+                        )
+                        .map(Py::into_ptr))
+                },
+            )
+        }
+    }
+
+    unsafe fn validate_assignment(
+        py: Python<'_>,
+        slf: *mut ffi::PyObject,
+        args: *const *mut ffi::PyObject,
+        nargs: ffi::Py_ssize_t,
+        kwnames: *mut ffi::PyObject,
+    ) -> PyResult<*mut ffi::PyObject> {
+        // SAFETY: forwarded contract of the C call; argument pointers are borrowed for the call
+        unsafe {
+            VALIDATE_ASSIGNMENT.call(
+                py,
+                slf,
+                args,
+                nargs,
+                kwnames,
+                #[inline(always)]
+                |a| {
+                    // (`PyBackedStr` extraction: a `str` instance whose UTF-8 form can be taken)
+                    let field_name = opt_str(py, a[1])?.ok_or(Fallback)?;
+                    let field_name = PyBackedStr::try_from(field_name.to_owned()).map_err(|_| Fallback)?;
+                    let strict = opt_bool(a[3])?;
+                    let extra = opt_str(py, a[4])?;
+                    let from_attributes = opt_bool(a[5])?;
+                    let by_alias = opt_bool(a[7])?;
+                    let by_name = opt_bool(a[8])?;
+                    Ok(this(py, slf)
+                        .get()
+                        .validate_assignment(
+                            py,
+                            object(py, a[0]).to_owned(),
+                            field_name,
+                            object(py, a[2]).to_owned(),
+                            strict,
+                            extra.as_deref(),
+                            from_attributes,
+                            opt_object(py, a[6]).as_deref(),
+                            by_alias,
+                            by_name,
+                        )
+                        .map(Py::into_ptr))
+                },
+            )
+        }
+    }
+
+    /// Install the fast entry points over the pyo3 generated methods of the class.
+    pub fn install(py: Python<'_>) -> PyResult<()> {
+        let cls = py.get_type::<SchemaValidator>();
+        VALIDATE_PYTHON.install(&cls, fast_kwargs_function!(validate_python))?;
+        ISINSTANCE_PYTHON.install(&cls, fast_kwargs_function!(isinstance_python))?;
+        VALIDATE_JSON.install(&cls, fast_kwargs_function!(validate_json))?;
+        VALIDATE_ASSIGNMENT.install(&cls, fast_kwargs_function!(validate_assignment))?;
+        Ok(())
+    }
+}
+
+#[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+pub use fast_methods::install as install_fast_methods;
 
 pub trait BuildValidator: Sized {
     const EXPECTED_TYPE: &'static str;
@@ -855,6 +1129,36 @@ pub enum CombinedValidator {
     Prebuilt(prebuilt::PrebuiltValidator),
 }
 
+/// Book-keeping for `Validator::is_inert()` over recursive schemas: the definitions currently being looked through.
+#[derive(Default)]
+pub struct InertVisit {
+    definitions: smallvec::SmallVec<[usize; 8]>,
+}
+
+impl InertVisit {
+    /// Looks through the definition `definition_id` with `f`, assuming it inert if it is already being looked through
+    /// (a cycle can't make a validation less inert than its members).
+    pub fn through_definition(&mut self, definition_id: usize, f: impl FnOnce(&mut Self) -> bool) -> bool {
+        if self.definitions.contains(&definition_id) {
+            return true;
+        }
+        self.definitions.push(definition_id);
+        let inert = f(self);
+        self.definitions.pop();
+        inert
+    }
+
+    /// Whether a result obtained now is unconditional (see `Validator::is_inert()`), i.e. can be cached.
+    pub fn is_definitive(&self) -> bool {
+        self.definitions.is_empty()
+    }
+}
+
+/// Whether all of these validators are inert (see `Validator::is_inert()`).
+pub fn all_inert<'a>(validators: impl IntoIterator<Item = &'a Arc<CombinedValidator>>, visit: &mut InertVisit) -> bool {
+    validators.into_iter().all(|v| v.is_inert(visit))
+}
+
 /// This trait must be implemented by all validators, it allows various validators to be accessed consistently,
 /// validators defined in `build_validator` also need `EXPECTED_TYPE` as a const, but that can't be part of the trait
 #[enum_dispatch(CombinedValidator)]
@@ -875,6 +1179,18 @@ pub trait Validator: Send + Sync + Debug {
         _state: &mut ValidationState<'_, 'py>,
     ) -> ValResult<Option<Py<PyAny>>> {
         Ok(None)
+    }
+
+    /// Whether a validation by this validator -- whatever the input and the outcome -- never calls back into Python
+    /// code supplied through the schema: validator functions, default factories, class instantiation and its hooks
+    /// (`__new__`, `__init__`, `__post_init__`, `model_post_init`, `__del__`), `isinstance()` hooks, enum classes...
+    /// so that work of such a validation can be left out or done differently where the outcome is known to be the
+    /// same without that being observable.
+    ///
+    /// Conservative: `false` unless established. `visit` keeps track of the (possibly recursive) definitions being
+    /// looked through: a result obtained while it is not empty rests on assumptions about them and must not be cached.
+    fn is_inert(&self, _visit: &mut InertVisit) -> bool {
+        false
     }
 
     /// Validate assignment to a field of a model
@@ -916,6 +1232,10 @@ impl<T: Validator> Validator for Box<T> {
         state: &mut ValidationState<'_, 'py>,
     ) -> ValResult<Option<Py<PyAny>>> {
         (**self).default_value(py, outer_loc, state)
+    }
+
+    fn is_inert(&self, visit: &mut InertVisit) -> bool {
+        (**self).is_inert(visit)
     }
 
     fn validate_assignment<'py>(

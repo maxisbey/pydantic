@@ -12,7 +12,7 @@ use pyo3::ffi;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::PyFunction;
-use pyo3::types::{PyBytes, PyComplex, PyFloat, PyFrozenSet, PyIterator, PyMapping, PySet, PyString};
+use pyo3::types::{PyBytes, PyComplex, PyFloat, PyFrozenSet, PyIterator, PyList, PyMapping, PySet, PyString};
 
 use pyo3::IntoPyObjectExt;
 use serde::{Serialize, Serializer, ser::Error};
@@ -115,6 +115,140 @@ macro_rules! any_next_error {
             $index,
         )
     };
+}
+
+/// A Python list being filled in order with owned references, its size fixed up front (`PyList_New(len)`, exact
+/// allocation, as `PyList::new()` from a `Vec` gives): the list itself if it ends up full, else -- items left out --
+/// an exact copy of the filled part. Dropped unfinished (an error), the items go first to last (as those of the
+/// `Vec` this stands in for), then the list.
+pub(crate) struct ListBuilder<'py> {
+    list: Bound<'py, PyList>,
+    capacity: usize,
+    filled: usize,
+}
+
+impl<'py> ListBuilder<'py> {
+    pub fn new(py: Python<'py>, capacity: usize) -> PyResult<Self> {
+        let Ok(size) = ffi::Py_ssize_t::try_from(capacity) else {
+            return Err(pyo3::exceptions::PyOverflowError::new_err("list too long"));
+        };
+        // SAFETY: a new list of `capacity` null items, or null with an exception set
+        let list = unsafe { Bound::from_owned_ptr_or_err(py, ffi::PyList_New(size))?.cast_into_unchecked() };
+        Ok(Self {
+            list,
+            capacity,
+            filled: 0,
+        })
+    }
+
+    #[inline]
+    pub fn push(&mut self, item: Py<PyAny>) -> PyResult<()> {
+        if self.filled < self.capacity {
+            // SAFETY: an index within the size given to `PyList_New()`, of a still null item; the reference is
+            // handed over
+            #[allow(clippy::cast_possible_wrap)]
+            unsafe {
+                #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+                ffi::PyList_SET_ITEM(self.list.as_ptr(), self.filled as ffi::Py_ssize_t, item.into_ptr());
+                #[cfg(any(PyPy, GraalPy, Py_LIMITED_API))]
+                if ffi::PyList_SetItem(self.list.as_ptr(), self.filled as ffi::Py_ssize_t, item.into_ptr()) != 0 {
+                    return Err(PyErr::fetch(self.list.py()));
+                }
+            };
+        } else {
+            // (an iterator yielding more items than the length it announced)
+            self.list.append(item)?;
+        }
+        self.filled += 1;
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.filled
+    }
+
+    pub fn finish(mut self) -> Bound<'py, PyList> {
+        if self.filled >= self.capacity {
+            // (the items now belong to the list handed out: nothing left for `drop()`)
+            self.filled = 0;
+            self.list.clone()
+        } else {
+            // (some item omitted: the filled part, allocated exactly like a list of that many items; the original,
+            // still owning its items, goes in `drop()`)
+            self.list.get_slice(0, self.filled)
+        }
+    }
+}
+
+impl Drop for ListBuilder<'_> {
+    fn drop(&mut self) {
+        // (where objects aren't disposed of by reference counting, in an order of its own, there is nothing to keep)
+        #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+        {
+            let filled = self.filled.min(self.capacity);
+            if filled == 0 {
+                return;
+            }
+            // SAFETY: items 0..filled are owned references set by `push()`; taken out first to last (nulls are
+            // fine for the list's own deallocation)
+            unsafe {
+                let items = (*self.list.as_ptr().cast::<ffi::PyListObject>()).ob_item;
+                for i in 0..filled {
+                    let slot = items.add(i);
+                    let item = *slot;
+                    *slot = std::ptr::null_mut();
+                    ffi::Py_XDECREF(item);
+                }
+            }
+        }
+    }
+}
+
+/// `validate_iter_to_vec()`, straight into a Python list of the announced length.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_iter_to_list<'py>(
+    py: Python<'py>,
+    iter: impl Iterator<Item = PyResult<impl BorrowInput<'py>>>,
+    capacity: usize,
+    mut max_length_check: MaxLengthCheck<'_, impl Input<'py> + ?Sized>,
+    validator: &CombinedValidator,
+    state: &mut ValidationState<'_, 'py>,
+    fail_fast: bool,
+) -> ValResult<ListBuilder<'py>> {
+    let mut output = ListBuilder::new(py, capacity)?;
+    let mut errors: Vec<ValLineError> = Vec::new();
+    let allow_partial = state.allow_partial;
+
+    for (index, is_last_partial, item_result) in state.enumerate_last_partial(iter) {
+        state.allow_partial = match is_last_partial {
+            true => allow_partial,
+            false => PartialMode::Off,
+        };
+        let item = item_result.map_err(|e| any_next_error!(py, e, max_length_check.input, index))?;
+        match validator.validate(py, item.borrow_input(), state) {
+            Ok(item) => {
+                max_length_check.incr()?;
+                output.push(item)?;
+            }
+            Err(ValError::LineErrors(line_errors)) => {
+                max_length_check.incr()?;
+                if !is_last_partial {
+                    errors.extend(line_errors.into_iter().map(|err| err.with_outer_location(index)));
+                    if fail_fast {
+                        return Err(ValError::LineErrors(errors));
+                    }
+                }
+            }
+            Err(ValError::Omit) => (),
+            Err(err) => return Err(err),
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(output)
+    } else {
+        Err(ValError::LineErrors(errors))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -278,12 +412,13 @@ pub(crate) fn no_validator_iter_to_vec<'py>(
     input: &(impl Input<'py> + ?Sized),
     iter: impl Iterator<Item = PyResult<impl BorrowInput<'py>>>,
     mut max_length_check: MaxLengthCheck<'_, impl Input<'py> + ?Sized>,
+    cache_str: StringCacheMode,
 ) -> ValResult<Vec<Py<PyAny>>> {
     iter.enumerate()
         .map(|(index, result)| {
             let v = result.map_err(|e| any_next_error!(py, e, input, index))?;
             max_length_check.incr()?;
-            Ok(v.borrow_input().to_object(py)?.unbind())
+            Ok(v.borrow_input().to_object_cached(py, cache_str)?.unbind())
         })
         .collect()
 }

@@ -90,9 +90,14 @@ impl SerializationState<'_> {
         def_ref_id: usize,
     ) -> PyResult<RecursionGuard<'_, Self>> {
         RecursionGuard::new(self, value.as_ptr() as usize, def_ref_id).map_err(|e| match e {
-            RecursionError::Depth => PyValueError::new_err("Circular reference detected (depth exceeded)"),
+            RecursionError::Depth => Self::depth_error(),
             RecursionError::Cyclic => PyValueError::new_err("Circular reference detected (id repeated)"),
         })
+    }
+
+    /// The error `recursion_guard` reports when the depth limit is exceeded
+    pub fn depth_error() -> PyErr {
+        PyValueError::new_err("Circular reference detected (depth exceeded)")
     }
 
     pub fn warn_fallback_py(&mut self, field_type: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -163,6 +168,17 @@ impl<'py> SerializationState<'py> {
 
     fn field_name_mut(&mut self) -> &mut Option<Bound<'py, PyString>> {
         &mut self.field_name
+    }
+
+    /// A scope over the serialization of a run of fields, each of which sets the field name and the include /
+    /// exclude of the state (`FieldsScope::enter_field`) without scoping them individually: both are put back
+    /// as they were when the scope ends.
+    pub fn scoped_fields(&mut self) -> FieldsScope<'_, 'py> {
+        FieldsScope {
+            field_name: self.field_name.clone(),
+            include_exclude: self.include_exclude.clone(),
+            state: self,
+        }
     }
 
     fn include_exclude_mut(&mut self) -> &mut IncludeExclude<'py> {
@@ -586,3 +602,47 @@ type ScopedIncludeExcludeState<'scope, 'py> = ScopedSetState<
     for<'s> fn(&'s mut SerializationState<'py>) -> &'s mut IncludeExclude<'py>,
     IncludeExclude<'py>,
 >;
+
+/// See `SerializationState::scoped_fields`.
+pub(crate) struct FieldsScope<'scope, 'py> {
+    state: &'scope mut SerializationState<'py>,
+    field_name: Option<Bound<'py, PyString>>,
+    include_exclude: IncludeExclude<'py>,
+}
+
+impl<'py> FieldsScope<'_, 'py> {
+    /// Set the field name and include / exclude for the field about to be serialized (which stay until the next
+    /// field's, or the end of the scope).
+    #[inline]
+    pub fn enter_field(&mut self, field_name: Bound<'py, PyString>, include_exclude: IncludeExclude<'py>) {
+        self.state.field_name = Some(field_name);
+        self.state.include_exclude = include_exclude;
+    }
+
+    /// The include / exclude applying to the run of fields as a whole (that of the state as the scope began).
+    #[inline]
+    pub fn fields_include_exclude(&self) -> &IncludeExclude<'py> {
+        &self.include_exclude
+    }
+}
+
+impl Drop for FieldsScope<'_, '_> {
+    fn drop(&mut self) {
+        std::mem::swap(&mut self.state.field_name, &mut self.field_name);
+        std::mem::swap(&mut self.state.include_exclude, &mut self.include_exclude);
+    }
+}
+
+impl<'py> Deref for FieldsScope<'_, 'py> {
+    type Target = SerializationState<'py>;
+
+    fn deref(&self) -> &Self::Target {
+        self.state
+    }
+}
+
+impl<'py> DerefMut for FieldsScope<'_, 'py> {
+    fn deref_mut(&mut self) -> &mut SerializationState<'py> {
+        self.state
+    }
+}

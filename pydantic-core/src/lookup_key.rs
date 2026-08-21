@@ -13,7 +13,7 @@ use smallvec::SmallVec;
 
 use crate::build_tools::py_schema_err;
 use crate::errors::{ErrorType, LocItem, Location, ValError, ValLineError, ValResult, py_err_string};
-use crate::input::StringMapping;
+use crate::input::{StringMapping, ValidatedDict};
 use crate::tools::{mapping_get, py_err};
 
 /// The possible choices for an alias value in Python
@@ -177,7 +177,9 @@ impl LookupPath {
     }
 
     pub fn loc(&self) -> Location {
-        let mut location = Vec::with_capacity(1 + self.rest.len());
+        // room for a couple of outer items (the enclosing field / index / union member) to be added as the error
+        // travels up, as `Location::new_some()` leaves, rather than a reallocation for the first one of them
+        let mut location = Vec::with_capacity(3 + self.rest.len());
         for item in self.rest.iter().rev() {
             location.push(item.to_loc_item());
         }
@@ -371,11 +373,26 @@ impl PathItemString {
     }
 }
 
-#[derive(Debug)]
 #[allow(clippy::struct_field_names)]
 pub struct LookupPathCollection {
     pub by_name: LookupPath,
     pub by_alias: SmallVec<[LookupPath; 1]>,
+    /// Whether `by_alias` is a single path that is the same single key as `by_name` (an alias equal to the
+    /// field name), in which case looking up by name after a failed lookup by alias is the same lookup again
+    /// (derived from the two, not part of the `Debug` representation)
+    alias_is_name: bool,
+}
+
+// (the derived internal state is deliberately left out)
+#[allow(clippy::missing_fields_in_debug)]
+impl fmt::Debug for LookupPathCollection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        crate::tools::debug_struct(
+            f,
+            "LookupPathCollection",
+            &[("by_name", &self.by_name), ("by_alias", &self.by_alias)],
+        )
+    }
 }
 
 impl LookupPathCollection {
@@ -385,7 +402,48 @@ impl LookupPathCollection {
             rest: Vec::new(),
         };
         let by_alias = validation_alias.map(ValidationAlias::into_paths).unwrap_or_default();
-        Ok(Self { by_name, by_alias })
+        let alias_is_name =
+            matches!(by_alias.as_slice(), [alias] if alias.rest.is_empty() && alias.first_key() == by_name.first_key());
+        Ok(Self {
+            by_name,
+            by_alias,
+            alias_is_name,
+        })
+    }
+
+    /// Looks the field up in `dict` along `lookup_paths(lookup_type)`: the first path present, with its item (or
+    /// the error getting it gave), if any.
+    ///
+    /// For a source whose lookups have no other effect than returning the item (`ValidatedDict::as_py_dict()`: a
+    /// plain dict), the lookup by name is skipped when it would just repeat the lookup by alias that just failed.
+    #[inline]
+    pub fn lookup_in<'s, 'd, 'py, D: ValidatedDict<'py>>(
+        &'s self,
+        dict: &'d D,
+        lookup_type: LookupType,
+    ) -> Option<(&'s LookupPath, ValResult<D::Item<'d>>)> {
+        let by_alias = lookup_type.matches(LookupType::Alias);
+        if by_alias {
+            for path in &self.by_alias {
+                match dict.get_item(path) {
+                    Ok(Some(item)) => return Some((path, Ok(item))),
+                    Ok(None) => {}
+                    Err(err) => return Some((path, Err(err))),
+                }
+            }
+        }
+        // always use the name if no alias is defined
+        if self.by_alias.is_empty()
+            || (lookup_type.matches(LookupType::Name)
+                && !(by_alias && self.alias_is_name && dict.as_py_dict().is_some()))
+        {
+            match dict.get_item(&self.by_name) {
+                Ok(Some(item)) => return Some((&self.by_name, Ok(item))),
+                Ok(None) => {}
+                Err(err) => return Some((&self.by_name, Err(err))),
+            }
+        }
+        None
     }
 
     /// Returns the lookup paths to use based on the provided `lookup_type`. At least one path will always be returned.

@@ -130,6 +130,32 @@ def test_private_attribute_factory_unset_private():
         Model(foo='foo', bar='bar')
 
 
+def test_private_attribute_factory_replaced_by_default_after_use():
+    """`default_factory` takes precedence over `default` when set -- and only then, whatever was established about a
+    factory used before (which is remembered)."""
+
+    class A(BaseModel):
+        x: int = 1
+        _p: int = PrivateAttr(default_factory=lambda data: data['x'] * 10)
+        _q: int = PrivateAttr(default_factory=lambda: 5)
+
+    assert A().__pydantic_private__ == {'_p': 10, '_q': 5}
+    for name, default in (('_p', 7), ('_q', 8)):
+        private_attribute = A.__private_attributes__[name]
+        private_attribute.default_factory = None
+        private_attribute.default = default
+    assert A(x=2).__pydantic_private__ == {'_p': 7, '_q': 8}
+    assert A.model_construct().__pydantic_private__ == {'_p': 7, '_q': 8}
+
+    class D(BaseModel):
+        _p: int = PrivateAttr(default_factory=lambda data: 1)
+
+    assert D.__private_attributes__['_p'].default_factory_takes_validated_data is True
+    D.__private_attributes__['_p'].default_factory = None
+    D.__private_attributes__['_p'].default = 'static'
+    assert D().__pydantic_private__ == {'_p': 'static'}
+
+
 def test_private_attribute_annotation():
     class Model(BaseModel):
         """The best model"""

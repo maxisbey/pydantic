@@ -360,6 +360,21 @@ def smart_deepcopy(obj: Obj) -> Obj:
     return deepcopy(obj)  # slowest way when we actually might need a deepcopy
 
 
+def deepcopy_mutable(obj: Obj, obj_type: type[Any]) -> Obj:
+    """The part of `smart_deepcopy()` after its two leading checks, for callers doing these inline: `obj` is not a
+    sentinel and `obj_type` (its `__class__`) not one of the immutable non-collection types.
+    """
+    try:
+        if not obj and obj_type in BUILTIN_COLLECTIONS:
+            # faster way for empty collections, no need to copy its members
+            return obj if obj_type is tuple else obj.copy()  # tuple doesn't have copy method  # type: ignore
+    except (TypeError, ValueError, RuntimeError):
+        # do we really dare to catch ALL errors? Seems a bit risky
+        pass
+
+    return deepcopy(obj)  # slowest way when we actually might need a deepcopy
+
+
 _SENTINEL = object()
 
 
@@ -427,6 +442,9 @@ class deprecated_instance_property(Generic[_ModelT, _RT]):
     def __init__(self, fget: Callable[[type[_ModelT]], _RT], /) -> None:
         # Note: fget should be a classmethod:
         self.fget = fget
+        # Binding the class method (`fget.__get__(instance, objtype)`) only to call it right away is
+        # equivalent to calling the wrapped function with the class, minus a couple of temporary objects:
+        self.func = fget.__func__  # pyright: ignore[reportFunctionMemberAccess]
 
     @overload
     def __get__(self, instance: None, objtype: type[_ModelT]) -> _RT: ...
@@ -445,4 +463,9 @@ class deprecated_instance_property(Generic[_ModelT, _RT]):
                 category=PydanticDeprecatedSince211,
                 stacklevel=2,
             )
-        return self.fget.__get__(instance, objtype)()
+        if objtype is None:
+            # (never the case through attribute access; what `classmethod.__get__()` does then)
+            if instance is None:
+                raise TypeError('__get__(None, None) is invalid')
+            objtype = type(instance)
+        return self.func(objtype)

@@ -69,32 +69,41 @@ impl BuildSerializer for UnionSerializer {
 impl_py_gc_traverse!(UnionSerializer { choices });
 
 impl TypeSerializer for UnionSerializer {
+    // (kept out of the `CombinedSerializer` dispatch, which stays a thin switch that way)
+    #[inline(never)]
     fn to_python<'py>(&self, value: &Bound<'py, PyAny>, state: &mut SerializationState<'py>) -> PyResult<Py<PyAny>> {
         self.choices
-            .serialize(|comb_serializer, state| comb_serializer.to_python(value, state), state)?
+            .serialize(
+                value,
+                |comb_serializer, state| comb_serializer.to_python(value, state),
+                state,
+            )?
             .map_or_else(|| infer_to_python(value, state), Ok)
     }
-
     fn json_key<'a, 'py>(
         &self,
         key: &'a Bound<'py, PyAny>,
         state: &mut SerializationState<'py>,
     ) -> PyResult<Cow<'a, str>> {
         self.choices
-            .serialize(|comb_serializer, state| comb_serializer.json_key(key, state), state)?
+            .serialize(
+                key,
+                |comb_serializer, state| comb_serializer.json_key(key, state),
+                state,
+            )?
             .map_or_else(|| infer_json_key(key, state), Ok)
     }
-
     fn serde_serialize<'py, S: serde::ser::Serializer>(
         &self,
         value: &Bound<'py, PyAny>,
         serializer: S,
         state: &mut SerializationState<'py>,
     ) -> Result<S::Ok, S::Error> {
-        match self
-            .choices
-            .serialize(|comb_serializer, state| comb_serializer.to_python(value, state), state)
-        {
+        match self.choices.serialize(
+            value,
+            |comb_serializer, state| comb_serializer.to_python(value, state),
+            state,
+        ) {
             Ok(Some(v)) => {
                 let state = &mut state.scoped_include_exclude(IncludeExclude::empty());
                 infer_serialize(v.bind(value.py()), serializer, state)
@@ -168,6 +177,8 @@ impl_py_gc_traverse!(TaggedUnionSerializer {
 });
 
 impl TypeSerializer for TaggedUnionSerializer {
+    // (kept out of the `CombinedSerializer` dispatch, which stays a thin switch that way)
+    #[inline(never)]
     fn to_python<'py>(&self, value: &Bound<'py, PyAny>, state: &mut SerializationState<'py>) -> PyResult<Py<PyAny>> {
         self.tagged_union_serialize(
             value,
@@ -176,7 +187,6 @@ impl TypeSerializer for TaggedUnionSerializer {
         )?
         .map_or_else(|| infer_to_python(value, state), Ok)
     }
-
     fn json_key<'a, 'py>(
         &self,
         key: &'a Bound<'py, PyAny>,
@@ -189,7 +199,6 @@ impl TypeSerializer for TaggedUnionSerializer {
         )?
         .map_or_else(|| infer_json_key(key, state), Ok)
     }
-
     fn serde_serialize<'py, S: serde::ser::Serializer>(
         &self,
         value: &Bound<'py, PyAny>,
@@ -275,7 +284,7 @@ impl TaggedUnionSerializer {
             if in_top_level_union(state) {
                 register_tagged_union_fallback_warning(value, state);
             }
-            return self.choices.serialize(selector, state);
+            return self.choices.serialize(value, selector, state);
         };
 
         // Try a first pass with the appropriate checking level
@@ -332,6 +341,10 @@ fn initial_check_level(state: &SerializationState<'_>) -> SerCheck {
 #[derive(Debug)]
 struct UnionChoices {
     choices: Vec<Arc<CombinedSerializer>>,
+    /// Per choice: the address of the one class whose direct instances the choice accepts under strict
+    /// checking - failing up front, before doing anything else, for any other value - or 0 if the choice
+    /// is not of that kind (see `CombinedSerializer::strict_class_gate`).
+    strict_gates: Vec<usize>,
 }
 
 impl_py_gc_traverse!(UnionChoices { choices });
@@ -341,12 +354,22 @@ enum FromChoicesOutput {
     Multiple(UnionChoices),
 }
 
+/// The errors of the first pass over the choices: `(choice index, error)` in index order, nothing for the choices
+/// that pass skipped (see `UnionChoices::serialize`).
+type FirstPassErrors = SmallVec<[(usize, PyErr); SMALL_UNION_THRESHOLD]>;
+
 impl UnionChoices {
     fn from_choices(choices: Vec<Arc<CombinedSerializer>>) -> PyResult<FromChoicesOutput> {
         match choices.len() {
             0 => py_schema_err!("One or more union choices required"),
             1 => Ok(FromChoicesOutput::Single(choices.into_iter().next().unwrap())),
-            _ => Ok(FromChoicesOutput::Multiple(Self { choices })),
+            _ => {
+                let strict_gates = choices
+                    .iter()
+                    .map(|choice| choice.strict_class_gate().map_or(0, |class| class.as_ptr() as usize))
+                    .collect();
+                Ok(FromChoicesOutput::Multiple(Self { choices, strict_gates }))
+            }
         }
     }
 
@@ -357,28 +380,46 @@ impl UnionChoices {
     /// Try to serialize using the union choices from left to right
     fn serialize<'py, S>(
         &self,
+        value: &Bound<'py, PyAny>,
         mut selector: impl FnMut(&CombinedSerializer, &mut SerializationState<'py>) -> PyResult<S>,
         state: &mut SerializationState<'py>,
     ) -> PyResult<Option<S>> {
         // try the serializers in left to right order with strict checking
-        let mut errors: SmallVec<[PyErr; SMALL_UNION_THRESHOLD]> = SmallVec::new();
+        let mut errors = FirstPassErrors::new();
 
         // First try left-to-right with checks enabled, collecting errors
         // - at strict level if we're in a top-level union (state.check == None)
         // - otherwise, use the current check level
+        let first_pass_check = initial_check_level(state);
+        // Under strict checking, choices gated on the exact class of the value are known to fail for a
+        // value of any other class without having done anything: those are skipped, and their errors only
+        // produced (by running them after all) if it turns out that they are needed, i.e. that no choice
+        // accepts the value. No gating if `serialize_as_any` is set (which turns every choice into
+        // inference), or for `None` (which strict checking lets through to the fallback, i.e. inference).
+        let gated_type = match first_pass_check == SerCheck::Strict && !state.extra.serialize_as_any && !value.is_none()
         {
-            let state = &mut scoped_check_level(state, initial_check_level(state));
-            for comb_serializer in &self.choices {
+            true => value.get_type().as_type_ptr() as usize,
+            false => 0,
+        };
+        {
+            let state = &mut scoped_check_level(state, first_pass_check);
+            for (index, (comb_serializer, &gate)) in self.choices.iter().zip(&self.strict_gates).enumerate() {
+                if gated_type != 0 && gate != 0 && gate != gated_type {
+                    continue;
+                }
                 match selector(comb_serializer, state) {
                     Ok(v) => return Ok(Some(v)),
-                    Err(err) => errors.push(err),
+                    Err(err) => errors.push((index, err)),
                 }
             }
         }
 
         // in a nested union, we immediately bail out with the collected errors
         if !in_top_level_union(state) {
-            debug_assert_eq!(errors.len(), self.choices.len());
+            let errors = match self.complete_errors(errors, &mut selector, state, first_pass_check) {
+                Ok(errors) => errors,
+                Err(accepted) => return Ok(Some(accepted)),
+            };
             return Err(union_serialization_unexpected_value(&errors));
         }
 
@@ -393,10 +434,40 @@ impl UnionChoices {
         }
 
         // ... and if that still didn't work, we register all collected errors as warnings
+        let errors = match self.complete_errors(errors, &mut selector, state, first_pass_check) {
+            Ok(errors) => errors,
+            Err(accepted) => return Ok(Some(accepted)),
+        };
         register_union_serialization_warnings(state, &errors);
 
         // ... before falling back to inference
         Ok(None)
+    }
+
+    /// The first-pass errors of all the choices, in order: the choices skipped by that pass are run now
+    /// (at its check level) for theirs. Should one of those accept the value after all, that result is
+    /// handed back as the `Err` instead.
+    #[cold]
+    fn complete_errors<'py, S>(
+        &self,
+        first_pass_errors: FirstPassErrors,
+        selector: &mut impl FnMut(&CombinedSerializer, &mut SerializationState<'py>) -> PyResult<S>,
+        state: &mut SerializationState<'py>,
+        first_pass_check: SerCheck,
+    ) -> Result<SmallVec<[PyErr; SMALL_UNION_THRESHOLD]>, S> {
+        let state = &mut scoped_check_level(state, first_pass_check);
+        let mut errors = SmallVec::with_capacity(self.choices.len());
+        let mut first_pass_errors = first_pass_errors.into_iter().peekable();
+        for (index, comb_serializer) in self.choices.iter().enumerate() {
+            match first_pass_errors.next_if(|(error_index, _)| *error_index == index) {
+                Some((_, err)) => errors.push(err),
+                None => match selector(comb_serializer, state) {
+                    Err(err) => errors.push(err),
+                    Ok(accepted) => return Err(accepted),
+                },
+            }
+        }
+        Ok(errors)
     }
 }
 

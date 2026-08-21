@@ -82,6 +82,11 @@ impl Validator for IntValidator {
             .and_then(|val_match| Ok(val_match.unpack(state).into_py_any(py)?))
     }
 
+    // (nothing from the schema gets called)
+    fn is_inert(&self, _visit: &mut super::InertVisit) -> bool {
+        true
+    }
+
     fn get_name(&self) -> &str {
         Self::EXPECTED_TYPE
     }
@@ -181,6 +186,12 @@ impl Validator for ConstrainedIntValidator {
             ));
         }
         Ok(either_int.into_py_any(py)?)
+    }
+
+    // (nothing from the schema gets called; a zero `multiple_of` -- a division by zero -- fails other than by a
+    // validation error though, which is not something to skip)
+    fn is_inert(&self, _visit: &mut super::InertVisit) -> bool {
+        !matches!(&self.multiple_of, Some(Int::I64(0)))
     }
 
     fn get_name(&self) -> &'static str {

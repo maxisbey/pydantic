@@ -13,7 +13,7 @@ from functools import cache, wraps
 from types import FunctionType
 from typing import TYPE_CHECKING, Any, ForwardRef, Generic, Literal, NoReturn, TypeVar, cast
 
-from pydantic_core import PydanticUndefined, SchemaSerializer, SchemaValidator, _pydantic_core
+from pydantic_core import MISSING, PydanticUndefined, SchemaSerializer, SchemaValidator, _pydantic_core
 from typing_extensions import (  # noqa: UP035 (for `get_args` and `get_origin`)
     TypeAliasType,
     dataclass_transform,
@@ -48,7 +48,7 @@ from ._typing_extra import (
     is_classvar_annotation,
     parent_frame_namespace,
 )
-from ._utils import SafeGetItemProxy
+from ._utils import IMMUTABLE_NON_COLLECTIONS_TYPES, SafeGetItemProxy, deepcopy_mutable
 
 if TYPE_CHECKING:
     from ..fields import Field as PydanticModelField
@@ -450,9 +450,30 @@ def init_private_attributes(self: BaseModel, context: Any, /) -> None:
     """
     if getattr(self, '__pydantic_private__', None) is None:
         pydantic_private = {}
+        ModelPrivateAttr = import_private_attr()[0]
         for name, private_attr in self.__private_attributes__.items():
+            if type(private_attr) is ModelPrivateAttr:
+                # What the `else` branch below amounts to for a plain `ModelPrivateAttr` (`get_default()`, i.e.
+                # `resolve_default_value()`, in that order of precedence), minus three to four function calls per
+                # private attribute and instantiation:
+                takes_validated_data = private_attr._default_factory_takes_validated_data
+                if takes_validated_data is PydanticUndefined:
+                    # Not computed yet: the property does it once and caches it in this slot.
+                    takes_validated_data = private_attr.default_factory_takes_validated_data
+                if (default_factory := private_attr.default_factory) is None:
+                    # `smart_deepcopy(private_attr.default)` with its two leading checks inline (which settle it
+                    # for by far the most common defaults), minus its frame:
+                    default = private_attr.default
+                    if default is not MISSING and default is not PydanticUndefined:
+                        default_type = default.__class__
+                        if default_type not in IMMUTABLE_NON_COLLECTIONS_TYPES:
+                            default = deepcopy_mutable(default, default_type)
+                elif takes_validated_data:
+                    default = default_factory({**self.__dict__, **pydantic_private})  # pyright: ignore[reportCallIssue]
+                else:
+                    default = default_factory()  # pyright: ignore[reportCallIssue]
             # Avoid needlessly creating a new dict for the validated data:
-            if private_attr.default_factory_takes_validated_data:
+            elif private_attr.default_factory_takes_validated_data:
                 default = private_attr.get_default(
                     call_default_factory=True, validated_data={**self.__dict__, **pydantic_private}
                 )
@@ -503,7 +524,7 @@ def inspect_namespace(  # noqa C901
             - If a field does not have a type annotation.
             - If a field on base class was overridden by a non-annotated attribute.
     """
-    ModelPrivateAttr, PrivateAttr = _import_private_attr()
+    ModelPrivateAttr, PrivateAttr = import_private_attr()
 
     FieldInfo = import_cached_field_info()
     private_attr_or_field_info_types = (ModelPrivateAttr, FieldInfo)
@@ -1024,8 +1045,11 @@ which is used to skip such (relatively expensive when negative) `isinstance()` c
 
 
 @cache
-def _import_private_attr() -> tuple[type[ModelPrivateAttr], Callable[..., Any]]:
-    """Return the `ModelPrivateAttr` class and `PrivateAttr` function (avoids paying for a local import on every call)."""
+def import_private_attr() -> tuple[type[ModelPrivateAttr], Callable[..., Any]]:
+    """Return the (lazily imported) `ModelPrivateAttr` class and `PrivateAttr` function.
+
+    Once imported, this is several times cheaper than a local import statement.
+    """
     from ..fields import ModelPrivateAttr, PrivateAttr
 
     return ModelPrivateAttr, PrivateAttr

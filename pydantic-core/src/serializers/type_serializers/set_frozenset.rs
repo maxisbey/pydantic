@@ -52,6 +52,8 @@ macro_rules! build_serializer {
         impl_py_gc_traverse!($struct_name { item_serializer });
 
         impl TypeSerializer for $struct_name {
+            // (kept out of the `CombinedSerializer` dispatch, which stays a thin switch that way)
+            #[inline(never)]
             fn to_python<'py>(
                 &self,
                 value: &Bound<'py, PyAny>,
@@ -77,7 +79,6 @@ macro_rules! build_serializer {
                     }
                 }
             }
-
             fn json_key<'a, 'py>(
                 &self,
                 key: &'a Bound<'py, PyAny>,
@@ -85,7 +86,6 @@ macro_rules! build_serializer {
             ) -> PyResult<Cow<'a, str>> {
                 self.invalid_as_json_key(key, state, Self::EXPECTED_TYPE)
             }
-
             fn serde_serialize<'py, S: serde::ser::Serializer>(
                 &self,
                 value: &Bound<'py, PyAny>,

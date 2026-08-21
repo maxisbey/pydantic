@@ -1,11 +1,12 @@
 use std::any::type_name;
 use std::borrow::Cow;
 use std::fmt;
+use std::sync::Arc;
 
 use pyo3::exceptions::{PyKeyError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyDict, PyList, PyString};
 
 use ahash::AHashMap;
 use num_bigint::BigInt;
@@ -68,6 +69,69 @@ fn cow_field_from_context<'py, T: FromPyObjectOwned<'py>, B: ToOwned<Owned = T> 
         type_name::<T>().split("::").last().unwrap()
     })?;
     Ok(Cow::Owned(res))
+}
+
+/// A string prepared once (e.g. by a validator, from its schema) and shared by every error that reports it:
+/// producing such an error clones a reference instead of the text.
+#[derive(Clone, Default)]
+pub struct SharedString(Arc<str>);
+
+impl SharedString {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for SharedString {
+    fn from(s: String) -> Self {
+        Self(s.into())
+    }
+}
+
+impl From<&str> for SharedString {
+    fn from(s: &str) -> Self {
+        Self(s.into())
+    }
+}
+
+impl std::ops::Deref for SharedString {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SharedString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl fmt::Display for SharedString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.as_str(), f)
+    }
+}
+
+impl<'py> IntoPyObject<'py> for &SharedString {
+    type Target = PyString;
+    type Output = Bound<'py, PyString>;
+    type Error = std::convert::Infallible;
+
+    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+        Ok(PyString::new(py, self.as_str()))
+    }
+}
+
+fn shared_field_from_context(
+    context: Option<&Bound<'_, PyDict>>,
+    field_name: &str,
+    enum_name: &str,
+    _type_name_fn: fn() -> &'static str,
+) -> PyResult<SharedString> {
+    let res: String = field_from_context(context, field_name, enum_name, || "String")?;
+    Ok(res.into())
 }
 
 macro_rules! basic_error_default {
@@ -319,7 +383,7 @@ error_types! {
     // ---------------------
     // literals
     LiteralError {
-        expected: {ctx_type: String, ctx_fn: field_from_context},
+        expected: {ctx_type: SharedString, ctx_fn: shared_field_from_context},
     },
     // ---------------------
     // missing sentinel

@@ -42,6 +42,13 @@ impl PrebuiltSerializer {
     }
 }
 
+impl PrebuiltSerializer {
+    /// The serializer of the prebuilt `SchemaSerializer` this defers to
+    pub(crate) fn inner_serializer(&self) -> &CombinedSerializer {
+        &self.schema_serializer.get().serializer
+    }
+}
+
 impl_py_gc_traverse!(PrebuiltSerializer { schema_serializer });
 
 impl TypeSerializer for PrebuiltSerializer {

@@ -7,7 +7,9 @@ use pyo3::{IntoPyObjectExt, prelude::*};
 use crate::definitions::DefinitionsBuilder;
 use crate::serializers::SerializationState;
 use crate::serializers::errors::unwrap_ser_error;
+use crate::serializers::ob_type::NativeType;
 use crate::serializers::shared::{DoSerialize, serialize_to_json};
+use crate::tools::ascii_str_data;
 
 use super::{
     BuildSerializer, CombinedSerializer, IsType, ObType, SerMode, TypeSerializer, infer_json_key, infer_serialize,
@@ -42,6 +44,10 @@ impl_py_gc_traverse!(StrSerializer {});
 impl TypeSerializer for StrSerializer {
     fn to_python<'py>(&self, value: &Bound<'py, PyAny>, state: &mut SerializationState<'py>) -> PyResult<Py<PyAny>> {
         let py = value.py();
+        // (what the `Exact` arm below comes to for a direct instance, seen by its type pointer alone)
+        if state.extra.ob_type_lookup.is_native(value, NativeType::Str) {
+            return Ok(value.clone().unbind());
+        }
         match state.extra.ob_type_lookup.is_type(value, ObType::Str) {
             IsType::Exact => Ok(value.clone().unbind()),
             IsType::Subclass => match state.extra.mode {
@@ -61,8 +67,11 @@ impl TypeSerializer for StrSerializer {
         state: &mut SerializationState<'py>,
     ) -> PyResult<Cow<'a, str>> {
         if let Ok(py_str) = key.cast::<PyString>() {
-            // FIXME py cow to avoid the copy
-            Ok(Cow::Owned(py_str.to_string_lossy().into_owned()))
+            // borrows the UTF-8 form of the key unless it can't be encoded (lone surrogates)
+            Ok(match ascii_str_data(py_str) {
+                Some(s) => Cow::Borrowed(s),
+                None => py_str.to_string_lossy(),
+            })
         } else {
             state.warn_fallback_py(self.get_name(), key)?;
             infer_json_key(key, state)

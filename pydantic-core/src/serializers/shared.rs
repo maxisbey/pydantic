@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use pyo3::exceptions::PyTypeError;
 use pyo3::pybacked::PyBackedStr;
-use pyo3::types::{PyDict, PyString};
+use pyo3::types::{PyDict, PyString, PyType};
 use pyo3::{IntoPyObjectExt, prelude::*};
 use pyo3::{PyTraverseError, PyVisit, intern};
 
@@ -24,7 +24,7 @@ use crate::serializers::errors::WrappedSerError;
 use crate::serializers::polymorphism_trampoline::PolymorphismTrampoline;
 use crate::serializers::ser::PythonSerializer;
 use crate::serializers::type_serializers::any::AnySerializer;
-use crate::tools::{SchemaDict, py_err};
+use crate::tools::{SchemaDict, ascii_str_data, py_err};
 
 use super::errors::se_err_py_err;
 use super::extra::SerializationState;
@@ -48,8 +48,12 @@ macro_rules! combined_serializer {
         find_only: {$($builder:path;)*}
         both: {$($b_key:ident: $b_serializer:path;)*}
     ) => {
+        // (`repr(u8)`: an explicit tag byte, read as such by every `match` dispatching on the serializer -- rather
+        // than a discriminant the compiler is free to encode in a niche of the largest variant whenever the sizes
+        // line up for it, which takes several instructions to decode on each of these very frequent dispatches)
         #[derive(Debug)]
         #[enum_dispatch]
+        #[repr(u8)]
         pub enum CombinedSerializer {
             $($e_key($e_serializer),)*
             $($b_key($b_serializer),)*
@@ -247,17 +251,36 @@ impl CombinedSerializer {
                 .and_then(|cfg| cfg.get_as(intern!(py, "polymorphic_serialization")).transpose())
                 .unwrap_or(Ok(false))?;
 
+            let class: Py<PyType> = schema.get_as_req(intern!(py, "cls"))?;
+            // A prebuilt serializer (that of the class itself, reused) normally is such a trampoline for the
+            // same class and setting already: another one around it would decide exactly what the inner one
+            // decides right after, so leave it at that one.
+            if let CombinedSerializer::Prebuilt(prebuilt) = serializer.as_ref()
+                && let CombinedSerializer::PolymorphismTrampoline(inner) = prebuilt.inner_serializer()
+                && inner.is_equivalent(&class, polymorphic_serialization)
+            {
+                return Ok(serializer);
+            }
             // Unconditionally wrap in PolymorphismTrampoline, because runtime flag might still enable it
             Ok(Arc::new(
-                PolymorphismTrampoline::new(
-                    schema.get_as_req(intern!(py, "cls"))?,
-                    serializer,
-                    polymorphic_serialization,
-                )
-                .into(),
+                PolymorphismTrampoline::new(class, serializer, polymorphic_serialization).into(),
             ))
         } else {
             Ok(serializer)
+        }
+    }
+
+    /// If, under strict checking (the first pass over union choices), this serializer accepts nothing but
+    /// direct instances of one class - failing up front for any other value, before having done anything -
+    /// that class.
+    pub(crate) fn strict_class_gate(&self) -> Option<&Py<PyType>> {
+        match self {
+            CombinedSerializer::Model(serializer) => Some(serializer.class()),
+            CombinedSerializer::Dataclass(serializer) => Some(serializer.class()),
+            // (does nothing of its own under strict checking)
+            CombinedSerializer::PolymorphismTrampoline(trampoline) => trampoline.serializer.strict_class_gate(),
+            CombinedSerializer::Prebuilt(prebuilt) => prebuilt.inner_serializer().strict_class_gate(),
+            _ => None,
         }
     }
 
@@ -304,6 +327,48 @@ impl CombinedSerializer {
         state: &mut SerializationState<'py>,
     ) -> PyResult<Cow<'a, str>> {
         TypeSerializer::json_key(self, key, state)
+    }
+
+    /// `self.json_key(key)` as a Python `str`, for building JSON-mode Python dicts.
+    pub fn json_key_py<'py>(
+        &self,
+        key: &Bound<'py, PyAny>,
+        state: &mut SerializationState<'py>,
+    ) -> PyResult<Bound<'py, PyString>> {
+        if let Some(py_str) = self.json_key_passthrough(key, state.extra.serialize_as_any) {
+            return Ok(py_str);
+        }
+        Ok(PyString::new(key.py(), &self.json_key(key, state)?))
+    }
+
+    /// `self.json_key_no_infer(key)` as a Python `str`, for building JSON-mode Python dicts.
+    pub fn json_key_py_no_infer<'py>(
+        &self,
+        key: &Bound<'py, PyAny>,
+        state: &mut SerializationState<'py>,
+    ) -> PyResult<Bound<'py, PyString>> {
+        if let Some(py_str) = self.json_key_passthrough(key, false) {
+            return Ok(py_str);
+        }
+        Ok(PyString::new(key.py(), &self.json_key_no_infer(key, state)?))
+    }
+
+    /// An exact `str` key which `json_key` would decode to a `Cow<str>` only for the caller to build an
+    /// equal new `str` from it again: hand the key itself back instead (by far the most common kind of
+    /// key of JSON-mode dicts). Only for the key serializers whose `json_key` is the identity on such
+    /// strings - `str` and `any` (type inference), which is also what everything uses under
+    /// `serialize_as_any` - and only if the string is valid UTF-8 (no lone surrogates), otherwise the
+    /// lossy / raising paths of those implementations apply.
+    #[inline]
+    fn json_key_passthrough<'py>(&self, key: &Bound<'py, PyAny>, infer: bool) -> Option<Bound<'py, PyString>> {
+        if (infer || matches!(self, CombinedSerializer::Str(_) | CombinedSerializer::Any(_)))
+            && let Ok(py_str) = key.cast_exact::<PyString>()
+            && py_str.to_str().is_ok()
+        {
+            Some(py_str.clone())
+        } else {
+            None
+        }
     }
 
     pub fn serde_serialize<'py, S: serde::ser::Serializer>(
@@ -504,85 +569,98 @@ impl Serialize for PydanticSerializer<'_, '_> {
     }
 }
 
-struct EscapeNonAsciiFormatter;
+/// `write_string_fragment` with the non-ASCII characters escaped (`ensure_ascii`).
+fn write_string_fragment_ascii<W: ?Sized + Write>(writer: &mut W, fragment: &str) -> io::Result<()> {
+    let mut input = fragment;
 
-impl Formatter for EscapeNonAsciiFormatter {
-    fn write_string_fragment<W: ?Sized + Write>(&mut self, writer: &mut W, fragment: &str) -> io::Result<()> {
-        let mut input = fragment;
-
-        while let Some((idx, non_ascii_char)) = input.chars().enumerate().find(|(_, c)| !c.is_ascii()) {
-            if idx > 0 {
-                // write all ascii characters before the non-ascii one
-                let ascii_run = &input[..idx];
-                writer.write_all(ascii_run.as_bytes()).unwrap();
-            }
-
-            let codepoint = non_ascii_char as u32;
-            if codepoint < 0xFFFF {
-                // write basic codepoint as single escape
-                write!(writer, "\\u{codepoint:04x}").unwrap();
-            } else {
-                // encode extended plane character as utf16 pair
-                for escape in non_ascii_char.encode_utf16(&mut [0; 2]) {
-                    write!(writer, "\\u{escape:04x}").unwrap();
-                }
-            }
-
-            input = &input[(idx + non_ascii_char.len_utf8())..];
+    while let Some((idx, non_ascii_char)) = input.chars().enumerate().find(|(_, c)| !c.is_ascii()) {
+        if idx > 0 {
+            // write all ascii characters before the non-ascii one
+            let ascii_run = &input[..idx];
+            writer.write_all(ascii_run.as_bytes()).unwrap();
         }
 
-        // write any ascii trailer
-        writer.write_all(input.as_bytes())?;
-        Ok(())
+        let codepoint = non_ascii_char as u32;
+        if codepoint < 0xFFFF {
+            // write basic codepoint as single escape
+            write!(writer, "\\u{codepoint:04x}").unwrap();
+        } else {
+            // encode extended plane character as utf16 pair
+            for escape in non_ascii_char.encode_utf16(&mut [0; 2]) {
+                write!(writer, "\\u{escape:04x}").unwrap();
+            }
+        }
+
+        input = &input[(idx + non_ascii_char.len_utf8())..];
     }
+
+    // write any ascii trailer
+    writer.write_all(input.as_bytes())?;
+    Ok(())
 }
 
-struct EscapeNonAsciiPrettyFormatter<'a> {
-    pretty: PrettyFormatter<'a>,
-    escape_non_ascii: EscapeNonAsciiFormatter,
+/// The formatter for the less common output variants - indented and / or `ensure_ascii` - in one type, so that
+/// the serialization code gets instantiated for two formatters (this and the compact one) rather than four.
+pub(crate) struct HumanFormatter<'a> {
+    /// Set for indented output (or else the compact layout of the default methods applies)
+    pretty: Option<PrettyFormatter<'a>>,
+    escape_non_ascii: bool,
 }
 
-impl<'a> EscapeNonAsciiPrettyFormatter<'a> {
-    pub fn with_indent(indent: &'a [u8]) -> Self {
+impl<'a> HumanFormatter<'a> {
+    pub(crate) fn new(indent: Option<&'a [u8]>, escape_non_ascii: bool) -> Self {
         Self {
-            pretty: PrettyFormatter::with_indent(indent),
-            escape_non_ascii: EscapeNonAsciiFormatter,
+            pretty: indent.map(PrettyFormatter::with_indent),
+            escape_non_ascii,
         }
     }
 }
 
-macro_rules! defer {
-    ($formatter:ident, $fun:ident) => {
+/// A `Formatter` method of `HumanFormatter` deferring to its `PrettyFormatter` if indenting, or else to the
+/// default (compact) implementation.
+macro_rules! pretty_or_compact {
+    ($fun:ident) => {
         fn $fun<W>(&mut self, writer: &mut W) -> io::Result<()>
         where
             W: ?Sized + io::Write,
         {
-            self.$formatter.$fun(writer)
+            match &mut self.pretty {
+                Some(pretty) => pretty.$fun(writer),
+                None => serde_json::ser::CompactFormatter.$fun(writer),
+            }
         }
     };
-    ($formatter:ident, $fun:ident, $val:ty) => {
+    ($fun:ident, $val:ty) => {
         fn $fun<W>(&mut self, writer: &mut W, val: $val) -> io::Result<()>
         where
             W: ?Sized + io::Write,
         {
-            self.$formatter.$fun(writer, val)
+            match &mut self.pretty {
+                Some(pretty) => pretty.$fun(writer, val),
+                None => serde_json::ser::CompactFormatter.$fun(writer, val),
+            }
         }
     };
 }
 
-#[allow(clippy::needless_lifetimes)]
-impl Formatter for EscapeNonAsciiPrettyFormatter<'_> {
-    defer!(escape_non_ascii, write_string_fragment, &str);
-    defer!(pretty, begin_array);
-    defer!(pretty, end_array);
-    defer!(pretty, begin_array_value, bool);
-    defer!(pretty, end_array_value);
-    defer!(pretty, begin_object);
-    defer!(pretty, end_object);
-    defer!(pretty, begin_object_key, bool);
-    defer!(pretty, end_object_key);
-    defer!(pretty, begin_object_value);
-    defer!(pretty, end_object_value);
+impl Formatter for HumanFormatter<'_> {
+    fn write_string_fragment<W: ?Sized + Write>(&mut self, writer: &mut W, fragment: &str) -> io::Result<()> {
+        if self.escape_non_ascii {
+            write_string_fragment_ascii(writer, fragment)
+        } else {
+            writer.write_all(fragment.as_bytes())
+        }
+    }
+    pretty_or_compact!(begin_array);
+    pretty_or_compact!(end_array);
+    pretty_or_compact!(begin_array_value, bool);
+    pretty_or_compact!(end_array_value);
+    pretty_or_compact!(begin_object);
+    pretty_or_compact!(end_object);
+    pretty_or_compact!(begin_object_key, bool);
+    pretty_or_compact!(end_object_key);
+    pretty_or_compact!(begin_object_value);
+    pretty_or_compact!(end_object_value);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -599,27 +677,15 @@ pub(crate) fn to_json_bytes<'py>(
     let writer: Vec<u8> = Vec::with_capacity(expected_json_size);
 
     let bytes = match (indent, ensure_ascii) {
-        (Some(indent), true) => {
-            let indent = vec![b' '; indent];
-            let formatter = EscapeNonAsciiPrettyFormatter::with_indent(&indent);
-            let mut ser = PythonSerializer::with_formatter(writer, formatter);
-            serializer.serialize(&mut ser).map_err(se_err_py_err)?;
-            ser.into_inner()
-        }
-        (Some(indent), false) => {
-            let indent = vec![b' '; indent];
-            let formatter = PrettyFormatter::with_indent(&indent);
-            let mut ser = PythonSerializer::with_formatter(writer, formatter);
-            serializer.serialize(&mut ser).map_err(se_err_py_err)?;
-            ser.into_inner()
-        }
-        (None, true) => {
-            let mut ser = PythonSerializer::with_formatter(writer, EscapeNonAsciiFormatter);
-            serializer.serialize(&mut ser).map_err(se_err_py_err)?;
-            ser.into_inner()
-        }
         (None, false) => {
             let mut ser = PythonSerializer::new(writer);
+            serializer.serialize(&mut ser).map_err(se_err_py_err)?;
+            ser.into_inner()
+        }
+        (indent, ensure_ascii) => {
+            let indent = indent.map(|indent| vec![b' '; indent]);
+            let formatter = HumanFormatter::new(indent.as_deref(), ensure_ascii);
+            let mut ser = PythonSerializer::with_formatter(writer, formatter);
             serializer.serialize(&mut ser).map_err(se_err_py_err)?;
             ser.into_inner()
         }
@@ -739,7 +805,7 @@ impl SerializeMap for Bound<'_, PyDict> {
         state: &mut SerializationState<'py>,
     ) -> Result<(), Self::Error> {
         if matches!(state.extra.mode, SerMode::Json) {
-            let key = key_serializer.json_key_no_infer(key, state)?;
+            let key = key_serializer.json_key_py_no_infer(key, state)?;
             let py_value = value_serializer.to_python_no_infer(value, state)?;
             self.set_item(key, py_value)?;
         } else {
@@ -758,7 +824,8 @@ impl SerializeMap for Bound<'_, PyDict> {
         state: &mut SerializationState<'py>,
     ) -> Result<(), Self::Error> {
         let py_value = value_serializer.to_python_no_infer(value, state)?;
-        self.set_item(key, py_value)?;
+        // (the key's str object as is: borrowed, not another counted reference to it)
+        self.set_item(key.as_py_str().bind(self.py()), py_value)?;
         Ok(())
     }
 
@@ -797,7 +864,10 @@ impl<S: Serializer> DoSerialize for SerializeToJson<S> {
     }
 
     fn serialize_str(self, value: &Bound<'_, PyString>) -> Result<S::Ok, WrappedSerError<S::Error>> {
-        let s = value.to_str()?;
+        let s = match ascii_str_data(value) {
+            Some(s) => s,
+            None => value.to_str()?,
+        };
         self.serializer.serialize_str(s).map_err(WrappedSerError)
     }
 

@@ -44,6 +44,34 @@ fn destructure_function_schema(schema: &Bound<'_, PyDict>) -> PyResult<FunctionI
     })
 }
 
+/// The attribute by which Pydantic flags a validator function of its own (think of the one instantiating URL types)
+/// as running no code but its own and the interpreter's generic machinery whatever the input -- like the core
+/// validators -- so that validations through it can be considered inert (see `Validator::is_inert()`).
+const INERT_FUNCTION_ATTRIBUTE: &str = "__pydantic_inert_validator__";
+
+/// Whether `function` is flagged by `INERT_FUNCTION_ATTRIBUTE` (set to `True`).
+fn flagged_inert(function: &Bound<'_, PyAny>) -> bool {
+    let name = intern!(function.py(), INERT_FUNCTION_ATTRIBUTE);
+    let mut value: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+    // SAFETY: valid object and attribute name; a new reference or null is returned in `value`
+    unsafe {
+        let found = pyo3::ffi::compat::PyObject_GetOptionalAttr(function.as_ptr(), name.as_ptr(), &raw mut value);
+        match found {
+            1 => {
+                let inert = value == pyo3::ffi::Py_True();
+                pyo3::ffi::Py_DECREF(value);
+                inert
+            }
+            0 => false,
+            _ => {
+                // (not an attribute access that can fail, normally: treat a failure as no flag)
+                pyo3::ffi::PyErr_Clear();
+                false
+            }
+        }
+    }
+}
+
 macro_rules! impl_build {
     ($impl_name:ident, $name:literal) => {
         impl BuildValidator for $impl_name {
@@ -108,9 +136,10 @@ impl FunctionBeforeValidator {
                 .map(Bound::unbind)
                 .or_else(|| self.field_name.clone());
             let info = ValidationInfo::new(py, state, &self.config, field_name);
-            self.func.call1(py, (input.to_object(py)?, info))
+            self.func
+                .call1(py, (input.to_object_cached(py, state.cache_str())?, info))
         } else {
-            self.func.call1(py, (input.to_object(py)?,))
+            self.func.call1(py, (input.to_object_cached(py, state.cache_str())?,))
         };
         let value = r.map_err(|e| convert_err(py, e, input))?;
         call(value.into_bound(py), state)
@@ -276,9 +305,10 @@ impl Validator for FunctionPlainValidator {
                 .map(Bound::unbind)
                 .or_else(|| self.field_name.clone());
             let info = ValidationInfo::new(py, state, &self.config, field_name);
-            self.func.call1(py, (input.to_object(py)?, info))
+            self.func
+                .call1(py, (input.to_object_cached(py, state.cache_str())?, info))
         } else {
-            self.func.call1(py, (input.to_object(py)?,))
+            self.func.call1(py, (input.to_object_cached(py, state.cache_str())?,))
         };
         r.map_err(|e| convert_err(py, e, input))
     }
@@ -288,7 +318,6 @@ impl Validator for FunctionPlainValidator {
     }
 }
 
-#[derive(Debug)]
 pub struct FunctionWrapValidator {
     validator: Arc<CombinedValidator>,
     func: Py<PyAny>,
@@ -298,6 +327,29 @@ pub struct FunctionWrapValidator {
     info_arg: bool,
     hide_input_in_errors: bool,
     validation_error_cause: bool,
+    /// see `INERT_FUNCTION_ATTRIBUTE`
+    inert_function: bool,
+}
+
+// (what `#[derive(Debug)]` produced before the derived `inert_function` flag, which is left out)
+#[allow(clippy::missing_fields_in_debug)]
+impl std::fmt::Debug for FunctionWrapValidator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        crate::tools::debug_struct(
+            f,
+            "FunctionWrapValidator",
+            &[
+                ("validator", &self.validator),
+                ("func", &self.func),
+                ("config", &self.config),
+                ("name", &self.name),
+                ("field_name", &self.field_name),
+                ("info_arg", &self.info_arg),
+                ("hide_input_in_errors", &self.hide_input_in_errors),
+                ("validation_error_cause", &self.validation_error_cause),
+            ],
+        )
+    }
 }
 
 impl BuildValidator for FunctionWrapValidator {
@@ -325,6 +377,7 @@ impl BuildValidator for FunctionWrapValidator {
             info_arg: function_info.info_arg,
             hide_input_in_errors,
             validation_error_cause,
+            inert_function: flagged_inert(function_info.function.bind(py)),
         })
         .into())
     }
@@ -345,9 +398,11 @@ impl FunctionWrapValidator {
                 .map(Bound::unbind)
                 .or_else(|| self.field_name.clone());
             let info = ValidationInfo::new(py, state, &self.config, field_name);
-            self.func.call1(py, (input.to_object(py)?, handler, info))
+            self.func
+                .call1(py, (input.to_object_cached(py, state.cache_str())?, handler, info))
         } else {
-            self.func.call1(py, (input.to_object(py)?, handler))
+            self.func
+                .call1(py, (input.to_object_cached(py, state.cache_str())?, handler))
         };
         r.map_err(|e| convert_err(py, e, input))
     }
@@ -405,6 +460,10 @@ impl Validator for FunctionWrapValidator {
         };
         #[allow(clippy::used_underscore_items)]
         self._validate(Bound::new(py, handler)?.as_any(), py, obj, state)
+    }
+
+    fn is_inert(&self, visit: &mut super::InertVisit) -> bool {
+        self.inert_function && self.validator.is_inert(visit)
     }
 
     fn get_name(&self) -> &str {

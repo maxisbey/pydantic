@@ -110,6 +110,11 @@ impl Validator for TimeDeltaValidator {
         Ok(py_timedelta.into())
     }
 
+    // (nothing from the schema gets called)
+    fn is_inert(&self, _visit: &mut super::InertVisit) -> bool {
+        true
+    }
+
     fn get_name(&self) -> &str {
         Self::EXPECTED_TYPE
     }

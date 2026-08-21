@@ -24,7 +24,10 @@ impl ComputedFields {
         definitions: &mut DefinitionsBuilder<Arc<CombinedSerializer>>,
     ) -> PyResult<Option<Self>> {
         let py = schema.py();
-        if let Some(computed_fields) = schema.get_as::<Bound<'_, PyList>>(intern!(py, "computed_fields"))? {
+        if let Some(computed_fields) = schema.get_as::<Bound<'_, PyList>>(intern!(py, "computed_fields"))?
+            // (an empty list is as good as none)
+            && !computed_fields.is_empty()
+        {
             let computed_fields = computed_fields
                 .iter()
                 .map(|field| ComputedField::new(&field, config, definitions))

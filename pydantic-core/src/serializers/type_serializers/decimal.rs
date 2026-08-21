@@ -31,6 +31,8 @@ impl BuildSerializer for DecimalSerializer {
 impl_py_gc_traverse!(DecimalSerializer {});
 
 impl TypeSerializer for DecimalSerializer {
+    // (kept out of the `CombinedSerializer` dispatch, which stays a thin switch that way)
+    #[inline(never)]
     fn to_python<'py>(&self, value: &Bound<'py, PyAny>, state: &mut SerializationState<'py>) -> PyResult<Py<PyAny>> {
         let _py = value.py();
         match state.extra.ob_type_lookup.is_type(value, ObType::Decimal) {
@@ -41,7 +43,6 @@ impl TypeSerializer for DecimalSerializer {
             }
         }
     }
-
     fn json_key<'a, 'py>(
         &self,
         key: &'a Bound<'py, PyAny>,
@@ -55,7 +56,6 @@ impl TypeSerializer for DecimalSerializer {
             }
         }
     }
-
     fn serde_serialize<'py, S: serde::ser::Serializer>(
         &self,
         value: &Bound<'py, PyAny>,

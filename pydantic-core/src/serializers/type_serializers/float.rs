@@ -9,6 +9,7 @@ use serde::Serializer;
 use crate::definitions::DefinitionsBuilder;
 use crate::serializers::SerializationState;
 use crate::serializers::config::InfNanMode;
+use crate::serializers::ob_type::NativeType;
 use crate::tools::SchemaDict;
 
 use super::simple::to_str_json_key;
@@ -91,6 +92,10 @@ impl_py_gc_traverse!(FloatSerializer {});
 impl TypeSerializer for FloatSerializer {
     fn to_python<'py>(&self, value: &Bound<'py, PyAny>, state: &mut SerializationState<'py>) -> PyResult<Py<PyAny>> {
         let py = value.py();
+        // (what the `Exact` arm below comes to for a direct instance, seen by its type pointer alone)
+        if state.extra.ob_type_lookup.is_native(value, NativeType::Float) {
+            return Ok(value.clone().unbind());
+        }
         match state.extra.ob_type_lookup.is_type(value, ObType::Float) {
             IsType::Exact => Ok(value.clone().unbind()),
             IsType::Subclass => match state.check {

@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::fmt;
 
-use jiter::JsonValue;
+use jiter::{JsonValue, StringCacheMode};
 use pyo3::exceptions::PyValueError;
 use pyo3::types::{PyDict, PyList, PyString};
 use pyo3::{IntoPyObjectExt, intern, prelude::*};
@@ -62,6 +62,13 @@ pub(crate) trait Input<'py>: fmt::Debug {
     #[inline]
     fn to_object<'a>(&'a self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.py_converter().into_bound_py_any(py)
+    }
+
+    /// `to_object()`, with any `str` objects that have to be created for it taken from the string cache as
+    /// `cache_str` says (only parsed JSON input creates any: Python input is handed over as it is)
+    #[inline]
+    fn to_object_cached(&self, py: Python<'py>, _cache_str: StringCacheMode) -> PyResult<Bound<'py, PyAny>> {
+        self.to_object(py)
     }
 
     fn as_error_value(&self) -> InputValue;
@@ -250,6 +257,10 @@ pub(crate) trait ValidatedDict<'py> {
     // FIXME this is a bit of a leaky abstraction
     fn is_py_get_attr(&self) -> bool {
         false
+    }
+    /// The underlying Python `dict` (an exact one, never a subclass), if that's what this is
+    fn as_py_dict(&self) -> Option<&Bound<'py, PyDict>> {
+        None
     }
     fn iterate<'a, R>(
         &'a self,

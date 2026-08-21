@@ -1276,3 +1276,28 @@ def test_by_alias_and_name_config_interaction(
         assert s.validate_python({'my_alias': 1}, by_alias=runtime_by_alias, by_name=runtime_by_name) == {'my_field': 1}
     if name_allowed:
         assert s.validate_python({'my_field': 1}, by_alias=runtime_by_alias, by_name=runtime_by_name) == {'my_field': 1}
+
+
+def test_input_modified_during_fields_validation_extra_keys():
+    """The extra keys are those of the input as it is once the fields are validated (code run meanwhile may have
+    modified it), whatever the number of keys consumed before."""
+
+    def swap(v):
+        del data['a']
+        data['zzz'] = 99
+        return v
+
+    fields = {
+        'a': core_schema.typed_dict_field(core_schema.no_info_before_validator_function(swap, core_schema.int_schema())),
+        'b': core_schema.typed_dict_field(core_schema.int_schema(), required=False),
+    }
+    v = SchemaValidator(core_schema.typed_dict_schema(fields, extra_behavior='forbid'))
+    data = {'a': 1}
+    with pytest.raises(ValidationError) as exc_info:
+        v.validate_python(data)
+    assert exc_info.value.errors(include_url=False) == [
+        {'type': 'extra_forbidden', 'loc': ('zzz',), 'msg': 'Extra inputs are not permitted', 'input': 99}
+    ]
+    v = SchemaValidator(core_schema.typed_dict_schema(fields, extra_behavior='allow'))
+    data = {'a': 1}
+    assert v.validate_python(data) == {'a': 1, 'zzz': 99}

@@ -112,6 +112,8 @@ impl FormatSerializer {
 impl_py_gc_traverse!(FormatSerializer { format_func });
 
 impl TypeSerializer for FormatSerializer {
+    // (kept out of the `CombinedSerializer` dispatch, which stays a thin switch that way)
+    #[inline(never)]
     fn to_python(&self, value: &Bound<'_, PyAny>, state: &mut SerializationState<'_>) -> PyResult<Py<PyAny>> {
         if self.when_used.should_use(value, &state.extra) {
             self.call(value).map_err(PydanticSerializationError::new_err)
@@ -119,7 +121,6 @@ impl TypeSerializer for FormatSerializer {
             Ok(value.clone().unbind())
         }
     }
-
     fn json_key<'a>(&self, key: &'a Bound<'_, PyAny>, _state: &mut SerializationState<'_>) -> PyResult<Cow<'a, str>> {
         if self.when_used.should_use_json(key) {
             let py_str = self
@@ -132,7 +133,6 @@ impl TypeSerializer for FormatSerializer {
             none_json_key()
         }
     }
-
     fn serde_serialize<S: serde::ser::Serializer>(
         &self,
         value: &Bound<'_, PyAny>,
@@ -182,6 +182,8 @@ impl BuildSerializer for ToStringSerializer {
 impl_py_gc_traverse!(ToStringSerializer {});
 
 impl TypeSerializer for ToStringSerializer {
+    // (kept out of the `CombinedSerializer` dispatch, which stays a thin switch that way)
+    #[inline(never)]
     fn to_python(&self, value: &Bound<'_, PyAny>, state: &mut SerializationState<'_>) -> PyResult<Py<PyAny>> {
         if self.when_used.should_use(value, &state.extra) {
             serialize_via_str(value, serialize_to_python(value.py()))
@@ -189,7 +191,6 @@ impl TypeSerializer for ToStringSerializer {
             Ok(value.clone().unbind())
         }
     }
-
     fn json_key<'a, 'py>(
         &self,
         key: &'a Bound<'py, PyAny>,
@@ -201,7 +202,6 @@ impl TypeSerializer for ToStringSerializer {
             none_json_key()
         }
     }
-
     fn serde_serialize<S: serde::ser::Serializer>(
         &self,
         value: &Bound<'_, PyAny>,

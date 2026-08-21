@@ -6,7 +6,6 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
-use ahash::AHashSet;
 use pyo3::IntoPyObjectExt;
 
 use crate::build_tools::py_schema_err;
@@ -17,6 +16,7 @@ use crate::lookup_key::LookupPathCollection;
 use crate::lookup_key::LookupType;
 use crate::tools::SchemaDict;
 
+use super::shared::used_keys::UsedKeys;
 use super::validation_state::ValidationState;
 use super::{BuildValidator, CombinedValidator, DefinitionsBuilder, Validator, build_validator};
 
@@ -200,7 +200,7 @@ impl Validator for ArgumentsValidator {
         let mut output_args: Vec<Py<PyAny>> = Vec::with_capacity(self.positional_params_count);
         let output_kwargs = PyDict::new(py);
         let mut errors: Vec<ValLineError> = Vec::new();
-        let mut used_kwargs: AHashSet<&str> = AHashSet::with_capacity(self.parameters.len());
+        let mut used_kwargs = UsedKeys::with_capacity(self.parameters.len());
 
         let validate_by_alias = state.validate_by_alias_or(self.validate_by_alias);
         let validate_by_name = state.validate_by_name_or(self.validate_by_name);
@@ -223,7 +223,7 @@ impl Validator for ArgumentsValidator {
                 && let Some((lookup_path, value)) =
                     lookup_path_collection.try_lookup(lookup_type, |path| kwargs.get_item(path))?
             {
-                used_kwargs.insert(lookup_path.first_key());
+                used_kwargs.insert(lookup_path.first_item());
                 kw_value = Some((lookup_path, value));
             }
 
@@ -363,7 +363,7 @@ impl Validator for ArgumentsValidator {
                             // Save to the remaining kwargs, we will validate as a single dict:
                             remaining_kwargs.set_item(
                                 either_str.as_py_string(py, state.cache_str()),
-                                value.borrow_input().to_object(py)?,
+                                value.borrow_input().to_object_cached(py, state.cache_str())?,
                             )?;
                         }
                     }

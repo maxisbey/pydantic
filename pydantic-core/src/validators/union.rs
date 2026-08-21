@@ -165,7 +165,7 @@ impl UnionValidator {
                 Err(ValError::LineErrors(lines)) => {
                     // if we don't yet know this validation will succeed, record the error
                     if best_match.is_none() {
-                        errors.push(choice, label.as_deref(), lines);
+                        errors.push(choice, label.as_deref(), lines, self.choices.len());
                     }
                 }
                 otherwise => return otherwise,
@@ -201,7 +201,9 @@ impl UnionValidator {
 
         for (validator, label) in &self.choices {
             match validator.validate(py, input, state) {
-                Err(ValError::LineErrors(lines)) => errors.push(validator, label.as_deref(), lines),
+                Err(ValError::LineErrors(lines)) => {
+                    errors.push(validator, label.as_deref(), lines, self.choices.len());
+                }
                 otherwise => return otherwise,
             }
         }
@@ -230,6 +232,10 @@ impl Validator for UnionValidator {
         }
     }
 
+    fn is_inert(&self, visit: &mut super::InertVisit) -> bool {
+        super::all_inert(self.choices.iter().map(|(validator, _)| validator), visit)
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }
@@ -254,14 +260,28 @@ impl<'a> MaybeErrors<'a> {
         }
     }
 
-    fn push(&mut self, choice: &'a CombinedValidator, label: Option<&'a str>, line_errors: Vec<ValLineError>) {
+    /// Record the errors of one of the `n_choices` choices.
+    fn push(
+        &mut self,
+        choice: &'a CombinedValidator,
+        label: Option<&'a str>,
+        line_errors: Vec<ValLineError>,
+        n_choices: usize,
+    ) {
         match self {
             Self::Custom(_) => {}
-            Self::Errors(errors) => errors.push(ChoiceLineErrors {
-                choice,
-                label,
-                line_errors,
-            }),
+            Self::Errors(errors) => {
+                if errors.len() == errors.inline_size() {
+                    // about to move to the heap: make room for the remaining choices' errors at once rather than
+                    // by repeated doubling
+                    errors.reserve_exact(n_choices.saturating_sub(errors.len()).max(1));
+                }
+                errors.push(ChoiceLineErrors {
+                    choice,
+                    label,
+                    line_errors,
+                });
+            }
         }
     }
 
@@ -381,6 +401,11 @@ impl Validator for TaggedUnionValidator {
                 }
             }
         }
+    }
+
+    fn is_inert(&self, visit: &mut super::InertVisit) -> bool {
+        // (a discriminator function gets called)
+        matches!(*self.discriminator, Discriminator::LookupPaths(_)) && super::all_inert(&self.lookup.values, visit)
     }
 
     fn get_name(&self) -> &str {

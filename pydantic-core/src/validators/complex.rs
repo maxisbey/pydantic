@@ -58,6 +58,11 @@ impl Validator for ComplexValidator {
         Ok(res.into_pyobject(py)?.into())
     }
 
+    // (nothing from the schema gets called)
+    fn is_inert(&self, _visit: &mut super::InertVisit) -> bool {
+        true
+    }
+
     fn get_name(&self) -> &'static str {
         "complex"
     }

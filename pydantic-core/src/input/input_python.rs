@@ -15,6 +15,7 @@ use speedate::MicrosecondsPrecisionOverflowBehavior;
 
 use crate::ArgsKwargs;
 use crate::errors::{ErrorType, ErrorTypeDefaults, InputValue, LocItem, ValError, ValResult};
+use crate::isinstance::isinstance;
 use crate::lookup_key::LookupPath;
 use crate::tools::safe_repr;
 use crate::validators::Exactness;
@@ -53,11 +54,56 @@ pub(crate) fn downcast_python_input<'py, T: PyTypeCheck>(input: &(impl Input<'py
     input.as_python().and_then(|any| any.cast::<T>().ok())
 }
 
+/// Whether every key of `dict` is an exact `str` (a `PyDict_Next` scan of the key types, no user code involved).
+/// `validate_model_fields()` with `from_attributes`: first try a dict, then a mapping, then attributes.
+#[inline(never)]
+fn validate_model_fields_from_attributes<'a, 'py>(
+    obj: &'a Bound<'py, PyAny>,
+    strict: bool,
+) -> ValResult<GenericPyMapping<'a, 'py>> {
+    if let Ok(dict) = obj.cast::<PyDict>() {
+        return Ok(GenericPyMapping::Dict(dict));
+    } else if !strict && let Ok(mapping) = obj.cast::<PyMapping>() {
+        return Ok(GenericPyMapping::Mapping(mapping));
+    }
+
+    if from_attributes_applicable(obj) {
+        Ok(GenericPyMapping::GetAttr(obj.to_owned(), None))
+    } else if let Ok((inner, kwargs)) = obj.extract() {
+        if from_attributes_applicable(&inner) {
+            Ok(GenericPyMapping::GetAttr(inner, Some(kwargs)))
+        } else {
+            Err(ValError::new(ErrorTypeDefaults::ModelAttributesType, obj))
+        }
+    } else {
+        // note the error here gives a hint about from_attributes
+        Err(ValError::new(ErrorTypeDefaults::ModelAttributesType, obj))
+    }
+}
+
+pub(crate) fn dict_keys_all_exact_str(dict: &Bound<'_, PyDict>) -> bool {
+    // SAFETY: `PyDict_Next` over a dict that isn't mutated meanwhile (no user code runs; locked under
+    // free-threading), only looking at the type of the borrowed keys
+    pyo3::sync::critical_section::with_critical_section(dict.as_any(), || unsafe {
+        let mut pos: pyo3::ffi::Py_ssize_t = 0;
+        let mut key: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+        let mut value: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+        while pyo3::ffi::PyDict_Next(dict.as_ptr(), &raw mut pos, &raw mut key, &raw mut value) != 0 {
+            if pyo3::ffi::PyUnicode_CheckExact(key) == 0 {
+                return false;
+            }
+        }
+        true
+    })
+}
+
 pub(crate) fn input_as_python_instance<'a, 'py>(
     input: &'a (impl Input<'py> + ?Sized),
     class: &Bound<'py, PyType>,
 ) -> Option<&'a Bound<'py, PyAny>> {
-    input.as_python().filter(|any| any.is_instance(class).unwrap_or(false))
+    input
+        .as_python()
+        .filter(|any| isinstance(any, class.as_any()).unwrap_or(false))
 }
 
 impl From<&Bound<'_, PyAny>> for LocItem {
@@ -430,31 +476,16 @@ impl<'py> Input<'py> for Bound<'py, PyAny> {
         }
     }
 
+    // (small enough to be folded into the model fields validation, sparing it a by-memory hand-over of the mapping;
+    // the `from_attributes` machinery stays out of line)
+    #[inline]
     fn validate_model_fields<'a>(
         &'a self,
         strict: bool,
         from_attributes: bool,
     ) -> ValResult<GenericPyMapping<'a, 'py>> {
         if from_attributes {
-            // if from_attributes, first try a dict, then mapping then from_attributes
-            if let Ok(dict) = self.cast::<PyDict>() {
-                return Ok(GenericPyMapping::Dict(dict));
-            } else if !strict && let Ok(mapping) = self.cast::<PyMapping>() {
-                return Ok(GenericPyMapping::Mapping(mapping));
-            }
-
-            if from_attributes_applicable(self) {
-                Ok(GenericPyMapping::GetAttr(self.to_owned(), None))
-            } else if let Ok((obj, kwargs)) = self.extract() {
-                if from_attributes_applicable(&obj) {
-                    Ok(GenericPyMapping::GetAttr(obj, Some(kwargs)))
-                } else {
-                    Err(ValError::new(ErrorTypeDefaults::ModelAttributesType, self))
-                }
-            } else {
-                // note the error here gives a hint about from_attributes
-                Err(ValError::new(ErrorTypeDefaults::ModelAttributesType, self))
-            }
+            validate_model_fields_from_attributes(self, strict)
         } else {
             // otherwise we just call back to validate_dict if from_mapping is allowed, note that errors in this
             // case (correctly) won't hint about from_attributes
@@ -880,6 +911,14 @@ impl<'py> ValidatedDict<'py> for GenericPyMapping<'_, 'py> {
 
     fn is_py_get_attr(&self) -> bool {
         matches!(self, Self::GetAttr(..))
+    }
+
+    fn as_py_dict(&self) -> Option<&Bound<'py, PyDict>> {
+        match self {
+            // (only ever an exact dict, see `lax_dict()` / `strict_dict()`)
+            Self::Dict(dict) => Some(dict),
+            _ => None,
+        }
     }
 
     fn iterate<'a, R>(

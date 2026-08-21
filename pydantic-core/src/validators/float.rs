@@ -79,6 +79,11 @@ impl Validator for FloatValidator {
         Ok(either_float.into_py_any(py)?)
     }
 
+    // (nothing from the schema gets called)
+    fn is_inert(&self, _visit: &mut super::InertVisit) -> bool {
+        true
+    }
+
     fn get_name(&self) -> &str {
         Self::EXPECTED_TYPE
     }
@@ -168,6 +173,11 @@ impl Validator for ConstrainedFloatValidator {
             ));
         }
         Ok(either_float.into_py_any(py)?)
+    }
+
+    // (nothing from the schema gets called)
+    fn is_inert(&self, _visit: &mut super::InertVisit) -> bool {
+        true
     }
 
     fn get_name(&self) -> &'static str {

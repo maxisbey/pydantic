@@ -85,6 +85,10 @@ impl Validator for ChainValidator {
         steps_iter.try_fold(value, |v, step| step.validate(py, v.bind(py), state))
     }
 
+    fn is_inert(&self, visit: &mut super::InertVisit) -> bool {
+        super::all_inert(&self.steps, visit)
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }

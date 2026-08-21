@@ -11,7 +11,7 @@ use crate::build_tools::{ExtraBehavior, py_schema_error_type, schema_or_config};
 use crate::definitions::DefinitionsBuilder;
 use crate::serializers::SerializationState;
 use crate::serializers::shared::TypeSerializer;
-use crate::tools::{SchemaDict, build_map_with_capacity};
+use crate::tools::SchemaDict;
 
 use super::{BuildSerializer, CombinedSerializer, ComputedFields, FieldsMode, GeneralFieldsSerializer, SerField};
 
@@ -43,7 +43,7 @@ impl BuildSerializer for TypedDictSerializer {
         let serialize_by_alias = config.get_as(intern!(py, "serialize_by_alias"))?;
 
         let fields_dict: Bound<'_, PyDict> = schema.get_as_req(intern!(py, "fields"))?;
-        let mut fields = build_map_with_capacity(fields_dict.len());
+        let mut fields = Vec::with_capacity(fields_dict.len());
 
         let extra_serializer = match (schema.get_item(intern!(py, "extras_schema"))?, &fields_mode) {
             (Some(v), FieldsMode::TypedDictAllow) => {
@@ -60,10 +60,7 @@ impl BuildSerializer for TypedDictSerializer {
             let required = field_info.get_as(intern!(py, "required"))?.unwrap_or(total);
 
             if field_info.get_as(intern!(py, "serialization_exclude"))? == Some(true) {
-                fields.insert(
-                    key.clone_ref(py),
-                    SerField::new(key, None, None, required, serialize_by_alias, None),
-                );
+                fields.push(SerField::new(key, None, None, required, serialize_by_alias, None));
             } else {
                 let alias = field_info.get_as(intern!(py, "serialization_alias"))?;
                 let serialization_exclude_if: Option<Py<PyAny>> =
@@ -71,17 +68,14 @@ impl BuildSerializer for TypedDictSerializer {
                 let schema = field_info.get_as_req(intern!(py, "schema"))?;
                 let serializer = CombinedSerializer::build(&schema, config, definitions)
                     .map_err(|e| py_schema_error_type!("Field `{key}`:\n  {e}"))?;
-                fields.insert(
-                    key.clone_ref(py),
-                    SerField::new(
-                        key,
-                        alias,
-                        Some(serializer),
-                        required,
-                        serialize_by_alias,
-                        serialization_exclude_if,
-                    ),
-                );
+                fields.push(SerField::new(
+                    key,
+                    alias,
+                    Some(serializer),
+                    required,
+                    serialize_by_alias,
+                    serialization_exclude_if,
+                ));
             }
         }
 
@@ -99,11 +93,12 @@ impl BuildSerializer for TypedDictSerializer {
 }
 
 impl TypeSerializer for TypedDictSerializer {
+    // (kept out of the `CombinedSerializer` dispatch, which stays a thin switch that way)
+    #[inline(never)]
     fn to_python<'py>(&self, value: &Bound<'py, PyAny>, state: &mut SerializationState<'py>) -> PyResult<Py<PyAny>> {
         self.serializer
             .to_python(value, &mut state.scoped_set(|s| &mut s.model, Some(value.clone())))
     }
-
     fn json_key<'a, 'py>(
         &self,
         key: &'a Bound<'py, PyAny>,
@@ -111,7 +106,6 @@ impl TypeSerializer for TypedDictSerializer {
     ) -> PyResult<Cow<'a, str>> {
         self.invalid_as_json_key(key, state, "typed-dict")
     }
-
     fn serde_serialize<'py, S: serde::ser::Serializer>(
         &self,
         value: &Bound<'py, PyAny>,

@@ -101,6 +101,10 @@ impl Validator for CustomErrorValidator {
             .map_err(|_| self.custom_error.as_val_error(input))
     }
 
+    fn is_inert(&self, visit: &mut super::InertVisit) -> bool {
+        self.validator.is_inert(visit)
+    }
+
     fn get_name(&self) -> &str {
         &self.name
     }

@@ -39,7 +39,12 @@ impl Validator for AnyValidator {
     ) -> ValResult<Py<PyAny>> {
         // in a union, Any should be preferred to doing lax coercions
         state.floor_exactness(Exactness::Strict);
-        Ok(input.to_object(py)?.unbind())
+        Ok(input.to_object_cached(py, state.cache_str())?.unbind())
+    }
+
+    // (nothing from the schema gets called)
+    fn is_inert(&self, _visit: &mut super::InertVisit) -> bool {
+        true
     }
 
     fn get_name(&self) -> &str {
