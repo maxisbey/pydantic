@@ -27,12 +27,16 @@ mod input;
 mod isinstance;
 mod lookup_key;
 #[cfg(all(Py_3_12, not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
+mod method_bodies;
+#[cfg(all(Py_3_12, not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
 pub(crate) mod model_class_call;
 #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
 mod model_class_lookup;
 mod model_instance;
 #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
 mod model_namespace_dict;
+#[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+mod model_setattr;
 mod recursion_guard;
 mod schema_copy;
 mod schema_gather;
@@ -161,10 +165,18 @@ pub mod _pydantic_core {
                 objects.install_model_metaclass_getattro,
             )?;
             m.add("_copy_slots_object", slots_object::make_copy_slots_object(m)?)?;
+            let (register_model_setattr, install_model_setattro) = model_setattr::make_model_setattr_functions(m)?;
+            m.add("_register_model_setattr", register_model_setattr)?;
+            m.add("_install_model_setattro", install_model_setattro)?;
+            if let Some(object_setattrs) = model_setattr::make_object_setattrs_function(m)? {
+                m.add("_object_setattrs", object_setattrs)?;
+            }
         }
         #[cfg(all(Py_3_12, not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
         {
             model_class_call::init_statics(m.py())?;
+            m.add_function(wrap_pyfunction!(model_class_call::_register_base_model_init, m)?)?;
+            m.add_function(wrap_pyfunction!(method_bodies::_use_native_method_bodies, m)?)?;
         }
         #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
         m.add_class::<model_namespace_dict::ModelNamespaceDict>()?;
@@ -173,6 +185,8 @@ pub mod _pydantic_core {
             validators::install_fast_methods(m.py())?;
             serializers::install_fast_methods(m.py())?;
         }
+        #[cfg(all(Py_3_12, not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
+        model_class_lookup::record_genuine_schema_methods(m.py())?;
         Ok(())
     }
 }

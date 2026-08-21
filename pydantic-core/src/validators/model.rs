@@ -114,6 +114,11 @@ impl BuildValidator for ModelValidator {
         let name = class.getattr(intern!(py, "__name__"))?.extract()?;
         #[cfg(all(Py_3_12, not(any(PyPy, GraalPy, Py_LIMITED_API, Py_GIL_DISABLED))))]
         crate::model_class_call::install(&class);
+        // SAFETY: a valid type object, and the GIL is held
+        #[cfg(not(any(PyPy, GraalPy, Py_LIMITED_API)))]
+        if unsafe { crate::model_setattr::install(class.as_type_ptr()) } == -1 {
+            return Err(PyErr::fetch(py));
+        }
 
         Ok(CombinedValidator::Model(Self {
             revalidate: Revalidate::from_str(

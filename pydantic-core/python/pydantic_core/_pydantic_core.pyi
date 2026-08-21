@@ -1202,6 +1202,42 @@ def _install_model_metaclass_getattro(metaclass: type[type], /) -> None:
     (metaclasses deriving from it are unaffected). Only available on CPython.
     """
 
+def _register_model_setattr(base_model: type[Any], model_field_handler: Callable[[Any, str, Any], None], /) -> None:
+    """
+    Private helper used by `pydantic.main`: record `BaseModel` (its Python `__setattr__()`/`__delattr__()` and the
+    attribute assignment slot CPython computed for them) and the assignment handler for model fields, for
+    `_install_model_setattro()`. Only available on CPython.
+    """
+
+def _install_model_setattro(cls: type[Any], /) -> bool:
+    """
+    Private helper: if `cls` derives from the registered `BaseModel` and resolves `__setattr__`/`__delattr__` to
+    its Python methods (with the attribute assignment slot CPython computes for them), set the equivalent C
+    implementation as its slot -- what building the validator of a model class does for it -- and return whether
+    the class has that slot afterwards. A no-op returning `False` before Python 3.13 and on free-threaded builds.
+    Only available on CPython.
+    """
+
+def _object_setattrs(obj: Any, names: tuple[str, ...], /, *values: Any) -> None:
+    """
+    Private helper used by `pydantic.main`: `object.__setattr__(obj, name, value)` for each name of `names` with the
+    corresponding value, in order, in one call. Only available on CPython 3.13+ (where `object.__setattr__()` on an
+    instance is exactly the generic attribute assignment), non free-threaded builds.
+    """
+
+def _use_native_method_bodies(**functions: Callable[..., Any]) -> None:
+    """
+    Private helper used by `pydantic.main` and `pydantic.type_adapter`: give the functions passed as
+    `model_validate`, `model_validate_json`, `model_dump`, `model_dump_json` (`BaseModel`'s, the plain functions),
+    `type_adapter_validate_python`, `type_adapter_validate_json`, `type_adapter_dump_python`,
+    `type_adapter_dump_json` (`TypeAdapter`'s) and `base_model_init` (`BaseModel.__init__`, for its calls as a
+    function) a native implementation of what their one-statement Python body does, used -- without a Python
+    frame -- whenever that is known to be all the body would do (genuine `SchemaValidator` / `SchemaSerializer`
+    found the standard way, plain argument values, unmodified function), the Python code running as usual
+    otherwise. Raises `RuntimeError` for a function whose signature isn't the
+    expected one. Only available on CPython 3.12+, non free-threaded builds.
+    """
+
 class _ModelNamespaceDict(dict[str, Any]):
     """
     Private helper used by `pydantic._internal._model_construction`: the class namespace returned by

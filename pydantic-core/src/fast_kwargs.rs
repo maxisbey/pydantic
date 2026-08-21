@@ -51,12 +51,8 @@ const TABLE_SIZE: usize = 1 << TABLE_BITS;
 const EMPTY: u8 = u8::MAX;
 
 struct Installed {
-    /// The parameter names as interned Python strings (`N` of them).
-    interned: Box<[Py<PyString>]>,
-    /// Perfect hash of the addresses of the interned keyword-only parameter names: parameter index by
-    /// `slot()`, `EMPTY` elsewhere. `None` if no collision free multiplier was found (never in
-    /// practice), in which case the names are searched linearly.
-    table: Option<([u8; TABLE_SIZE], u64)>,
+    /// The keyword arguments binder over the parameter names.
+    binder: KeywordBinder,
     /// pyo3's generated function for the method: the general path.
     original: ffi::PyCFunctionFastWithKeywords,
     /// The method definition of the fast entry point (name, doc and flags are pyo3's).
@@ -95,14 +91,8 @@ impl Installed {
                 if original_def.ml_flags != FASTCALL_FLAGS {
                     return Err(not_installable(name, "not a METH_FASTCALL | METH_KEYWORDS method"));
                 }
-                let interned: Box<[Py<PyString>]> = params
-                    .iter()
-                    .map(|param| PyString::intern(py, param).unbind())
-                    .collect();
-                let table = perfect_hash(interned[positional..].iter().map(Py::as_ptr), positional);
                 let installed = Installed {
-                    interned,
-                    table,
+                    binder: KeywordBinder::new(py, params, positional),
                     // SAFETY: this is the active union member for these flags
                     original: unsafe { original_def.ml_meth.PyCFunctionFastWithKeywords },
                     def: ffi::PyMethodDef {
@@ -127,6 +117,82 @@ impl Installed {
             )?
         };
         cls.setattr(name, descriptor)
+    }
+}
+
+/// Binding of the keyword arguments of a vectorcall-style call to the parameters of a signature whose first
+/// `positional` are positional and the rest keyword-only, by *identity* of the passed names with the interned
+/// parameter names (see the module documentation).
+pub(crate) struct KeywordBinder {
+    /// The parameter names as interned Python strings.
+    interned: Box<[Py<PyString>]>,
+    /// How many of them are positional.
+    positional: usize,
+    /// Perfect hash of the addresses of the interned keyword-only parameter names: parameter index by
+    /// `slot()`, `EMPTY` elsewhere. `None` if no collision free multiplier was found (never in
+    /// practice), in which case the names are searched linearly.
+    table: Option<([u8; TABLE_SIZE], u64)>,
+}
+
+impl KeywordBinder {
+    pub fn new(py: Python<'_>, params: &[&'static str], positional: usize) -> Self {
+        assert!(0 < positional && positional <= params.len() && params.len() < EMPTY as usize);
+        let interned: Box<[Py<PyString>]> = params
+            .iter()
+            .map(|param| PyString::intern(py, param).unbind())
+            .collect();
+        let table = perfect_hash(interned[positional..].iter().map(Py::as_ptr), positional);
+        Self {
+            interned,
+            positional,
+            table,
+        }
+    }
+
+    /// Bind the keyword arguments (`kwargs[i]` named `kwnames[i]`) to parameters, by identity of the names
+    /// with the interned keyword-only parameter names only: `bound_args[index]` (which must be null before)
+    /// is set to the argument of the parameter. `false` if that is not conclusive (a name is not one of the
+    /// interned objects) or the call is invalid (repeated keyword, positional parameter passed by keyword).
+    ///
+    /// # Safety
+    ///
+    /// `kwnames` must be the (non-null) tuple of `str` keyword names of a vectorcall-style call and `kwargs`
+    /// point to as many argument pointers. `N` must be the number of parameters this was created with.
+    #[inline]
+    pub unsafe fn bind<const N: usize>(
+        &self,
+        bound_args: &mut [*mut ffi::PyObject; N],
+        kwargs: *const *mut ffi::PyObject,
+        kwnames: *mut ffi::PyObject,
+    ) -> bool {
+        debug_assert_eq!(self.interned.len(), N);
+        // SAFETY: caller contract
+        unsafe {
+            for i in 0..ffi::PyTuple_GET_SIZE(kwnames) {
+                let name = ffi::PyTuple_GET_ITEM(kwnames, i);
+                let index = match &self.table {
+                    Some((table, multiplier)) => {
+                        let index = table[slot(name, *multiplier)] as usize;
+                        // (empty slots and positional parameters are not to be matched: index >= N there)
+                        match self.interned.get(index) {
+                            Some(interned) if interned.as_ptr() == name => index,
+                            _ => return false,
+                        }
+                    }
+                    None => match (self.positional..self.interned.len())
+                        .find(|&index| self.interned[index].as_ptr() == name)
+                    {
+                        Some(index) => index,
+                        None => return false,
+                    },
+                };
+                match bound_args.get_mut(index) {
+                    Some(bound) if bound.is_null() => *bound = *kwargs.add(i as usize),
+                    _ => return false,
+                }
+            }
+        }
+        true
     }
 }
 
@@ -183,7 +249,7 @@ impl<const N: usize, const P: usize> FastMethod<N, P> {
                     if let Ok(result) = body(&bound_args) {
                         break 'fast result;
                     }
-                } else if unsafe { self.bind_keywords(&mut bound_args, args.add(P), kwnames) }
+                } else if unsafe { self.installed().binder.bind(&mut bound_args, args.add(P), kwnames) }
                     && let Ok(result) = body(&bound_args)
                 {
                     break 'fast result;
@@ -221,48 +287,6 @@ impl<const N: usize, const P: usize> FastMethod<N, P> {
     fn installed(&self) -> &Installed {
         // (the entry points are only reachable through the descriptor `install()` created)
         self.installed.get().expect("fast method called before being installed")
-    }
-
-    /// Bind the keyword arguments (`kwargs[i]` named `kwnames[i]`) to parameters, by identity of the names
-    /// with the interned parameter names only. `false` if that is not conclusive or the call is invalid.
-    ///
-    /// # Safety
-    ///
-    /// `kwnames` must be the (non-null) tuple of keyword names of a `METH_FASTCALL | METH_KEYWORDS` call
-    /// and `kwargs` point to as many argument pointers.
-    #[inline]
-    unsafe fn bind_keywords(
-        &self,
-        bound_args: &mut [*mut ffi::PyObject; N],
-        kwargs: *const *mut ffi::PyObject,
-        kwnames: *mut ffi::PyObject,
-    ) -> bool {
-        let installed = self.installed();
-        // SAFETY: caller contract
-        unsafe {
-            for i in 0..ffi::PyTuple_GET_SIZE(kwnames) {
-                let name = ffi::PyTuple_GET_ITEM(kwnames, i);
-                let index = match &installed.table {
-                    Some((table, multiplier)) => {
-                        let index = table[slot(name, *multiplier)] as usize;
-                        // (empty slots and positional parameters are not to be matched: index >= N there)
-                        match installed.interned.get(index) {
-                            Some(interned) if interned.as_ptr() == name => index,
-                            _ => return false,
-                        }
-                    }
-                    None => match (P..N).find(|&index| installed.interned[index].as_ptr() == name) {
-                        Some(index) => index,
-                        None => return false,
-                    },
-                };
-                if !bound_args[index].is_null() {
-                    return false;
-                }
-                bound_args[index] = *kwargs.add(i as usize);
-            }
-        }
-        true
     }
 }
 

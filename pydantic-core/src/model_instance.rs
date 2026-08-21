@@ -855,6 +855,60 @@ mod implementation {
             }
         }
 
+        /// What `getattr(obj, name)` evaluates to, when that is a plain (non-descriptor) object of the MRO of the
+        /// class of `obj` and can be told without running anything but the lookup of `name` in the instance
+        /// `__dict__` that `object.__getattribute__()` does before returning such a class attribute (see
+        /// `object_getattribute_reads()`; a `__dict__` entry of that name, or an error looking it up, make this
+        /// not apply): a new reference, or null when this doesn't apply (nothing is raised).
+        ///
+        /// # Safety
+        ///
+        /// As for `get_class_attribute()`.
+        #[cfg(Py_3_12)]
+        #[inline]
+        pub unsafe fn peek_class_attribute(
+            &self,
+            py: Python<'_>,
+            obj: *mut ffi::PyObject,
+            name: *mut ffi::PyObject,
+        ) -> *mut ffi::PyObject {
+            unsafe {
+                let tp = ffi::Py_TYPE(obj);
+                if !self.object_getattribute_reads(py, tp) {
+                    return std::ptr::null_mut();
+                }
+                let class_attribute = type_lookup(tp, name);
+                if class_attribute.is_null() || (*ffi::Py_TYPE(class_attribute)).tp_descr_get.is_some() {
+                    return std::ptr::null_mut();
+                }
+                // (a strong reference: looking the name up in the instance dictionary can in theory run code)
+                ffi::Py_INCREF(class_attribute);
+                let dict_pointer = _PyObject_GetDictPtr(obj);
+                let dict = if dict_pointer.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    *dict_pointer
+                };
+                if !dict.is_null() {
+                    ffi::Py_INCREF(dict);
+                    let mut item: *mut ffi::PyObject = std::ptr::null_mut();
+                    let found = ffi::compat::PyDict_GetItemRef(dict, name, &raw mut item);
+                    ffi::Py_DECREF(dict);
+                    if found != 0 {
+                        // Shadowed by the instance (or keys comparing badly): let the generic access tell.
+                        if found == 1 {
+                            ffi::Py_DECREF(item);
+                        } else {
+                            ffi::PyErr_Clear();
+                        }
+                        ffi::Py_DECREF(class_attribute);
+                        return std::ptr::null_mut();
+                    }
+                }
+                class_attribute
+            }
+        }
+
         /// The direct part of `get_class_attribute()`: `None` if it doesn't apply (nothing done), else the result
         /// (a new reference; null with an exception set for an error, never an `AttributeError` for `name`).
         #[cfg(Py_3_13)]
@@ -903,6 +957,39 @@ mod implementation {
                 }
                 Some(class_attribute)
             }
+        }
+
+        /// `object.__setattr__(obj, name, value)` (`PyObject_GenericSetAttr()`) at the C level: 0, or -1 with an
+        /// exception set.
+        ///
+        /// # Safety
+        ///
+        /// `obj` and `value` must be valid object pointers, and the GIL held.
+        #[cfg_attr(not(Py_3_13), allow(dead_code))]
+        #[inline]
+        pub unsafe fn set_raw(
+            &self,
+            py: Python<'_>,
+            obj: *mut ffi::PyObject,
+            attribute: InstanceAttribute,
+            value: *mut ffi::PyObject,
+        ) -> c_int {
+            unsafe { set_raw(self, py, obj, attribute, value) }
+        }
+
+        /// `getattr(obj, name)` at the C level: a new reference, or null with an exception set.
+        ///
+        /// # Safety
+        ///
+        /// `obj` must be a valid object pointer, and the GIL held.
+        #[inline]
+        pub unsafe fn get_raw(
+            &self,
+            py: Python<'_>,
+            obj: *mut ffi::PyObject,
+            attribute: InstanceAttribute,
+        ) -> *mut ffi::PyObject {
+            unsafe { get_raw(self, py, obj, attribute) }
         }
     }
 }

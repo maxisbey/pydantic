@@ -1,15 +1,106 @@
 """Instantiation of model classes: on CPython 3.12+, `pydantic-core` gives model classes a vectorcall function doing what
-`type.__call__()` does for them. Whatever the implementation, everything observable about calling a model class -- which
-`__init__` runs, modified classes -- must be what the plain Python definitions give.
+`type.__call__()` does for them, and (once `pydantic.main` has registered `BaseModel.__init__`) does what that method
+does natively when it is the `__init__` in effect. Whatever the implementation, everything observable about calling a
+model class -- which `__init__` runs, patched validators, modified classes -- must be what the plain Python definitions
+give.
 """
 
 import gc
 import sys
+import warnings
+from typing import Any
+from unittest import mock
 
 import pytest
-from pydantic_core import SchemaValidator, core_schema
+from pydantic_core import SchemaValidator, ValidationError, core_schema
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, RootModel
+
+
+def test_patched_schema_validator_validate_python() -> None:
+    """A wrapper patched over `SchemaValidator.validate_python` on the class sees (and can alter) the validation of
+    `Model(**kwargs)` like that of any other entry point, for as long as it is in place."""
+
+    class M(BaseModel):
+        a: int
+
+    class Custom(BaseModel):
+        a: int
+
+        def __init__(self, **data: Any) -> None:
+            super().__init__(**data)
+
+    R = RootModel[int]
+    calls = []
+    original = SchemaValidator.validate_python
+
+    def spy(self, *args, **kwargs):
+        calls.append((self.title, sorted(kwargs)))
+        return original(self, *args, **kwargs)
+
+    def strict(self, *args, **kwargs):
+        kwargs['strict'] = True
+        return original(self, *args, **kwargs)
+
+    assert M(a='1').a == 1
+    try:
+        SchemaValidator.validate_python = spy  # type: ignore[method-assign]
+        M(a=1)
+        Custom(a=1)
+        R(1)
+        M.model_validate({'a': 2})
+        assert [c[0] for c in calls] == ['M', 'Custom', 'RootModel[int]', 'M']
+        assert calls[0][1] == ['self_instance']
+        SchemaValidator.validate_python = strict  # type: ignore[method-assign]
+        for cls in (M, Custom):
+            with pytest.raises(ValidationError):
+                cls(a='4')
+    finally:
+        SchemaValidator.validate_python = original  # type: ignore[method-assign]
+    # restored: back to normal (and to the native lane where there is one)
+    calls.clear()
+    assert M(a='5').a == 5 and calls == []
+    with mock.patch.object(SchemaValidator, 'validate_python', new=spy):
+        M(a=1)
+        Custom(a=2)
+    assert [c[0] for c in calls] == ['M', 'Custom']
+    assert M(a='6').a == 6 and len(calls) == 2
+
+    # a patch installed before the class exists counts just the same
+    with mock.patch('pydantic_core.SchemaValidator.validate_python', new=strict):
+
+        class Late(BaseModel):
+            a: int
+
+        with pytest.raises(ValidationError):
+            Late(a='1')
+    assert Late(a='1').a == 1
+
+
+def _traced_init(self, /, **data: Any) -> None:
+    # (same globals as the original: those of `pydantic.main`)
+    __tracebackhide__ = True
+    warnings.warn(f'traced __init__: {sorted(data)}', stacklevel=2)
+    self.__pydantic_validator__.validate_python(data, self_instance=self)
+
+
+def test_base_model_init_code_replaced() -> None:
+    """Code reloaders replace the `__code__` of functions in place: what runs is the new code."""
+    original_code = BaseModel.__init__.__code__
+
+    class M(BaseModel):
+        a: int = 0
+
+    M(a=1)
+    try:
+        BaseModel.__init__.__code__ = _traced_init.__code__
+        with pytest.warns(UserWarning, match=r"traced __init__: \['a'\]"):
+            assert M(a=2).a == 2
+    finally:
+        BaseModel.__init__.__code__ = original_code
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        assert M(a=3).a == 3
 
 
 class _NamespaceKey(str):

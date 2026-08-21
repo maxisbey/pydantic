@@ -266,6 +266,19 @@ unsafe extern "C" fn model_class_hasattr_fastcall(
 pub(crate) unsafe fn has_standard_type_dict(cls: *mut ffi::PyObject) -> bool {
     unsafe {
         let metatype = ffi::Py_TYPE(cls);
+        has_standard_getattro(metatype)
+            && _PyType_Lookup(metatype, DICT_STR.load(Ordering::Relaxed))
+                == TYPE_DICT_DESCRIPTOR.load(Ordering::Relaxed)
+    }
+}
+
+/// Whether attribute accesses on the classes of the metaclass `metatype` (present attributes at least) amount to
+/// the standard `type.__getattribute__()`: the slot is that function itself, or `model_metaclass_getattro()`, or
+/// CPython's generic slot for a metaclass having a Python `__getattr__()` in its MRO with `__getattribute__` being
+/// `type`'s (`__getattr__()` is then only involved for missing attributes).
+#[inline]
+unsafe fn has_standard_getattro(metatype: *mut ffi::PyTypeObject) -> bool {
+    unsafe {
         let getattro = getattro_pointer(metatype);
         if getattro != TYPE_GETATTRO.load(Ordering::Relaxed) && getattro != model_metaclass_getattro as *mut c_void {
             let generic_hook = GENERIC_GETATTR_HOOK.load(Ordering::Relaxed);
@@ -277,7 +290,43 @@ pub(crate) unsafe fn has_standard_type_dict(cls: *mut ffi::PyObject) -> bool {
                 return false;
             }
         }
-        _PyType_Lookup(metatype, DICT_STR.load(Ordering::Relaxed)) == TYPE_DICT_DESCRIPTOR.load(Ordering::Relaxed)
+        true
+    }
+}
+
+/// What `cls.<name>` -- `type.__getattribute__(cls, name)`, see `has_standard_getattro()` -- evaluates to, when
+/// that is a plain (non-descriptor) object of the class' MRO and can be told from MRO lookups alone, i.e. without
+/// running anything: a borrowed reference (owned by the namespace of a class of the MRO), or null when this
+/// doesn't apply (nothing is raised).
+///
+/// This follows `type.__getattribute__()`: a *data* descriptor of that name in the metaclass' MRO would take
+/// precedence; otherwise the object found in the class' MRO is the result if its type has no `__get__()`.
+///
+/// # Safety
+///
+/// `cls` must be a valid type object pointer, `name` an exact (interned) string, and the GIL held.
+#[inline]
+pub(crate) unsafe fn peek_plain_class_attribute(
+    cls: *mut ffi::PyObject,
+    name: *mut ffi::PyObject,
+) -> *mut ffi::PyObject {
+    unsafe {
+        let metatype = ffi::Py_TYPE(cls);
+        if !has_standard_getattro(metatype) {
+            return std::ptr::null_mut();
+        }
+        let meta_attribute = _PyType_Lookup(metatype, name);
+        if !meta_attribute.is_null() {
+            let meta_attribute_type = ffi::Py_TYPE(meta_attribute);
+            if (*meta_attribute_type).tp_descr_get.is_some() && (*meta_attribute_type).tp_descr_set.is_some() {
+                return std::ptr::null_mut();
+            }
+        }
+        let attribute = _PyType_Lookup(cls.cast::<ffi::PyTypeObject>(), name);
+        if attribute.is_null() || (*ffi::Py_TYPE(attribute)).tp_descr_get.is_some() {
+            return std::ptr::null_mut();
+        }
+        attribute
     }
 }
 
@@ -404,6 +453,145 @@ pub(crate) unsafe fn consistent_lookups<const N: usize>(
         let found = names.map(|name| _PyType_Lookup(tp, name));
         version.close().map(|tag| (found, tag))
     }
+}
+
+/// The methods of a (mutable) type object whose Rust implementation native lanes call directly -- which is only
+/// calling those methods as long as the attributes of the type are the objects the module defines: a class-level
+/// replacement (`SchemaValidator.validate_python = wrapper`, `mock.patch.object(SchemaValidator, ...)`) is legal
+/// and is to be called then, as the Python code the lanes stand in for would. `record()` remembers the descriptors
+/// as defined, at module initialization, with the version tag of the type they were found under; `genuine()`
+/// vouches for them per call by comparing the type's current tag with that (one load and compare) and, when it
+/// changed -- any modification of the type resets it --, by looking the names up again: still all the recorded
+/// objects -> remember the new tag, else `false` (until they are restored, e.g. by `mock.patch` on exit).
+///
+/// The lanes going by all the recorded methods of a type together (patching one closes them for the others too)
+/// keeps this a single flag test.
+pub(crate) struct GenuineMethods<const N: usize> {
+    tp: AtomicPtr<ffi::PyTypeObject>,
+    version: std::sync::atomic::AtomicU32,
+    names: [AtomicPtr<ffi::PyObject>; N],
+    descriptors: [AtomicPtr<ffi::PyObject>; N],
+}
+
+impl<const N: usize> GenuineMethods<N> {
+    pub const fn new() -> Self {
+        Self {
+            tp: AtomicPtr::new(std::ptr::null_mut()),
+            version: std::sync::atomic::AtomicU32::new(0),
+            names: [const { AtomicPtr::new(std::ptr::null_mut()) }; N],
+            descriptors: [const { AtomicPtr::new(std::ptr::null_mut()) }; N],
+        }
+    }
+
+    /// Record the methods `names` of `tp` as they are now (to be called at module initialization, once they are in
+    /// place and before user code can run). Strong references to the interned names and the descriptors are kept
+    /// forever; a second call replaces the first.
+    ///
+    /// # Safety
+    ///
+    /// `tp` must be a valid type object living as long as the module, and the GIL held.
+    pub unsafe fn record(
+        &self,
+        py: Python<'_>,
+        tp: *mut ffi::PyTypeObject,
+        names: [&std::ffi::CStr; N],
+    ) -> PyResult<()> {
+        unsafe {
+            let mut name_objects = [std::ptr::null_mut(); N];
+            for (i, name) in names.iter().enumerate() {
+                let s = ffi::PyUnicode_InternFromString(name.as_ptr());
+                if s.is_null() {
+                    return Err(PyErr::fetch(py));
+                }
+                name_objects[i] = s;
+            }
+            let Some((descriptors, version)) = consistent_lookups(tp, name_objects) else {
+                return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                    "the methods of a schema type can't be looked up",
+                ));
+            };
+            for (descriptor, name) in descriptors.iter().zip(names) {
+                if descriptor.is_null() {
+                    return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                        "method {name:?} is missing"
+                    )));
+                }
+            }
+            self.tp.store(tp, Ordering::Relaxed);
+            for i in 0..N {
+                ffi::Py_INCREF(descriptors[i]);
+                let previous = self.descriptors[i].swap(descriptors[i], Ordering::Relaxed);
+                ffi::Py_XDECREF(previous);
+                let previous = self.names[i].swap(name_objects[i], Ordering::Relaxed);
+                ffi::Py_XDECREF(previous);
+            }
+            self.version.store(version, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Whether anything was recorded.
+    #[inline]
+    pub fn recorded(&self) -> bool {
+        !self.tp.load(Ordering::Relaxed).is_null()
+    }
+
+    /// Whether the recorded methods are (still) the attributes of the type: see the type documentation. `false` if
+    /// nothing was recorded.
+    ///
+    /// # Safety
+    ///
+    /// The GIL must be held.
+    #[inline]
+    pub unsafe fn genuine(&self) -> bool {
+        unsafe {
+            let tp = self.tp.load(Ordering::Relaxed);
+            if tp.is_null() {
+                return false;
+            }
+            let version = (*tp).tp_version_tag;
+            (version != 0 && version == self.version.load(Ordering::Relaxed)) || self.still_genuine(tp)
+        }
+    }
+
+    #[cold]
+    unsafe fn still_genuine(&self, tp: *mut ffi::PyTypeObject) -> bool {
+        unsafe {
+            let names: [*mut ffi::PyObject; N] = std::array::from_fn(|i| self.names[i].load(Ordering::Relaxed));
+            match consistent_lookups(tp, names) {
+                Some((found, version)) if (0..N).all(|i| found[i] == self.descriptors[i].load(Ordering::Relaxed)) => {
+                    self.version.store(version, Ordering::Relaxed);
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
+/// `SchemaValidator.validate_python` / `.validate_json` and `SchemaSerializer.to_python` / `.to_json` as the module
+/// defines them (see `GenuineMethods`; recorded by `record_genuine_schema_methods()`).
+pub(crate) static SCHEMA_VALIDATOR_METHODS: GenuineMethods<2> = GenuineMethods::new();
+pub(crate) static SCHEMA_SERIALIZER_METHODS: GenuineMethods<2> = GenuineMethods::new();
+
+/// Record the schema methods the native lanes call directly, as the module defines them. To be called at module
+/// initialization, once the methods of `SchemaValidator` / `SchemaSerializer` (fast entries included) are in place.
+pub fn record_genuine_schema_methods(py: Python<'_>) -> PyResult<()> {
+    use pyo3::type_object::PyTypeInfo;
+    // SAFETY: valid type objects living as long as the module, GIL held
+    unsafe {
+        SCHEMA_VALIDATOR_METHODS.record(
+            py,
+            crate::SchemaValidator::type_object_raw(py),
+            [c"validate_python", c"validate_json"],
+        )?;
+        SCHEMA_SERIALIZER_METHODS.record(
+            py,
+            crate::SchemaSerializer::type_object_raw(py),
+            [c"to_python", c"to_json"],
+        )?;
+    }
+    Ok(())
 }
 
 /// CPython's generic attribute access slot function for types with a Python `__getattr__()` (see

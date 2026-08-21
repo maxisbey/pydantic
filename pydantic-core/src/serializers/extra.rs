@@ -608,6 +608,12 @@ impl CollectWarnings {
     }
 
     pub fn final_check(&self, py: Python) -> PyResult<()> {
+        self.final_check_from(py, None)
+    }
+
+    /// `final_check()` with the warning, if any, attributed to `site` when given instead of the current Python
+    /// frame.
+    pub fn final_check_from(&self, py: Python, site: Option<&WarningSite>) -> PyResult<()> {
         if self.mode == WarningsMode::None {
             return Ok(());
         }
@@ -621,9 +627,60 @@ impl CollectWarnings {
         let message = format!("Pydantic serializer warnings:\n  {}", formatted_warnings.join("\n  "));
         if self.mode == WarningsMode::Warn {
             let user_warning_type = PyUserWarning::type_object(py);
-            PyErr::warn(py, &user_warning_type, &CString::new(message)?, 0)
+            match site {
+                None => PyErr::warn(py, &user_warning_type, &CString::new(message)?, 0),
+                Some(site) => site.warn(py, user_warning_type.as_any(), &message),
+            }
         } else {
             Err(PydanticSerializationError::new_err(message))
+        }
+    }
+}
+
+/// Where a Python frame would attribute a warning it emits (`warnings.warn(..., stacklevel=1)` semantics): the
+/// file name of its code, its current line, and its globals (giving the module name and the warnings registry).
+pub struct WarningSite {
+    pub filename: Py<PyAny>,
+    pub lineno: std::ffi::c_int,
+    pub globals: Py<pyo3::types::PyDict>,
+}
+
+impl WarningSite {
+    /// `warnings.warn(message, category)` as emitted from that frame: what `PyErr_WarnEx()` does (its context setup
+    /// from the frame -- registry created in the globals on first use, module name from `__name__` -- then the
+    /// explicit warning).
+    pub fn warn(&self, py: Python, category: &Bound<'_, PyAny>, message: &str) -> PyResult<()> {
+        use pyo3::types::{PyDict, PyDictMethods};
+
+        let globals = self.globals.bind(py);
+        let registry = match globals.get_item(intern!(py, "__warningregistry__"))? {
+            Some(registry) => registry,
+            None => {
+                let registry = PyDict::new(py);
+                globals.set_item(intern!(py, "__warningregistry__"), &registry)?;
+                registry.into_any()
+            }
+        };
+        let module = match globals.get_item(intern!(py, "__name__"))? {
+            Some(module) if module.is_none() || module.is_instance_of::<PyString>() => module,
+            _ => PyString::new(py, "<string>").into_any(),
+        };
+        let message = PyString::new(py, message);
+        // SAFETY: valid object pointers; -1 is returned with an exception set.
+        unsafe {
+            if pyo3::ffi::PyErr_WarnExplicitObject(
+                category.as_ptr(),
+                message.as_ptr(),
+                self.filename.as_ptr(),
+                self.lineno,
+                module.as_ptr(),
+                registry.as_ptr(),
+            ) == 0
+            {
+                Ok(())
+            } else {
+                Err(PyErr::fetch(py))
+            }
         }
     }
 }
